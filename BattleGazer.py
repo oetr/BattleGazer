@@ -314,10 +314,14 @@ def desktop_targets(
 ) -> list[tuple[float, float]]:
     targets: list[tuple[float, float]] = []
     for index, (x, y, width, height) in enumerate(screens):
-        targets.extend(
-            screen_point(point, (x, y, width, height))
-            for point in calibration_targets(grid_size, seed + index, validation)
-        )
+        if validation:
+            margin = 0.94 / (2 * grid_size)
+            axis = np.linspace(0.03 + margin, 0.97 - margin, grid_size)
+        else:
+            axis = np.linspace(0.03, 0.97, grid_size)
+        fractions = [(float(px), float(py)) for py in axis for px in axis]
+        np.random.default_rng(seed + index).shuffle(fractions)
+        targets.extend(screen_point(point, (x, y, width, height)) for point in fractions)
     return targets
 
 
@@ -330,28 +334,61 @@ def moving_targets(
     if duration <= 0 or sample_rate <= 0:
         raise ValueError("Movement duration and sample rate must be positive")
     x, y, width, height = screen
-    margin_x, margin_y = width * 0.1, height * 0.1
     points = (
-        (0.1, 0.5, 0.9, 0.5),
-        (0.5, 0.1, 0.5, 0.9),
-        (0.1, 0.1, 0.9, 0.9),
-        (0.9, 0.1, 0.1, 0.9),
-        (0.1, 0.1, 0.9, 0.1),
-        (0.9, 0.1, 0.9, 0.9),
-        (0.9, 0.9, 0.1, 0.9),
-        (0.1, 0.9, 0.1, 0.1),
+        (0.03, 0.5, 0.97, 0.5),
+        (0.5, 0.03, 0.5, 0.97),
+        (0.03, 0.03, 0.97, 0.97),
+        (0.97, 0.03, 0.03, 0.97),
+        (0.03, 0.03, 0.97, 0.03),
+        (0.97, 0.03, 0.97, 0.97),
+        (0.97, 0.97, 0.03, 0.97),
+        (0.03, 0.97, 0.03, 0.03),
     )
     pattern = points[pattern_index % len(points)]
     count = max(2, int(round(duration * sample_rate)))
-    start_time = time.monotonic()
+    start_time = time.monotonic() + 0.2
     return [
         (
             start_time + index * duration / count,
-            x + margin_x + (pattern[0] + (pattern[2] - pattern[0]) * index / (count - 1)) * (width - 2 * margin_x),
-            y + margin_y + (pattern[1] + (pattern[3] - pattern[1]) * index / (count - 1)) * (height - 2 * margin_y),
+            x + (pattern[0] + (pattern[2] - pattern[0]) * index / (count - 1)) * width,
+            y + (pattern[1] + (pattern[3] - pattern[1]) * index / (count - 1)) * height,
         )
         for index in range(count)
     ]
+
+
+def target_at_time(path: Sequence[Sequence[float]], timestamp: float) -> tuple[float, float]:
+    if not path:
+        raise ValueError("Moving target path cannot be empty")
+    if timestamp <= path[0][0]:
+        return float(path[0][1]), float(path[0][2])
+    if timestamp >= path[-1][0]:
+        return float(path[-1][1]), float(path[-1][2])
+    times = [point[0] for point in path]
+    return (
+        float(np.interp(timestamp, times, [point[1] for point in path])),
+        float(np.interp(timestamp, times, [point[2] for point in path])),
+    )
+
+
+def paired_camera_features(
+    frames: dict[str, tuple[float, Sequence[float] | None]],
+    camera_ids: Sequence[str],
+    max_skew: float = 0.12,
+    now: float | None = None,
+    max_age: float = 0.25,
+) -> np.ndarray | None:
+    if len(camera_ids) != 2 or max_skew <= 0 or any(camera not in frames for camera in camera_ids):
+        return None
+    first, second = (frames[camera] for camera in camera_ids)
+    if first[1] is None or second[1] is None or abs(first[0] - second[0]) > max_skew:
+        return None
+    if now is not None and (now - first[0] > max_age or now - second[0] > max_age):
+        return None
+    features = np.concatenate((np.asarray(first[1]), np.asarray(second[1])))
+    if features.shape != (DUAL_CAMERA_FEATURE_COUNT,) or not np.isfinite(features).all():
+        return None
+    return features
 
 
 def _run_self_tests() -> None:
@@ -487,12 +524,32 @@ def _run_self_tests() -> None:
             points = desktop_targets(displays, 5, 19)
             self.assertEqual(len(points), 50)
             self.assertTrue(all(0 <= x < 1920 or 2000 <= x < 3920 for x, _ in points))
+            self.assertIn((1920 * 0.03, 0.03 * 1080), points)
             for pattern in range(8):
                 screen = displays[pattern % 2]
                 path = moving_targets(screen, duration=5.0, sample_rate=20, pattern_index=pattern)
                 self.assertEqual(len(path), 100)
                 self.assertAlmostEqual(path[-1][0] - path[0][0], 4.95, delta=0.01)
                 self.assertTrue(all(screen[0] <= x < screen[0] + screen[2] for _, x, _ in path))
+                self.assertEqual(target_at_time(path, path[0][0]), (path[0][1], path[0][2]))
+                self.assertEqual(target_at_time(path, path[-1][0]), (path[-1][1], path[-1][2]))
+
+        def test_camera_pairing_rejects_missing_stale_and_malformed_frames(self) -> None:
+            left = np.arange(FEATURE_COUNT, dtype=float)
+            right = left + 20
+            self.assertIsNone(paired_camera_features({"left": (1.0, left)}, ("left", "right")))
+            self.assertIsNone(
+                paired_camera_features({"left": (1.0, left), "right": (1.2, right)}, ("left", "right"))
+            )
+            self.assertIsNone(
+                paired_camera_features(
+                    {"left": (1.0, left), "right": (1.05, right)}, ("left", "right"), now=2.0
+                )
+            )
+            pair = paired_camera_features(
+                {"left": (1.0, left), "right": (1.05, right)}, ("left", "right")
+            )
+            np.testing.assert_array_equal(pair, np.concatenate((left, right)))
 
         def test_c920_discovery_uses_stable_capture_paths_and_serials(self) -> None:
             cameras = discover_cameras()
@@ -542,7 +599,7 @@ def _run_gui(args: argparse.Namespace) -> None:
     try:
         import cv2
         import mediapipe as mp
-        from PySide6.QtCore import Qt, QTimer
+        from PySide6.QtCore import Qt, QTimer, QThread, Signal
         from PySide6.QtGui import QColor, QImage, QPainter, QPixmap, QPen, QKeySequence, QShortcut
         from PySide6.QtWidgets import QApplication, QLabel, QMainWindow, QWidget
     except ImportError as exc:
@@ -552,7 +609,10 @@ def _run_gui(args: argparse.Namespace) -> None:
         ) from exc
 
     class CameraWorker:
-        def __init__(self, camera: int, model_path: Path) -> None:
+        def __init__(self, serial: str, device: str, model_path: Path, camera_index: int) -> None:
+            self.serial = serial
+            self.device = device
+            self.camera_index = camera_index
             self.landmarker = mp.tasks.vision.FaceLandmarker.create_from_options(
                 mp.tasks.vision.FaceLandmarkerOptions(
                     base_options=mp.tasks.BaseOptions(model_asset_path=str(model_path)),
@@ -561,16 +621,16 @@ def _run_gui(args: argparse.Namespace) -> None:
                     output_facial_transformation_matrixes=True,
                 )
             )
-            self.capture = cv2.VideoCapture(camera)
+            self.capture = cv2.VideoCapture(device, cv2.CAP_V4L2)
             if not self.capture.isOpened():
                 self.landmarker.close()
-                raise RuntimeError(f"Could not open camera {camera}")
+                raise RuntimeError(f"Could not open camera {serial} at {device}")
             self.width = int(self.capture.get(cv2.CAP_PROP_FRAME_WIDTH))
             self.height = int(self.capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
             if self.width <= 0 or self.height <= 0:
                 self.capture.release()
                 self.landmarker.close()
-                raise RuntimeError(f"Camera {camera} reported an invalid frame size")
+                raise RuntimeError(f"Camera {serial} reported an invalid frame size")
             self.previous_features: np.ndarray | None = None
             self.previous_landmarks: np.ndarray | None = None
             self.frame_index = 0
@@ -583,6 +643,7 @@ def _run_gui(args: argparse.Namespace) -> None:
                 return np.zeros((240, 320, 3), dtype=np.uint8), None
             rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
             image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+            capture_time = time.monotonic()
             result = self.landmarker.detect_for_video(image, self.frame_index * 33)
             self.frame_index += 1
             features = None
@@ -601,6 +662,40 @@ def _run_gui(args: argparse.Namespace) -> None:
         def close(self) -> None:
             self.capture.release()
             self.landmarker.close()
+
+    class CameraThread(QThread):
+        frame_ready = Signal(str, object, object, object, float)
+        failure = Signal(str, str)
+
+        def __init__(self, worker: CameraWorker) -> None:
+            super().__init__()
+            self.worker = worker
+            self.running = True
+            self.latest_frame: np.ndarray | None = None
+            self.latest_features: np.ndarray | None = None
+            self.latest_landmarks: np.ndarray | None = None
+            self.latest_time = 0.0
+
+        def run(self) -> None:
+            while self.running:
+                try:
+                    frame, features = self.worker.read()
+                    timestamp = time.monotonic()
+                    self.latest_frame = frame
+                    self.latest_features = features
+                    self.latest_landmarks = self.worker.previous_landmarks
+                    self.latest_time = timestamp
+                    self.frame_ready.emit(
+                        self.worker.serial, frame, features, self.latest_landmarks, timestamp
+                    )
+                except Exception as exc:
+                    self.failure.emit(self.worker.serial, str(exc))
+                    self.running = False
+
+        def stop(self) -> None:
+            self.running = False
+            self.wait(3000)
+            self.worker.close()
 
     class CalibrationCanvas(QWidget):
         def __init__(self, owner: object) -> None:
