@@ -735,6 +735,7 @@ def _run_gui(args: argparse.Namespace) -> None:
             self.serial = serial
             self.device = device
             self.camera_index = camera_index
+            self.inference_lock = args.inference_lock
             self.landmarker = mp.tasks.vision.FaceLandmarker.create_from_options(
                 mp.tasks.vision.FaceLandmarkerOptions(
                     base_options=mp.tasks.BaseOptions(model_asset_path=str(model_path)),
@@ -762,16 +763,17 @@ def _run_gui(args: argparse.Namespace) -> None:
                 self.capture.grab()
 
         def read(self) -> tuple[np.ndarray, np.ndarray | None, float]:
-            okay, bgr = self.capture.read()
-            capture_time = time.monotonic()
-            if not okay:
-                self.previous_features = None
-                self.previous_landmarks = None
-                return np.zeros((240, 320, 3), dtype=np.uint8), None, capture_time
-            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-            image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
-            result = self.landmarker.detect_for_video(image, self.frame_index * 33)
-            self.frame_index += 1
+            with self.inference_lock:
+                okay, bgr = self.capture.read()
+                capture_time = time.monotonic()
+                if not okay:
+                    self.previous_features = None
+                    self.previous_landmarks = None
+                    return np.zeros((240, 320, 3), dtype=np.uint8), None, capture_time
+                rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+                image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+                result = self.landmarker.detect_for_video(image, self.frame_index * 33)
+                self.frame_index += 1
             features = None
             self.previous_landmarks = None
             if result.face_landmarks and result.facial_transformation_matrixes:
@@ -792,43 +794,49 @@ def _run_gui(args: argparse.Namespace) -> None:
     class CameraThread(QThread):
         failure = Signal(str, str)
 
-        def __init__(self, worker: CameraWorker) -> None:
+        def __init__(self, workers: Sequence[CameraWorker]) -> None:
             super().__init__()
-            self.setParent(None)
-            self.worker = worker
+            self.workers = list(workers)
             self.running = True
-            self.latest_frame: np.ndarray | None = None
-            self.latest_features: np.ndarray | None = None
-            self.latest_landmarks: np.ndarray | None = None
-            self.latest_time = 0.0
+            self.frames = {
+                worker.serial: [0.0, None, None, None] for worker in self.workers
+            }
             self.lock = Lock()
 
         def run(self) -> None:
             while self.running:
-                try:
-                    frame, features, timestamp = self.worker.read()
-                    with self.lock:
-                        self.latest_frame = frame
-                        self.latest_features = features
-                        self.latest_landmarks = self.worker.previous_landmarks
-                        self.latest_time = timestamp
-                except Exception as exc:
-                    self.failure.emit(self.worker.serial, str(exc))
-                    self.running = False
+                for worker in self.workers:
+                    if not self.running:
+                        break
+                    try:
+                        frame, features, timestamp = worker.read()
+                        with self.lock:
+                            self.frames[worker.serial] = [
+                                timestamp,
+                                frame,
+                                features,
+                                worker.previous_landmarks,
+                            ]
+                    except Exception as exc:
+                        self.failure.emit(worker.serial, str(exc))
+                        self.running = False
+                        break
 
-        def snapshot(self) -> tuple[float, np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+        def snapshot(self, serial: str) -> tuple[float, np.ndarray | None, np.ndarray | None, np.ndarray | None]:
             with self.lock:
+                timestamp, frame, features, landmarks = self.frames[serial]
                 return (
-                    self.latest_time,
-                    None if self.latest_frame is None else self.latest_frame.copy(),
-                    None if self.latest_features is None else self.latest_features.copy(),
-                    None if self.latest_landmarks is None else self.latest_landmarks.copy(),
+                    timestamp,
+                    None if frame is None else frame.copy(),
+                    None if features is None else features.copy(),
+                    None if landmarks is None else landmarks.copy(),
                 )
 
         def stop(self) -> None:
             self.running = False
-            self.wait(3000)
-            self.worker.close()
+            self.wait(5000)
+            for worker in self.workers:
+                worker.close()
 
     class CalibrationCanvas(QWidget):
         def __init__(self, owner: object, camera_ids: Sequence[str], geometry: tuple[int, int, int, int]) -> None:
@@ -836,24 +844,43 @@ def _run_gui(args: argparse.Namespace) -> None:
             self.owner = owner
             self.screen_geometry = geometry
             self.camera_ids = list(camera_ids)
-            self.previews = {}
-            for serial in self.camera_ids:
-                preview = QLabel(self)
-                preview.setStyleSheet("border: 2px solid #64748b; background: #151922")
-                preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                preview.setToolTip(f"C920 {serial}")
-                preview.hide()
-                self.previews[serial] = preview
 
         def resizeEvent(self, event: object) -> None:
-            for index, preview in enumerate(self.previews.values()):
-                preview.setGeometry(max(12, self.width() - 340), 36 + index * 250, 320, 240)
             super().resizeEvent(event)
 
         def paintEvent(self, event: object) -> None:
             owner = self.owner
             painter = QPainter(self)
             painter.fillRect(self.rect(), QColor("#10151d"))
+            preview_height = min(200, max(120, self.height() // 6))
+            preview_width = preview_height * 4 // 3
+            for index, serial in enumerate(owner.camera_ids):
+                _, frame, _, landmarks = owner.camera_frames.get(serial, (0.0, None, None, None))
+                if frame is None:
+                    continue
+                image = frame.copy()
+                if landmarks is not None:
+                    for landmark in landmarks[[33, 133, 159, 145, 468, 362, 263, 386, 374, 473]]:
+                        cv2.circle(
+                            image,
+                            (int(landmark[0] * image.shape[1]), int(landmark[1] * image.shape[0])),
+                            2,
+                            (50, 220, 120),
+                            -1,
+                        )
+                qimage = QImage(
+                    image.data, image.shape[1], image.shape[0], image.strides[0],
+                    QImage.Format.Format_RGB888,
+                ).copy()
+                pixmap = QPixmap.fromImage(qimage).scaled(
+                    preview_width, preview_height, Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+                left = self.width() - preview_width - 24
+                top = 76 + index * (preview_height + 12)
+                painter.drawPixmap(left, top, pixmap)
+                painter.setPen(QColor("#e2e8f0"))
+                painter.drawText(left, top - 6, serial)
             painter.setPen(QColor("#e2e8f0"))
             painter.drawText(24, 32, "BattleGazer  ·  Space: capture target  ·  Esc: quit")
             if owner.phase in ("calibrating", "validating", "moving"):
@@ -927,16 +954,15 @@ def _run_gui(args: argparse.Namespace) -> None:
             if len(cameras) != 2:
                 raise RuntimeError(f"Expected two C920 capture devices; found {len(cameras)}: {cameras}")
             self.camera_ids = [serial for serial, _ in cameras]
-            self.camera_threads = {}
+            args.inference_lock = Lock()
+            self.camera_workers = []
             self.camera_frames: dict[str, tuple[float, np.ndarray | None, np.ndarray | None, np.ndarray | None]] = {}
             self.last_collected_pair: tuple[float, float] | None = None
             self.camera_sizes: dict[str, tuple[int, int]] = {}
             for index, (serial, device) in enumerate(cameras):
                 worker = CameraWorker(serial, device, args.model, index)
                 self.camera_sizes[serial] = (worker.width, worker.height)
-                thread = CameraThread(worker)
-                thread.failure.connect(self._on_camera_failure)
-                self.camera_threads[serial] = thread
+                self.camera_workers.append(worker)
                 self.camera_frames[serial] = (0.0, None, None, None)
             qt_screens = QApplication.screens()
             self.screens = [
@@ -976,18 +1002,20 @@ def _run_gui(args: argparse.Namespace) -> None:
             self._build_ui()
             if args.profile.exists():
                 self._load_existing_profile()
+            self.camera_thread = CameraThread(self.camera_workers)
+            self.camera_thread.failure.connect(self._on_camera_failure)
             self.timer = QTimer(self)
             self.timer.timeout.connect(self._update_frame)
             self.timer.start(20)
-            for thread in self.camera_threads.values():
-                thread.start()
-            self.smoke_deadline = time.monotonic() + 15.0
+            self.camera_thread.start()
             self.smoke_pairs = 0
+            self.smoke_valid = {serial: 0 for serial in self.camera_ids}
+            self.smoke_duration = args.smoke_duration
             if args.smoke_test:
-                QTimer.singleShot(15000, self._finish_smoke_test)
+                QTimer.singleShot(round(self.smoke_duration * 1000), self._finish_smoke_test)
 
         def _finish_smoke_test(self) -> None:
-            frames = {serial: thread.snapshot() for serial, thread in self.camera_threads.items()}
+            frames = {serial: self.camera_thread.snapshot(serial) for serial in self.camera_ids}
             pair = paired_camera_features(
                 {serial: (frame[0], frame[2]) for serial, frame in frames.items()},
                 self.camera_ids,
@@ -1000,6 +1028,7 @@ def _run_gui(args: argparse.Namespace) -> None:
                     "features_valid": {serial: frame[2] is not None for serial, frame in frames.items()},
                     "synchronized_pair": pair is not None,
                     "paired_samples": self.smoke_pairs,
+                    "valid_frames": self.smoke_valid,
                 }),
                 flush=True,
             )
@@ -1008,7 +1037,6 @@ def _run_gui(args: argparse.Namespace) -> None:
         def _build_ui(self) -> None:
             self.canvas = CalibrationCanvas(self, self.camera_ids, self.screen_geometry)
             self.canvas.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-            self.previews = self.canvas.previews
             self.setCentralWidget(self.canvas)
             self.setGeometry(*self.screen_geometry)
             self.shortcuts = []
@@ -1100,33 +1128,18 @@ def _run_gui(args: argparse.Namespace) -> None:
 
         def _update_frame(self) -> None:
             now = time.monotonic()
-            self.camera_frames = {serial: thread.snapshot() for serial, thread in self.camera_threads.items()}
-            if self.phase != "moving":
-                for serial in self.camera_ids:
-                    timestamp, frame, _, landmarks = self.camera_frames[serial]
-                    preview = self.previews[serial]
-                    preview.setVisible(frame is not None)
-                    if frame is None:
-                        continue
-                    image_data = frame.copy()
-                    if landmarks is not None:
-                        for point in landmarks[[33, 133, 159, 145, 468, 362, 263, 386, 374, 473]]:
-                            cv2.circle(image_data, (int(point[0] * frame.shape[1]), int(point[1] * frame.shape[0])), 3,
-                                       (50, 220, 120), -1)
-                    image = QImage(image_data.data, frame.shape[1], frame.shape[0], image_data.strides[0],
-                                   QImage.Format.Format_RGB888).copy()
-                    preview.setPixmap(QPixmap.fromImage(image))
-
+            self.camera_frames = {serial: self.camera_thread.snapshot(serial) for serial in self.camera_ids}
             pair = paired_camera_features(
                 {serial: (entry[0], entry[2]) for serial, entry in self.camera_frames.items()},
                 self.camera_ids,
                 now=now,
             )
-            if args.smoke_test and pair is not None:
-                self.smoke_pairs += 1
-                if self.smoke_pairs >= 5:
-                    self._finish_smoke_test()
-                    return
+            if args.smoke_test:
+                for serial, frame in self.camera_frames.items():
+                    if frame[2] is not None:
+                        self.smoke_valid[serial] += 1
+                if pair is not None:
+                    self.smoke_pairs += 1
             if self.phase == "moving":
                 elapsed = now - self.moving_origin
                 self.move_index = min(int(elapsed * 20), len(self.move_path) - 1)
@@ -1390,8 +1403,7 @@ def _run_gui(args: argparse.Namespace) -> None:
 
         def closeEvent(self, event: object) -> None:
             self.timer.stop()
-            for thread in self.camera_threads.values():
-                thread.stop()
+            self.camera_thread.stop()
             super().closeEvent(event)
 
     application = QApplication.instance() or QApplication([])
@@ -1413,6 +1425,7 @@ def main() -> None:
     )
     parser.add_argument("--jsonl", action="store_true", help="write timestamped gaze estimates to stdout")
     parser.add_argument("--smoke-test", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--smoke-duration", type=float, default=5.0, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.self_test:
         _run_self_tests()
