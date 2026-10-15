@@ -412,7 +412,7 @@ def _run_gui(args: argparse.Namespace) -> None:
         import cv2
         import mediapipe as mp
         from PySide6.QtCore import Qt, QTimer
-        from PySide6.QtGui import QColor, QImage, QPainter, QPen
+        from PySide6.QtGui import QColor, QImage, QPainter, QPixmap, QPen
         from PySide6.QtWidgets import QApplication, QLabel, QMainWindow, QWidget
     except ImportError as exc:
         raise SystemExit(
@@ -625,9 +625,10 @@ def _run_gui(args: argparse.Namespace) -> None:
                     x, y = int(point[0] * rgb.shape[1]), int(point[1] * rgb.shape[0])
                     cv2.circle(rgb, (x, y), 3, (50, 220, 120), -1)
             image = QImage(rgb.data, rgb.shape[1], rgb.shape[0], rgb.strides[0], QImage.Format.Format_RGB888)
+            pixmap = QPixmap.fromImage(image)
             self.preview.setPixmap(
-                image.copy().scaled(self.preview.size(), Qt.AspectRatioMode.KeepAspectRatio,
-                                    Qt.TransformationMode.SmoothTransformation)
+                pixmap.scaled(self.preview.size(), Qt.AspectRatioMode.KeepAspectRatio,
+                              Qt.TransformationMode.SmoothTransformation)
             )
             self.preview.setVisible(self.phase not in ("calibrating", "validating"))
             if self.collection is not None and features is not None and time.monotonic() >= self.collect_after:
