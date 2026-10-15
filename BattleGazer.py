@@ -298,6 +298,20 @@ def desktop_point(point: Sequence[float], geometry: tuple[int, int, int, int]) -
     return round(point[0] - geometry[0]), round(point[1] - geometry[1])
 
 
+def clamp_to_screens(
+    point: Sequence[float], screens: Sequence[tuple[int, int, int, int]]
+) -> tuple[float, float]:
+    if len(point) != 2 or not screens:
+        raise ValueError("Expected a point and at least one screen")
+    x, y = map(float, point)
+    candidates = [
+        (min(max(x, sx), sx + width - 1), min(max(y, sy), sy + height - 1))
+        for sx, sy, width, height in screens
+    ]
+    nearest = min(candidates, key=lambda candidate: (candidate[0] - x) ** 2 + (candidate[1] - y) ** 2)
+    return float(nearest[0]), float(nearest[1])
+
+
 def average_predictions(model: GazeModel, samples: Sequence[Sequence[Sequence[float]]]) -> np.ndarray:
     if not samples or any(not group for group in samples):
         raise ValueError("Each validation target needs gaze samples")
@@ -606,6 +620,9 @@ def _run_self_tests() -> None:
             self.assertIn((1920 * 0.03, 0.03 * 1080), points)
             self.assertEqual(desktop_point((1920, 100), desktop), (1920, 100))
             self.assertEqual(desktop_point((2000, 100), desktop), (2000, 100))
+            self.assertEqual(clamp_to_screens((1980, 540), displays), (2000.0, 540.0))
+            self.assertEqual(clamp_to_screens((1940, 540), displays), (1919.0, 540.0))
+            self.assertEqual(clamp_to_screens((2500, 500), displays), (2500.0, 500.0))
             unequal = [(0, 0, 1920, 1080), (1920, -120, 1600, 900)]
             self.assertEqual(desktop_geometry(unequal), (0, -120, 3520, 1200))
             unequal_targets = desktop_targets(unequal, 3, 41)
@@ -1154,14 +1171,7 @@ def _run_gui(args: argparse.Namespace) -> None:
                         per_camera[serial] = self.camera_models[serial].predict(camera_features)
                 point = fuse_predictions(per_camera, self.model_errors)
                 if point is not None:
-                    point = self.gaze_filter.update(
-                        np.clip(
-                            point,
-                            (self.screen_geometry[0], self.screen_geometry[1]),
-                            (self.screen_geometry[0] + self.screen_geometry[2] - 1,
-                             self.screen_geometry[1] + self.screen_geometry[3] - 1),
-                        )
-                    )
+                    point = self.gaze_filter.update(clamp_to_screens(point, self.screens))
                     self.message = f"Dual-camera gaze {point[0]:.0f}, {point[1]:.0f} · Ctrl+R to recalibrate"
                 else:
                     self.gaze_filter.reset()
@@ -1392,7 +1402,6 @@ def _run_gui(args: argparse.Namespace) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--self-test", action="store_true", help="run camera-free model and profile checks")
-    parser.add_argument("--camera", type=int, default=0, help="webcam index")
     parser.add_argument(
         "--model", type=Path, default=Path("face_landmarker.task"), help="MediaPipe Face Landmarker model"
     )
