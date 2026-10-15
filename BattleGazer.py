@@ -422,6 +422,7 @@ def _run_gui(args: argparse.Namespace) -> None:
                 self.landmarker.close()
                 raise RuntimeError(f"Camera {camera} reported an invalid frame size")
             self.previous_features: np.ndarray | None = None
+            self.previous_landmarks: np.ndarray | None = None
             self.frame_index = 0
 
         def read(self) -> tuple[np.ndarray, np.ndarray | None]:
@@ -433,9 +434,12 @@ def _run_gui(args: argparse.Namespace) -> None:
             result = self.landmarker.detect_for_video(image, self.frame_index * 33)
             self.frame_index += 1
             features = None
+            self.previous_landmarks = None
             if result.face_landmarks and result.facial_transformation_matrixes:
+                face = result.face_landmarks[0]
+                self.previous_landmarks = np.asarray([(point.x, point.y) for point in face])
                 features = extract_gaze_features(
-                    result.face_landmarks[0],
+                    face,
                     result.facial_transformation_matrixes[0],
                     (self.width, self.height),
                 )
@@ -465,6 +469,13 @@ def _run_gui(args: argparse.Namespace) -> None:
             painter.fillRect(self.rect(), QColor("#10151d"))
             painter.setPen(QColor("#e2e8f0"))
             painter.drawText(24, 32, "BattleGazer  ·  Space: capture target  ·  Esc: quit")
+            if owner.phase in ("calibrating", "validating") and owner.collection is not None:
+                if owner.camera.previous_features is None:
+                    painter.setPen(QColor("#f87171"))
+                    painter.drawText(24, 58, "Tracking lost; move into camera view and wait for reacquisition.")
+                else:
+                    painter.setPen(QColor("#4ade80"))
+                    painter.drawText(24, 58, "Tracking OK · holding target steady")
             if owner.phase in ("calibrating", "validating"):
                 targets = owner.targets if owner.phase == "calibrating" else owner.valid_targets
                 if owner.target_index < len(targets):
@@ -497,7 +508,6 @@ def _run_gui(args: argparse.Namespace) -> None:
                 painter.setPen(QColor("#f8fafc"))
                 painter.drawText(24, self.height() - 30, owner.message)
             painter.end()
-
 
 
     class CalibrationWindow(QMainWindow):
@@ -598,6 +608,10 @@ def _run_gui(args: argparse.Namespace) -> None:
 
         def _update_frame(self) -> None:
             rgb, features = self.camera.read()
+            if self.camera.previous_landmarks is not None and self.phase not in ("calibrating", "validating"):
+                for point in self.camera.previous_landmarks[[33, 133, 159, 145, 468, 362, 263, 386, 374, 473]]:
+                    x, y = int(point[0] * rgb.shape[1]), int(point[1] * rgb.shape[0])
+                    cv2.circle(rgb, (x, y), 3, (50, 220, 120), -1)
             image = QImage(rgb.data, rgb.shape[1], rgb.shape[0], rgb.strides[0], QImage.Format.Format_RGB888)
             self.preview.setPixmap(
                 image.copy().scaled(self.preview.size(), Qt.AspectRatioMode.KeepAspectRatio,
@@ -656,7 +670,12 @@ def _run_gui(args: argparse.Namespace) -> None:
                     self.phase = "uncalibrated"
                     self.message = "Calibration incomplete; retry and collect every target."
                     return
-                self._fit_profile()
+                try:
+                    self._fit_profile()
+                except (OSError, ValueError) as exc:
+                    self.phase = "uncalibrated"
+                    self.message = f"Could not save calibration profile: {exc}"
+                    return
                 self.phase = "validating"
                 self.target_index = 0
                 self.target_samples.clear()
