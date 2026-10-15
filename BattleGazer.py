@@ -269,6 +269,17 @@ def average_predictions(model: GazeModel, samples: Sequence[Sequence[Sequence[fl
     )
 
 
+def calibration_targets(grid_size: int, seed: int, validation: bool = False) -> list[tuple[float, float]]:
+    if grid_size < 2:
+        raise ValueError("Calibration grid must have at least two rows and columns")
+    margin = 0.76 / (2 * grid_size)
+    start, stop = (0.12 + margin, 0.88 - margin) if validation else (0.12, 0.88)
+    positions = np.linspace(start, stop, grid_size)
+    targets = [(float(x), float(y)) for y in positions for x in positions]
+    np.random.default_rng(seed).shuffle(targets)
+    return targets
+
+
 def _run_self_tests() -> None:
     import unittest
 
@@ -382,6 +393,15 @@ def _run_self_tests() -> None:
             with self.assertRaises(ValueError):
                 average_predictions(model, [[]])
 
+        def test_validation_targets_are_spatially_between_calibration_targets(self) -> None:
+            training = calibration_targets(4, 91)
+            validation = calibration_targets(3, 271, validation=True)
+            self.assertEqual(len(training), 16)
+            self.assertEqual(len(validation), 9)
+            self.assertTrue(set(training).isdisjoint(validation))
+            nearest = [min(np.linalg.norm(np.subtract(point, other)) for other in training) for point in validation]
+            self.assertGreater(min(nearest), 0.1)
+
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(GazeCoreTests)
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     if not result.wasSuccessful():
@@ -428,6 +448,8 @@ def _run_gui(args: argparse.Namespace) -> None:
         def read(self) -> tuple[np.ndarray, np.ndarray | None]:
             okay, bgr = self.capture.read()
             if not okay:
+                self.previous_features = None
+                self.previous_landmarks = None
                 return np.zeros((240, 320, 3), dtype=np.uint8), None
             rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
             image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
@@ -476,6 +498,9 @@ def _run_gui(args: argparse.Namespace) -> None:
                 else:
                     painter.setPen(QColor("#4ade80"))
                     painter.drawText(24, 58, "Tracking OK · holding target steady")
+            if owner.phase == "calibrating" and owner.collection is None:
+                painter.setPen(QColor("#f8fafc"))
+                painter.drawText(24, self.height() - 58, "Calibration · look at the center, then press Space to begin.")
             if owner.phase in ("calibrating", "validating"):
                 targets = owner.targets if owner.phase == "calibrating" else owner.valid_targets
                 if owner.target_index < len(targets):
@@ -521,8 +546,8 @@ def _run_gui(args: argparse.Namespace) -> None:
             )
             self.model = GazeModel()
             self.gaze_filter = GazeFilter()
-            self.targets = self._make_targets(16, 91)
-            self.valid_targets = self._make_targets(12, 271)
+            self.targets = calibration_targets(4, 91)
+            self.valid_targets = calibration_targets(3, 271, validation=True)
             self.target_samples: list[list[list[float]]] = []
             self.target_index = 0
             self.collection: tuple[str, int] | None = None
@@ -536,19 +561,6 @@ def _run_gui(args: argparse.Namespace) -> None:
             self.timer = QTimer(self)
             self.timer.timeout.connect(self._update_frame)
             self.timer.start(30)
-
-        @staticmethod
-        def _make_targets(count: int, seed: int) -> list[tuple[float, float]]:
-            rng = np.random.default_rng(seed)
-            if count == 16:
-                grid = [
-                    (float(x), float(y))
-                    for y in np.linspace(0.12, 0.88, 4)
-                    for x in np.linspace(0.10, 0.90, 4)
-                ]
-                rng.shuffle(grid)
-                return grid
-            return [tuple(map(float, point)) for point in rng.uniform(0.12, 0.88, (count, 2))]
 
         def _build_ui(self) -> None:
             self.canvas = CalibrationCanvas(self)
