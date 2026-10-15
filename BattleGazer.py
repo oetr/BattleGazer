@@ -4,8 +4,11 @@
 from __future__ import annotations
 
 import argparse
+import glob
 import json
 import os
+import random
+import subprocess
 import sys
 import tempfile
 import time
@@ -19,22 +22,26 @@ from sklearn.preprocessing import PolynomialFeatures, StandardScaler
 from sklearn.linear_model import Ridge
 
 
-PROFILE_VERSION = 1
+PROFILE_VERSION = 2
 FEATURE_COUNT = 11
 MODEL_ALPHA = 0.01
+DUAL_CAMERA_FEATURE_COUNT = FEATURE_COUNT * 2
 
 
 @dataclass(frozen=True)
 class CalibrationProfile:
-    features: list[list[float]]
+    features: dict[str, list[list[float]]]
     targets: list[list[float]]
-    camera_size: tuple[int, int]
-    screen_geometry: tuple[int, int, int, int]
+    camera_sizes: dict[str, tuple[int, int]]
+    screen_geometries: list[tuple[int, int, int, int]]
 
     def arrays(self) -> tuple[np.ndarray, np.ndarray]:
-        features = np.asarray(self.features, dtype=np.float64)
+        if len(self.features) != 2 or set(self.features) != set(self.camera_sizes):
+            raise ValueError("Calibration profile must include both identified cameras")
+        camera_features = [np.asarray(self.features[key], dtype=np.float64) for key in sorted(self.features)]
+        features = np.concatenate(camera_features, axis=1)
         targets = np.asarray(self.targets, dtype=np.float64)
-        if features.ndim != 2 or features.shape[1] != FEATURE_COUNT:
+        if features.ndim != 2 or features.shape[1] != DUAL_CAMERA_FEATURE_COUNT:
             raise ValueError("Calibration features have an unsupported shape")
         if targets.shape != (len(features), 2) or len(features) < 3:
             raise ValueError("Calibration profile needs at least three feature/target pairs")
@@ -43,15 +50,18 @@ class CalibrationProfile:
         return features, targets
 
     def validate(self) -> None:
-        if len(self.camera_size) != 2 or min(self.camera_size) <= 0:
-            raise ValueError("Invalid camera resolution in calibration profile")
-        if len(self.screen_geometry) != 4 or min(self.screen_geometry[2:]) <= 0:
-            raise ValueError("Invalid screen geometry in calibration profile")
+        if any(len(size) != 2 or min(size) <= 0 for size in self.camera_sizes.values()):
+            raise ValueError("Invalid camera resolutions in calibration profile")
+        if not self.screen_geometries or any(
+            len(geometry) != 4 or min(geometry[2:]) <= 0 for geometry in self.screen_geometries
+        ):
+            raise ValueError("Invalid display geometry in calibration profile")
         self.arrays()
 
 
 class GazeModel:
-    def __init__(self) -> None:
+    def __init__(self, feature_count: int = FEATURE_COUNT) -> None:
+        self.feature_count = feature_count
         self._model = make_pipeline(
             PolynomialFeatures(degree=2, include_bias=False),
             StandardScaler(),
@@ -61,8 +71,8 @@ class GazeModel:
     def fit(self, features: Sequence[Sequence[float]], targets: Sequence[Sequence[float]]) -> None:
         x = np.asarray(features, dtype=np.float64)
         y = np.asarray(targets, dtype=np.float64)
-        if x.ndim != 2 or x.shape[1] != FEATURE_COUNT:
-            raise ValueError(f"Expected an (n, {FEATURE_COUNT}) feature matrix")
+        if x.ndim != 2 or x.shape[1] != self.feature_count:
+            raise ValueError(f"Expected an (n, {self.feature_count}) feature matrix")
         if y.shape != (len(x), 2) or len(x) < 3:
             raise ValueError("Expected at least three paired screen-coordinate targets")
         if not np.isfinite(x).all() or not np.isfinite(y).all():
@@ -71,8 +81,8 @@ class GazeModel:
 
     def predict(self, features: Sequence[float]) -> tuple[float, float]:
         row = np.asarray(features, dtype=np.float64)
-        if row.shape != (FEATURE_COUNT,) or not np.isfinite(row).all():
-            raise ValueError(f"Expected {FEATURE_COUNT} finite gaze features")
+        if row.shape != (self.feature_count,) or not np.isfinite(row).all():
+            raise ValueError(f"Expected {self.feature_count} finite gaze features")
         prediction = self._model.predict(row.reshape(1, -1))[0]
         return float(prediction[0]), float(prediction[1])
 
@@ -81,8 +91,8 @@ def save_profile(path: Path, profile: CalibrationProfile) -> None:
     profile.validate()
     payload = {
         "version": PROFILE_VERSION,
-        "camera_size": list(profile.camera_size),
-        "screen_geometry": list(profile.screen_geometry),
+        "camera_sizes": {key: list(size) for key, size in profile.camera_sizes.items()},
+        "screen_geometries": [list(geometry) for geometry in profile.screen_geometries],
         "features": profile.features,
         "targets": profile.targets,
     }
@@ -109,8 +119,8 @@ def load_profile(path: Path) -> CalibrationProfile:
     profile = CalibrationProfile(
         features=payload["features"],
         targets=payload["targets"],
-        camera_size=tuple(payload["camera_size"]),
-        screen_geometry=tuple(payload["screen_geometry"]),
+        camera_sizes={key: tuple(size) for key, size in payload["camera_sizes"].items()},
+        screen_geometries=[tuple(geometry) for geometry in payload["screen_geometries"]],
     )
     profile.validate()
     return profile
@@ -279,6 +289,71 @@ def calibration_targets(grid_size: int, seed: int, validation: bool = False) -> 
     return targets
 
 
+def discover_cameras() -> list[tuple[str, str]]:
+    devices: list[tuple[str, str]] = []
+    for path in sorted(glob.glob("/dev/v4l/by-id/*video-index0")):
+        name = Path(path).name
+        if "C920" in name:
+            serial = name.rsplit("_", 1)[-1].split("-video-index", 1)[0]
+            devices.append((serial, path))
+    return sorted(devices)
+
+
+def desktop_geometry(screens: Sequence[Sequence[int]]) -> tuple[int, int, int, int]:
+    if not screens:
+        raise ValueError("At least one display is required")
+    left = min(screen[0] for screen in screens)
+    top = min(screen[1] for screen in screens)
+    right = max(screen[0] + screen[2] for screen in screens)
+    bottom = max(screen[1] + screen[3] for screen in screens)
+    return left, top, right - left, bottom - top
+
+
+def desktop_targets(
+    screens: Sequence[tuple[int, int, int, int]], grid_size: int, seed: int, validation: bool = False
+) -> list[tuple[float, float]]:
+    targets: list[tuple[float, float]] = []
+    for index, (x, y, width, height) in enumerate(screens):
+        targets.extend(
+            screen_point(point, (x, y, width, height))
+            for point in calibration_targets(grid_size, seed + index, validation)
+        )
+    return targets
+
+
+def moving_targets(
+    screen: tuple[int, int, int, int],
+    duration: float = 5.0,
+    sample_rate: int = 20,
+    pattern_index: int = 0,
+) -> list[tuple[float, float, float]]:
+    if duration <= 0 or sample_rate <= 0:
+        raise ValueError("Movement duration and sample rate must be positive")
+    x, y, width, height = screen
+    margin_x, margin_y = width * 0.1, height * 0.1
+    points = (
+        (0.1, 0.5, 0.9, 0.5),
+        (0.5, 0.1, 0.5, 0.9),
+        (0.1, 0.1, 0.9, 0.9),
+        (0.9, 0.1, 0.1, 0.9),
+        (0.1, 0.1, 0.9, 0.1),
+        (0.9, 0.1, 0.9, 0.9),
+        (0.9, 0.9, 0.1, 0.9),
+        (0.1, 0.9, 0.1, 0.1),
+    )
+    pattern = points[pattern_index % len(points)]
+    count = max(2, int(round(duration * sample_rate)))
+    start_time = time.monotonic()
+    return [
+        (
+            start_time + index * duration / count,
+            x + margin_x + (pattern[0] + (pattern[2] - pattern[0]) * index / (count - 1)) * (width - 2 * margin_x),
+            y + margin_y + (pattern[1] + (pattern[3] - pattern[1]) * index / (count - 1)) * (height - 2 * margin_y),
+        )
+        for index in range(count)
+    ]
+
+
 def _run_self_tests() -> None:
     import unittest
 
@@ -303,18 +378,22 @@ def _run_self_tests() -> None:
             self.assertLess(float(np.percentile(error, 90)), 4.0)
 
         def test_profile_round_trip_rebuilds_model(self) -> None:
-            features = self.rng.uniform(-1, 1, size=(40, FEATURE_COUNT))
-            targets = self.mapping(features)
+            features = self.rng.uniform(-1, 1, size=(40, DUAL_CAMERA_FEATURE_COUNT))
+            targets = self.mapping(features[:, :FEATURE_COUNT])
+            split = features.shape[1] // 2
             profile = CalibrationProfile(
-                features.tolist(), targets.tolist(), (1280, 720), (1920, 0, 2560, 1440)
+                {"42FF666F": features[:, :split].tolist(), "53D5706F": features[:, split:].tolist()},
+                targets.tolist(),
+                {"42FF666F": (640, 480), "53D5706F": (640, 480)},
+                [(0, 0, 1920, 1080), (1920, 0, 1920, 1080)],
             )
             with tempfile.TemporaryDirectory() as directory:
                 path = Path(directory) / "calibration.json"
                 save_profile(path, profile)
                 loaded = load_profile(path)
-                self.assertEqual(loaded.camera_size, profile.camera_size)
-                self.assertEqual(loaded.screen_geometry, profile.screen_geometry)
-                model = GazeModel()
+                self.assertEqual(loaded.camera_sizes, profile.camera_sizes)
+                self.assertEqual(loaded.screen_geometries, profile.screen_geometries)
+                model = GazeModel(DUAL_CAMERA_FEATURE_COUNT)
                 model.fit(*loaded.arrays())
                 np.testing.assert_allclose(model.predict(features[0]), targets[0], atol=2.0)
 
@@ -340,10 +419,10 @@ def _run_self_tests() -> None:
             with self.assertRaises(ValueError):
                 model.fit([[0.0] * FEATURE_COUNT] * 3, [[0.0, 0.0], [1.0, 1.0]])
             profile = CalibrationProfile(
-                [[float("nan")] * FEATURE_COUNT] * 3,
+                {"left": [[float("nan")] * FEATURE_COUNT] * 3, "right": [[0.0] * FEATURE_COUNT] * 3},
                 [[0.0, 0.0]] * 3,
-                (640, 480),
-                (0, 0, 1920, 1080),
+                {"left": (640, 480), "right": (640, 480)},
+                [(0, 0, 1920, 1080)],
             )
             with self.assertRaises(ValueError):
                 profile.validate()
@@ -400,6 +479,26 @@ def _run_self_tests() -> None:
             self.assertTrue(set(training).isdisjoint(validation))
             nearest = [min(np.linalg.norm(np.subtract(point, other)) for other in training) for point in validation]
             self.assertGreater(min(nearest), 0.1)
+
+        def test_dual_monitor_targets_skip_gap_and_motion_paths_cover_lines(self) -> None:
+            displays = [(0, 0, 1920, 1080), (2000, 100, 1920, 1080)]
+            desktop = desktop_geometry(displays)
+            self.assertEqual(desktop, (0, 0, 3920, 1180))
+            points = desktop_targets(displays, 5, 19)
+            self.assertEqual(len(points), 50)
+            self.assertTrue(all(0 <= x < 1920 or 2000 <= x < 3920 for x, _ in points))
+            for pattern in range(8):
+                screen = displays[pattern % 2]
+                path = moving_targets(screen, duration=5.0, sample_rate=20, pattern_index=pattern)
+                self.assertEqual(len(path), 100)
+                self.assertAlmostEqual(path[-1][0] - path[0][0], 4.95, delta=0.01)
+                self.assertTrue(all(screen[0] <= x < screen[0] + screen[2] for _, x, _ in path))
+
+        def test_c920_discovery_uses_stable_capture_paths_and_serials(self) -> None:
+            cameras = discover_cameras()
+            self.assertEqual([serial for serial, _ in cameras], ["42FF666F", "53D5706F"])
+            self.assertTrue(all("video-index0" in path for _, path in cameras))
+            self.assertFalse(any("video-index1" in path for _, path in cameras))
 
         def test_space_shortcut_works_with_canvas_focused(self) -> None:
             import os
