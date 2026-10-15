@@ -732,6 +732,7 @@ window.close()
 
         def test_each_overlay_selects_targets_from_its_monitor(self) -> None:
             screens = [(0, 0, 1920, 1080), (1920, 0, 1920, 1080)]
+
             targets = desktop_targets(screens, 5, 91)
             groups = targets_by_screen(targets, screens)
             global_index = len(groups[0])
@@ -900,7 +901,7 @@ def _run_gui(args: argparse.Namespace) -> None:
             painter.setPen(QColor("#e2e8f0"))
             painter.drawText(24, 32, "BattleGazer  ·  Space: capture target  ·  Esc: quit")
             if owner.phase in ("calibrating", "validating", "moving"):
-                ready = all(
+                ready = owner.camera_thread_started and all(
                     owner.camera_frames.get(serial, (0, None, None, 0))[1] is not None
                     for serial in owner.camera_ids
                 )
@@ -1028,10 +1029,10 @@ def _run_gui(args: argparse.Namespace) -> None:
                 self._load_existing_profile()
             self.camera_thread = CameraThread(self.camera_workers)
             self.camera_thread.failure.connect(self._on_camera_failure)
+            self.camera_thread_started = False
             self.timer = QTimer(self)
             self.timer.timeout.connect(self._update_frame)
             self.timer.start(20)
-            self.camera_thread.start()
             self.smoke_pairs = 0
             self.smoke_valid = {serial: 0 for serial in self.camera_ids}
             self.smoke_duration = args.smoke_duration
@@ -1065,7 +1066,6 @@ def _run_gui(args: argparse.Namespace) -> None:
         def _build_ui(self) -> None:
             self.targets_by_screen = targets_by_screen(self.targets, self.screens)
             self.valid_targets_by_screen = targets_by_screen(self.valid_targets, self.screens)
-        def _build_ui(self) -> None:
             self.display_canvases = [
                 CalibrationCanvas(self, self.camera_ids, geometry, index)
                 for index, geometry in enumerate(self.screens)
@@ -1096,6 +1096,8 @@ def _run_gui(args: argparse.Namespace) -> None:
                 canvas.setGeometry(screen.geometry())
                 canvas.showFullScreen()
                 canvas.raise_()
+            self.camera_thread.start()
+            self.camera_thread_started = True
 
         def _update_canvases(self) -> None:
             for canvas in self.display_canvases:
@@ -1178,6 +1180,8 @@ def _run_gui(args: argparse.Namespace) -> None:
 
         def _update_frame(self) -> None:
             now = time.monotonic()
+            if not self.camera_thread_started:
+                return
             self.camera_frames = {serial: self.camera_thread.snapshot(serial) for serial in self.camera_ids}
             if now - getattr(self, "last_preview_update", 0.0) >= 0.1:
                 target_height = min(200, max(120, self.screen_geometry[3] // 6))
