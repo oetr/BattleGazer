@@ -837,14 +837,13 @@ def _run_gui(args: argparse.Namespace) -> None:
             self.screen_geometry = geometry
             self.camera_ids = list(camera_ids)
             self.previews = {}
-            for index, serial in enumerate(self.camera_ids):
+            for serial in self.camera_ids:
                 preview = QLabel(self)
                 preview.setStyleSheet("border: 2px solid #64748b; background: #151922")
                 preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
                 preview.setToolTip(f"C920 {serial}")
                 preview.hide()
                 self.previews[serial] = preview
-                setattr(owner, f"preview_{index}", preview)
 
         def resizeEvent(self, event: object) -> None:
             for index, preview in enumerate(self.previews.values()):
@@ -1134,7 +1133,7 @@ def _run_gui(args: argparse.Namespace) -> None:
                 _, self.moving_point = self.move_path[self.move_index]
                 pair_time = tuple(self.camera_frames[serial][0] for serial in self.camera_ids)
                 if pair is not None and pair_time != self.last_collected_pair:
-                    self.movement_samples.append((now, pair))
+                    self.movement_samples.append((sum(pair_time) / 2, pair))
                     self.last_collected_pair = pair_time
                 if elapsed >= 5.2:
                     self._finish_motion()
@@ -1319,12 +1318,14 @@ def _run_gui(args: argparse.Namespace) -> None:
             self.canvas.update()
 
         def _start_motion(self) -> None:
-            screen = self.screens[self.pattern_index % len(self.screens)]
+            screen_index = self.pattern_index % len(self.screens)
+            screen = self.screens[screen_index]
+            pattern_index = self.pattern_index // len(self.screens)
             self.moving_origin = time.monotonic()
             self.move_path = [
                 (self.moving_origin + timestamp, x, y)
                 for timestamp, x, y in moving_targets(
-                    screen, duration=5.0, sample_rate=20, pattern_index=self.pattern_index
+                    screen, duration=5.0, sample_rate=20, pattern_index=pattern_index
                 )
             ]
             self.move_index = 0
@@ -1332,7 +1333,7 @@ def _run_gui(args: argparse.Namespace) -> None:
             self.last_collected_pair = None
             self.phase = "moving"
             rounds = ("Move only your eyes", "Track with relaxed head turns", "Lean gently while tracking")
-            round_index = self.pattern_index // len(self.screens)
+            round_index = pattern_index
             prompt = rounds[round_index % len(rounds)]
             if round_index >= len(rounds):
                 prompt += " and slowly move your head and body"
