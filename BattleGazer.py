@@ -6,7 +6,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
@@ -118,6 +120,7 @@ def validation_summary(
     targets: Sequence[Sequence[float]],
     predictions: Sequence[Sequence[float]],
     screen_size: tuple[int, int],
+    screen_origin: tuple[int, int] = (0, 0),
 ) -> dict[str, float]:
     actual = np.asarray(targets, dtype=np.float64)
     estimated = np.asarray(predictions, dtype=np.float64)
@@ -130,15 +133,140 @@ def validation_summary(
         raise ValueError("Screen dimensions must be positive")
     errors = np.linalg.norm(actual - estimated, axis=1)
     result = {"median_error": float(np.median(errors)), "p90_error": float(np.percentile(errors, 90))}
-    aspect = width / height
+    origin_x, origin_y = screen_origin
     for area in (0.1, 0.2, 0.3):
-        crop_width = width * np.sqrt(area * aspect)
-        crop_height = height * np.sqrt(area / aspect)
-        inside = (np.abs(actual[:, 0] - estimated[:, 0]) <= crop_width / 2) & (
-            np.abs(actual[:, 1] - estimated[:, 1]) <= crop_height / 2
-        )
-        result[f"crop_{int(area * 100)}"] = float(np.mean(inside))
+        covered = []
+        for target, prediction in zip(actual, estimated):
+            x, y, crop_width, crop_height = crop_geometry(
+                (prediction[0] - origin_x, prediction[1] - origin_y), (width, height), area
+            )
+            target_x, target_y = target - (origin_x, origin_y)
+            covered.append(x <= target_x <= x + crop_width and y <= target_y <= y + crop_height)
+        result[f"crop_{int(area * 100)}"] = float(np.mean(covered))
     return result
+
+
+def extract_gaze_features(
+    landmarks: Sequence[object], transformation: Sequence[Sequence[float]], frame_size: tuple[int, int]
+) -> np.ndarray | None:
+    points = np.asarray(
+        [(point.x, point.y) if hasattr(point, "x") else point[:2] for point in landmarks],
+        dtype=np.float64,
+    )
+    matrix_data = transformation.data if hasattr(transformation, "data") else transformation
+    matrix = np.asarray(matrix_data, dtype=np.float64)
+    if matrix.size == 16:
+        matrix = matrix.reshape(4, 4)
+    if points.shape[0] < 478 or matrix.shape != (4, 4) or min(frame_size) <= 0:
+        return None
+    if not np.isfinite(points).all() or not np.isfinite(matrix).all():
+        return None
+    if abs(float(np.linalg.det(matrix[:3, :3]))) < 1e-8:
+        return None
+
+    features: list[float] = []
+    frame_width, frame_height = frame_size
+    for first, second, upper, lower, iris_start in (
+        (33, 133, 159, 145, 468),
+        (362, 263, 386, 374, 473),
+    ):
+        corner_a, corner_b = points[[first, second]] * (frame_width, frame_height)
+        eye_width = float(np.linalg.norm(corner_b - corner_a))
+        horizontal_width = float(abs(corner_b[0] - corner_a[0]))
+        if eye_width < 1e-4 or horizontal_width < 1e-4:
+            return None
+        iris_center = points[iris_start : iris_start + 5].mean(axis=0) * (frame_width, frame_height)
+        features.extend(
+            (
+                float((iris_center[0] - corner_a[0]) / (corner_b[0] - corner_a[0])),
+                float((iris_center[1] - (corner_a[1] + corner_b[1]) / 2) / eye_width),
+            )
+        )
+        openness = float(abs(points[upper, 1] - points[lower, 1]) * frame_height / eye_width)
+        if openness < 0.08:
+            return None
+        features.append(openness)
+
+    low = points[:, :2].min(axis=0)
+    high = points[:, :2].max(axis=0)
+    features.extend((float(low[0] + high[0] - 1), float(low[1] + high[1] - 1)))
+
+    rotation = matrix[:3, :3]
+    singular = np.hypot(rotation[0, 0], rotation[1, 0]) < 1e-6
+    if not singular:
+        roll = np.arctan2(rotation[2, 1], rotation[2, 2])
+        pitch = np.arctan2(-rotation[2, 0], np.hypot(rotation[0, 0], rotation[1, 0]))
+        yaw = np.arctan2(rotation[1, 0], rotation[0, 0])
+    else:
+        roll = np.arctan2(-rotation[1, 2], rotation[1, 1])
+        pitch = np.arctan2(-rotation[2, 0], np.hypot(rotation[0, 0], rotation[1, 0]))
+        yaw = 0.0
+    features.extend(float(np.clip(angle / (np.pi / 4), -1, 1)) for angle in (yaw, pitch, roll))
+    result = np.asarray(features, dtype=np.float64)
+    if result.shape != (FEATURE_COUNT,) or not np.isfinite(result).all():
+        return None
+    return result
+
+
+class GazeFilter:
+    def __init__(self, alpha: float = 0.35) -> None:
+        if not 0 < alpha <= 1:
+            raise ValueError("Filter alpha must be in (0, 1]")
+        self.alpha = alpha
+        self._value: np.ndarray | None = None
+
+    def update(self, point: Sequence[float]) -> tuple[float, float]:
+        value = np.asarray(point, dtype=np.float64)
+        if value.shape != (2,) or not np.isfinite(value).all():
+            raise ValueError("Expected two finite gaze coordinates")
+        if self._value is None:
+            self._value = value.copy()
+        else:
+            self._value += self.alpha * (value - self._value)
+        return float(self._value[0]), float(self._value[1])
+
+    def reset(self) -> None:
+        self._value = None
+
+    @property
+    def value(self) -> tuple[float, float] | None:
+        if self._value is None:
+            return None
+        return float(self._value[0]), float(self._value[1])
+
+
+def crop_geometry(
+    point: Sequence[float], screen_size: tuple[int, int], area: float = 0.2
+) -> tuple[int, int, int, int]:
+    x, y = (float(value) for value in point)
+    screen_width, screen_height = screen_size
+    if screen_width <= 0 or screen_height <= 0 or not 0 < area <= 1:
+        raise ValueError("Invalid screen size or crop area")
+    width = min(screen_width, int(round(screen_width * np.sqrt(area))))
+    height = min(screen_height, int(round(screen_height * np.sqrt(area))))
+    left = int(round(x - width / 2))
+    top = int(round(y - height / 2))
+    left = max(0, min(screen_width - width, left))
+    top = max(0, min(screen_height - height, top))
+    return left, top, width, height
+
+
+def screen_point(
+    fraction: Sequence[float], geometry: tuple[int, int, int, int]
+) -> tuple[float, float]:
+    origin_x, origin_y, width, height = geometry
+    if len(fraction) != 2 or width <= 0 or height <= 0:
+        raise ValueError("Invalid normalized point or screen geometry")
+    return origin_x + fraction[0] * width, origin_y + fraction[1] * height
+
+
+def average_predictions(model: GazeModel, samples: Sequence[Sequence[Sequence[float]]]) -> np.ndarray:
+    if not samples or any(not group for group in samples):
+        raise ValueError("Each validation target needs gaze samples")
+    return np.asarray(
+        [np.mean([model.predict(sample) for sample in group], axis=0) for group in samples],
+        dtype=np.float64,
+    )
 
 
 def _run_self_tests() -> None:
@@ -185,8 +313,15 @@ def _run_self_tests() -> None:
             estimated = actual + np.array([[0, 0], [20, 10], [300, 200]])
             result = validation_summary(actual, estimated, (1800, 1000))
             self.assertEqual(result["median_error"], np.median([0, np.hypot(20, 10), np.hypot(300, 200)]))
-            self.assertEqual(result["crop_10"], 2 / 3)
+            self.assertEqual(result["crop_10"], 1.0)
             self.assertEqual(result["crop_30"], 1.0)
+            origin_result = validation_summary(
+                [[2100, 100], [2900, 500], [3700, 900]],
+                [[2100, 100], [2920, 510], [4000, 1100]],
+                (1800, 1000),
+                (2000, 0),
+            )
+            self.assertEqual(origin_result["crop_10"], 1.0)
 
         def test_invalid_calibration_shapes_and_nonfinite_data_are_rejected(self) -> None:
             model = GazeModel()
@@ -203,20 +338,404 @@ def _run_self_tests() -> None:
             with self.assertRaises(ValueError):
                 profile.validate()
 
+        def test_landmark_features_are_finite_and_blinks_are_rejected(self) -> None:
+            points = np.full((478, 2), 0.5)
+            points[:, 0] = np.linspace(0.2, 0.8, len(points))
+            points[:, 1] = np.linspace(0.3, 0.7, len(points))
+            points[33], points[133] = (0.2, 0.4), (0.4, 0.4)
+            points[159], points[145] = (0.3, 0.37), (0.3, 0.43)
+            points[468:473] = (0.3, 0.4)
+            points[362], points[263] = (0.6, 0.4), (0.8, 0.4)
+            points[386], points[374] = (0.7, 0.37), (0.7, 0.43)
+            points[473:478] = (0.7, 0.4)
+            features = extract_gaze_features([tuple(point) for point in points], np.eye(4), (640, 480))
+            self.assertIsNotNone(features)
+            self.assertEqual(features.shape, (FEATURE_COUNT,))
+            self.assertTrue(np.isfinite(features).all())
+            points[159, 1] = points[145, 1]
+            self.assertIsNone(extract_gaze_features([tuple(point) for point in points], np.eye(4), (640, 480)))
+
+        def test_filter_and_crop_geometry_handle_edges_and_reset(self) -> None:
+            gaze_filter = GazeFilter(alpha=0.5)
+            self.assertEqual(gaze_filter.update((10, 20)), (10, 20))
+            self.assertEqual(gaze_filter.update((30, 40)), (20, 30))
+            gaze_filter.reset()
+            self.assertEqual(gaze_filter.update((30, 40)), (30, 40))
+            x, y, width, height = crop_geometry((0, 0), (1920, 1080))
+            self.assertEqual((x, y), (0, 0))
+            self.assertAlmostEqual(width * height / (1920 * 1080), 0.2, delta=0.002)
+            self.assertAlmostEqual(width / height, 1920 / 1080, delta=0.01)
+            self.assertEqual(crop_geometry((960, 540), (1920, 1080), area=1), (0, 0, 1920, 1080))
+
+        def test_holdout_averaging_and_monitor_origin(self) -> None:
+            training = self.rng.uniform(-1, 1, size=(60, FEATURE_COUNT))
+            model = GazeModel()
+            model.fit(training, self.mapping(training))
+            features = self.rng.uniform(-0.8, 0.8, size=(3, FEATURE_COUNT))
+            groups = [[row, row + 0.001] for row in features]
+            predicted = average_predictions(model, groups)
+            expected = np.asarray(
+                [np.mean([model.predict(row) for row in group], axis=0) for group in groups]
+            )
+            np.testing.assert_allclose(predicted, expected, atol=1e-9)
+            self.assertEqual(screen_point((0.5, 0.25), (1920, 100, 2560, 1440)), (3200, 460))
+            with self.assertRaises(ValueError):
+                average_predictions(model, [[]])
+
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(GazeCoreTests)
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     if not result.wasSuccessful():
         raise SystemExit(1)
 
 
+def _run_gui(args: argparse.Namespace) -> None:
+    try:
+        import cv2
+        import mediapipe as mp
+        from PySide6.QtCore import Qt, QTimer
+        from PySide6.QtGui import QColor, QImage, QPainter, QPen
+        from PySide6.QtWidgets import QApplication, QLabel, QMainWindow, QWidget
+    except ImportError as exc:
+        raise SystemExit(
+            f"Missing GUI/tracking dependency: {exc.name}. Install MediaPipe and PySide6, "
+            "and keep only one OpenCV package installed."
+        ) from exc
+
+    class CameraWorker:
+        def __init__(self, camera: int, model_path: Path) -> None:
+            self.landmarker = mp.tasks.vision.FaceLandmarker.create_from_options(
+                mp.tasks.vision.FaceLandmarkerOptions(
+                    base_options=mp.tasks.BaseOptions(model_asset_path=str(model_path)),
+                    running_mode=mp.tasks.vision.RunningMode.VIDEO,
+                    num_faces=1,
+                    output_facial_transformation_matrixes=True,
+                )
+            )
+            self.capture = cv2.VideoCapture(camera)
+            if not self.capture.isOpened():
+                self.landmarker.close()
+                raise RuntimeError(f"Could not open camera {camera}")
+            self.width = int(self.capture.get(cv2.CAP_PROP_FRAME_WIDTH))
+            self.height = int(self.capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
+            if self.width <= 0 or self.height <= 0:
+                self.capture.release()
+                self.landmarker.close()
+                raise RuntimeError(f"Camera {camera} reported an invalid frame size")
+            self.previous_features: np.ndarray | None = None
+            self.frame_index = 0
+
+        def read(self) -> tuple[np.ndarray, np.ndarray | None]:
+            okay, bgr = self.capture.read()
+            if not okay:
+                return np.zeros((240, 320, 3), dtype=np.uint8), None
+            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+            image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+            result = self.landmarker.detect_for_video(image, self.frame_index * 33)
+            self.frame_index += 1
+            features = None
+            if result.face_landmarks and result.facial_transformation_matrixes:
+                features = extract_gaze_features(
+                    result.face_landmarks[0],
+                    result.facial_transformation_matrixes[0],
+                    (self.width, self.height),
+                )
+            self.previous_features = features
+            return rgb, features
+
+        def close(self) -> None:
+            self.capture.release()
+            self.landmarker.close()
+
+    class CalibrationCanvas(QWidget):
+        def __init__(self, owner: object) -> None:
+            super().__init__()
+            self.owner = owner
+            self.preview = QLabel(self)
+            self.preview.setStyleSheet("border: 2px solid #64748b; background: #151922")
+            self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.preview.hide()
+
+        def resizeEvent(self, event: object) -> None:
+            self.preview.setGeometry(max(12, self.width() - 340), 36, 320, 240)
+            super().resizeEvent(event)
+
+        def paintEvent(self, event: object) -> None:
+            owner = self.owner
+            painter = QPainter(self)
+            painter.fillRect(self.rect(), QColor("#10151d"))
+            painter.setPen(QColor("#e2e8f0"))
+            painter.drawText(24, 32, "BattleGazer  ·  Space: capture target  ·  Esc: quit")
+            if owner.phase in ("calibrating", "validating"):
+                targets = owner.targets if owner.phase == "calibrating" else owner.valid_targets
+                if owner.target_index < len(targets):
+                    fraction = targets[owner.target_index]
+                    x, y = int(fraction[0] * self.width()), int(fraction[1] * self.height())
+                    painter.setPen(QPen(QColor("#fbbf24"), 3))
+                    painter.setBrush(QColor("#fbbf24"))
+                    painter.drawEllipse(x - 13, y - 13, 26, 26)
+                    painter.setBrush(Qt.BrushStyle.NoBrush)
+                    painter.drawEllipse(x - 23, y - 23, 46, 46)
+                    count = len(owner.target_samples[-1]) if owner.collection is not None else 0
+                    suffix = f"  ·  {count}/24 samples" if owner.collection is not None else ""
+                    painter.setPen(QColor("#f8fafc"))
+                    painter.drawText(
+                        24,
+                        self.height() - 30,
+                        f"{owner.phase.title()}  ·  target {owner.target_index + 1}/{len(targets)}{suffix}",
+                    )
+            elif owner.phase == "live" and owner.gaze_filter.value is not None:
+                point = owner.gaze_filter.value
+                x = int(point[0] - owner.screen.x())
+                y = int(point[1] - owner.screen.y())
+                crop = crop_geometry((x, y), (owner.screen.width(), owner.screen.height()))
+                painter.setPen(QPen(QColor("#4ade80"), 2))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawEllipse(x - 8, y - 8, 16, 16)
+                painter.drawRect(*crop)
+                painter.drawText(24, self.height() - 30, owner.message)
+            else:
+                painter.setPen(QColor("#f8fafc"))
+                painter.drawText(24, self.height() - 30, owner.message)
+            painter.end()
+
+
+
+    class CalibrationWindow(QMainWindow):
+        def __init__(self) -> None:
+            super().__init__()
+            self.setWindowTitle("BattleGazer")
+            self.camera = CameraWorker(args.camera, args.model)
+            self.screen = QApplication.primaryScreen().geometry()
+            self.screen_geometry = (
+                self.screen.x(), self.screen.y(), self.screen.width(), self.screen.height()
+            )
+            self.model = GazeModel()
+            self.gaze_filter = GazeFilter()
+            self.targets = self._make_targets(16, 91)
+            self.valid_targets = self._make_targets(12, 271)
+            self.target_samples: list[list[list[float]]] = []
+            self.target_index = 0
+            self.collection: tuple[str, int] | None = None
+            self.collect_after = 0.0
+            self.phase = "uncalibrated"
+            self.profile: CalibrationProfile | None = None
+            self.message = "Start calibration. Look at each target and press Space when ready."
+            self._build_ui()
+            if args.profile.exists():
+                self._load_existing_profile()
+            self.timer = QTimer(self)
+            self.timer.timeout.connect(self._update_frame)
+            self.timer.start(30)
+
+        @staticmethod
+        def _make_targets(count: int, seed: int) -> list[tuple[float, float]]:
+            rng = np.random.default_rng(seed)
+            if count == 16:
+                grid = [
+                    (float(x), float(y))
+                    for y in np.linspace(0.12, 0.88, 4)
+                    for x in np.linspace(0.10, 0.90, 4)
+                ]
+                rng.shuffle(grid)
+                return grid
+            return [tuple(map(float, point)) for point in rng.uniform(0.12, 0.88, (count, 2))]
+
+        def _build_ui(self) -> None:
+            self.canvas = CalibrationCanvas(self)
+            self.canvas.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            self.preview = self.canvas.preview
+            self.setCentralWidget(self.canvas)
+
+        def _load_existing_profile(self) -> None:
+            try:
+                self.profile = load_profile(args.profile)
+            except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+                self.message = f"Could not load calibration: {exc}. Start calibration."
+                return
+            if self.profile.camera_size != (self.camera.width, self.camera.height):
+                self.profile = None
+                self.message = "Camera resolution changed; calibrate again."
+                return
+            if self.profile.screen_geometry != self.screen_geometry:
+                self.message = "Monitor geometry changed; recalibrate before using this profile."
+                return
+            self.model.fit(*self.profile.arrays())
+            self.phase = "live"
+            self.message = "Calibration loaded. Press Ctrl+R to recalibrate."
+
+        def handle_key(self, event: object) -> None:
+            key = event.key()
+            if key == Qt.Key.Key_Space:
+                self._start_or_advance()
+            elif key == Qt.Key.Key_Escape:
+                self.close()
+            elif key == Qt.Key.Key_R and event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+                self.phase = "uncalibrated"
+                self.collection = None
+                self.target_samples.clear()
+                self.message = "Start calibration. Look at each target and press Space to begin."
+                self.canvas.update()
+
+        def _start_or_advance(self) -> None:
+            if self.phase in ("uncalibrated", "live", "loaded"):
+                self.phase = "calibrating"
+                self.target_samples.clear()
+                self.target_index = 0
+                self.collection = None
+                self.gaze_filter.reset()
+                self.message = "Look at each target, let your gaze settle, then press Space."
+            elif self.phase in ("calibrating", "validating"):
+                if self.collection is None:
+                    targets = self.targets if self.phase == "calibrating" else self.valid_targets
+                    if self.target_index >= len(targets):
+                        self._finish_phase()
+                        return
+                    self.target_samples.append([])
+                    self.collection = (self.phase, len(self.target_samples) - 1)
+                    self.collect_after = time.monotonic() + 0.65
+                    self.message = "Hold gaze on the lit target while samples are collected."
+            self.canvas.update()
+
+        def _update_frame(self) -> None:
+            rgb, features = self.camera.read()
+            image = QImage(rgb.data, rgb.shape[1], rgb.shape[0], rgb.strides[0], QImage.Format.Format_RGB888)
+            self.preview.setPixmap(
+                image.copy().scaled(self.preview.size(), Qt.AspectRatioMode.KeepAspectRatio,
+                                    Qt.TransformationMode.SmoothTransformation)
+            )
+            self.preview.setVisible(self.phase not in ("calibrating", "validating"))
+            if self.collection is not None and features is not None and time.monotonic() >= self.collect_after:
+                phase, start = self.collection
+                self.target_samples[start].append(features.tolist())
+                if len(self.target_samples[start]) >= 24:
+                    self.collection = None
+                    self.target_index += 1
+                    targets = self.targets if phase == "calibrating" else self.valid_targets
+                    if self.target_index >= len(targets):
+                        self._finish_phase()
+                    else:
+                        self.message = (
+                            f"{phase.title()} target {self.target_index + 1}/{len(targets)}. "
+                            "Look at the target and press Space."
+                        )
+            elif self.phase == "live" and features is not None:
+                prediction = np.clip(
+                    self.model.predict(features),
+                    (self.screen.x(), self.screen.y()),
+                    (self.screen.x() + self.screen.width() - 1, self.screen.y() + self.screen.height() - 1),
+                )
+                point = self.gaze_filter.update(prediction)
+                self.message = f"Gaze {point[0]:.0f}, {point[1]:.0f} · Ctrl+R to recalibrate"
+            elif self.phase == "live":
+                self.gaze_filter.reset()
+                self.message = "Face, eyes, or tracking quality lost."
+            if args.jsonl:
+                point = self.gaze_filter.value if features is not None and self.phase == "live" else None
+                record = {
+                    "timestamp": time.time(),
+                    "valid": point is not None,
+                    "x": None if point is None else float(point[0]),
+                    "y": None if point is None else float(point[1]),
+                    "screen": list(self.screen_geometry),
+                }
+                if point is not None:
+                    record["crop"] = list(
+                        crop_geometry(
+                            (point[0] - self.screen.x(), point[1] - self.screen.y()),
+                            (self.screen.width(), self.screen.height()),
+                        )
+                    )
+                print(json.dumps(record, separators=(",", ":")), file=sys.stdout, flush=True)
+            self.canvas.update()
+
+        def _finish_phase(self) -> None:
+            if self.phase == "calibrating":
+                if len(self.target_samples) != len(self.targets) or any(
+                    len(samples) < 24 for samples in self.target_samples
+                ):
+                    self.phase = "uncalibrated"
+                    self.message = "Calibration incomplete; retry and collect every target."
+                    return
+                self._fit_profile()
+                self.phase = "validating"
+                self.target_index = 0
+                self.target_samples.clear()
+                self.message = "Hold-out validation. Look at each target and press Space."
+                self.canvas.update()
+            elif self.phase == "validating":
+                if len(self.target_samples) != len(self.valid_targets) or any(
+                    not samples for samples in self.target_samples
+                ):
+                    self.message = "Validation incomplete; repeat validation targets."
+                    self.target_index = 0
+                    self.target_samples.clear()
+                    return
+                targets = [self._screen_target(item) for item in self.valid_targets]
+                predictions = average_predictions(self.model, self.target_samples)
+                summary = validation_summary(
+                    targets,
+                    predictions,
+                    (self.screen.width(), self.screen.height()),
+                    (self.screen.x(), self.screen.y()),
+                )
+                self.message = (
+                    f"Validation median {summary['median_error']:.0f}px, "
+                    f"P90 {summary['p90_error']:.0f}px · "
+                    f"10/20/30% crop: {summary['crop_10']:.0%}/"
+                    f"{summary['crop_20']:.0%}/{summary['crop_30']:.0%}. "
+                    "Calibration saved; gaze is live."
+                )
+                self.phase = "live"
+                self.canvas.update()
+
+        def _fit_profile(self) -> None:
+            targets = [self._screen_target(item) for item in self.targets]
+            features = [row for target in self.target_samples for row in target]
+            paired_targets = [
+                screen_target
+                for screen_target, samples in zip(targets, self.target_samples)
+                for _ in samples
+            ]
+            self.model.fit(features, paired_targets)
+            self.profile = CalibrationProfile(
+                features, paired_targets, (self.camera.width, self.camera.height), self.screen_geometry
+            )
+            save_profile(args.profile, self.profile)
+
+        def _screen_target(self, fraction: tuple[float, float]) -> tuple[float, float]:
+            return screen_point(fraction, self.screen_geometry)
+
+        def closeEvent(self, event: object) -> None:
+            self.timer.stop()
+            self.camera.close()
+            super().closeEvent(event)
+
+    application = QApplication.instance() or QApplication([])
+    window = CalibrationWindow()
+    window.showFullScreen()
+    window.canvas.setFocus()
+    raise SystemExit(application.exec())
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--self-test", action="store_true", help="run camera-free model and profile checks")
+    parser.add_argument("--camera", type=int, default=0, help="webcam index")
+    parser.add_argument(
+        "--model", type=Path, default=Path("face_landmarker.task"), help="MediaPipe Face Landmarker model"
+    )
+    parser.add_argument(
+        "--profile", type=Path, default=Path.home() / ".config" / "battlegazer" / "calibration.json",
+        help="calibration profile path",
+    )
+    parser.add_argument("--jsonl", action="store_true", help="write timestamped gaze estimates to stdout")
     args = parser.parse_args()
     if args.self_test:
         _run_self_tests()
         return
-    parser.error("The camera interface is not yet available")
+    if not args.model.is_file():
+        parser.error(f"Face Landmarker model not found: {args.model}")
+    _run_gui(args)
 
 
 if __name__ == "__main__":
