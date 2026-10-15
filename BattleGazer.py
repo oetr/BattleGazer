@@ -401,6 +401,38 @@ def _run_self_tests() -> None:
             nearest = [min(np.linalg.norm(np.subtract(point, other)) for other in training) for point in validation]
             self.assertGreater(min(nearest), 0.1)
 
+        def test_space_shortcut_works_with_canvas_focused(self) -> None:
+            import os
+            import sys
+            import subprocess
+
+            if sys.platform != "linux" or not os.environ.get("DISPLAY"):
+                self.skipTest("Requires a Linux display for the offscreen Qt shortcut check")
+            script = '''
+from PySide6.QtCore import Qt, QCoreApplication, QEvent
+from PySide6.QtGui import QKeyEvent, QKeySequence, QShortcut
+from PySide6.QtWidgets import QApplication, QMainWindow, QWidget
+app = QApplication([])
+window = QMainWindow()
+canvas = QWidget(window)
+canvas.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+window.setCentralWidget(canvas)
+activated = []
+shortcut = QShortcut(QKeySequence(Qt.Key.Key_Space), window)
+shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
+shortcut.activated.connect(lambda: activated.append(True))
+window.show()
+canvas.setFocus()
+app.processEvents()
+QCoreApplication.postEvent(canvas, QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Space, Qt.KeyboardModifier.NoModifier))
+app.processEvents()
+assert activated == [True], activated
+window.close()
+'''
+            environment = os.environ.copy()
+            environment["QT_QPA_PLATFORM"] = "offscreen"
+            subprocess.run([sys.executable, "-c", script], check=True, env=environment)
+
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(GazeCoreTests)
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     if not result.wasSuccessful():
@@ -412,7 +444,7 @@ def _run_gui(args: argparse.Namespace) -> None:
         import cv2
         import mediapipe as mp
         from PySide6.QtCore import Qt, QTimer
-        from PySide6.QtGui import QColor, QImage, QPainter, QPixmap, QPen
+        from PySide6.QtGui import QColor, QImage, QPainter, QPixmap, QPen, QKeySequence, QShortcut
         from PySide6.QtWidgets import QApplication, QLabel, QMainWindow, QWidget
     except ImportError as exc:
         raise SystemExit(
@@ -566,6 +598,16 @@ def _run_gui(args: argparse.Namespace) -> None:
             self.canvas.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
             self.preview = self.canvas.preview
             self.setCentralWidget(self.canvas)
+            self.shortcuts = []
+            for sequence, callback in (
+                (QKeySequence(Qt.Key.Key_Space), self._start_or_advance),
+                (QKeySequence("Ctrl+R"), self._recalibrate),
+                (QKeySequence(Qt.Key.Key_Escape), self.close),
+            ):
+                shortcut = QShortcut(sequence, self)
+                shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
+                shortcut.activated.connect(callback)
+                self.shortcuts.append(shortcut)
 
         def _load_existing_profile(self) -> None:
             try:
@@ -584,19 +626,13 @@ def _run_gui(args: argparse.Namespace) -> None:
             self.phase = "live"
             self.message = "Calibration loaded. Press Ctrl+R to recalibrate."
 
-        def handle_key(self, event: object) -> None:
-            key = event.key()
-            if key == Qt.Key.Key_Space:
-                self._start_or_advance()
-            elif key == Qt.Key.Key_Escape:
-                self.close()
-            elif key == Qt.Key.Key_R and event.modifiers() & Qt.KeyboardModifier.ControlModifier:
-                self.phase = "uncalibrated"
-                self.collection = None
-                self.target_index = 0
-                self.target_samples.clear()
-                self.message = "Start calibration. Look at the lit target and press Space to begin."
-                self.canvas.update()
+        def _recalibrate(self) -> None:
+            self.phase = "uncalibrated"
+            self.collection = None
+            self.target_index = 0
+            self.target_samples.clear()
+            self.message = "Start calibration. Look at the lit target and press Space to begin."
+            self.canvas.update()
 
         def _start_or_advance(self) -> None:
             if self.phase in ("uncalibrated", "live", "loaded"):
