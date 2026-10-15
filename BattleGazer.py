@@ -272,8 +272,7 @@ def average_predictions(model: GazeModel, samples: Sequence[Sequence[Sequence[fl
 def calibration_targets(grid_size: int, seed: int, validation: bool = False) -> list[tuple[float, float]]:
     if grid_size < 2:
         raise ValueError("Calibration grid must have at least two rows and columns")
-    margin = 0.76 / (2 * grid_size)
-    start, stop = (0.12 + margin, 0.88 - margin) if validation else (0.12, 0.88)
+    start, stop = (0.12, 0.88) if not validation else (0.12 + 0.76 / (2 * grid_size), 0.88 - 0.76 / (2 * grid_size))
     positions = np.linspace(start, stop, grid_size)
     targets = [(float(x), float(y)) for y in positions for x in positions]
     np.random.default_rng(seed).shuffle(targets)
@@ -594,8 +593,9 @@ def _run_gui(args: argparse.Namespace) -> None:
             elif key == Qt.Key.Key_R and event.modifiers() & Qt.KeyboardModifier.ControlModifier:
                 self.phase = "uncalibrated"
                 self.collection = None
+                self.target_index = 0
                 self.target_samples.clear()
-                self.message = "Start calibration. Look at each target and press Space to begin."
+                self.message = "Start calibration. Look at the lit target and press Space to begin."
                 self.canvas.update()
 
         def _start_or_advance(self) -> None:
@@ -605,7 +605,7 @@ def _run_gui(args: argparse.Namespace) -> None:
                 self.target_index = 0
                 self.collection = None
                 self.gaze_filter.reset()
-                self.message = "Look at each target, let your gaze settle, then press Space."
+                self.message = "Look at the lit target, let your gaze settle, then press Space."
             elif self.phase in ("calibrating", "validating"):
                 if self.collection is None:
                     targets = self.targets if self.phase == "calibrating" else self.valid_targets
