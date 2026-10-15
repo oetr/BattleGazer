@@ -923,6 +923,7 @@ def _run_gui(args: argparse.Namespace) -> None:
         def __init__(self) -> None:
             super().__init__()
             self.setWindowTitle("BattleGazer")
+            self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Window)
             cameras = discover_cameras()
             if len(cameras) != 2:
                 raise RuntimeError(f"Expected two C920 capture devices; found {len(cameras)}: {cameras}")
