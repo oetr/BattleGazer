@@ -367,6 +367,21 @@ def desktop_targets(
     return targets
 
 
+def targets_by_screen(
+    targets: Sequence[Sequence[float]], screens: Sequence[tuple[int, int, int, int]]
+) -> list[list[tuple[float, float]]]:
+    groups: list[list[tuple[float, float]]] = [[] for _ in screens]
+    for target in targets:
+        matches = [
+            index for index, (x, y, width, height) in enumerate(screens)
+            if x <= target[0] < x + width and y <= target[1] < y + height
+        ]
+        if len(matches) != 1:
+            raise ValueError(f"Target must belong to exactly one monitor: {target}")
+        groups[matches[0]].append((float(target[0]), float(target[1])))
+    return groups
+
+
 def moving_targets(
     screen: tuple[int, int, int, int],
     duration: float = 5.0,
@@ -616,6 +631,10 @@ def _run_self_tests() -> None:
             self.assertEqual(desktop, (0, 0, 3920, 1180))
             points = desktop_targets(displays, 5, 19)
             self.assertEqual(len(points), 50)
+            grouped = targets_by_screen(points, displays)
+            self.assertEqual([len(group) for group in grouped], [25, 25])
+            self.assertTrue(all(0 <= x < 1920 and 0 <= y < 1080 for x, y in grouped[0]))
+            self.assertTrue(all(2000 <= x < 3920 and 100 <= y < 1180 for x, y in grouped[1]))
             self.assertTrue(all(0 <= x < 1920 or 2000 <= x < 3920 for x, _ in points))
             self.assertIn((1920 * 0.03, 0.03 * 1080), points)
             self.assertEqual(desktop_point((1920, 100), desktop), (1920, 100))
@@ -710,6 +729,20 @@ window.close()
             environment = os.environ.copy()
             environment["QT_QPA_PLATFORM"] = "offscreen"
             subprocess.run([sys.executable, "-c", script], check=True, env=environment)
+
+        def test_each_overlay_selects_targets_from_its_monitor(self) -> None:
+            screens = [(0, 0, 1920, 1080), (1920, 0, 1920, 1080)]
+            targets = desktop_targets(screens, 5, 91)
+            groups = targets_by_screen(targets, screens)
+            global_index = len(groups[0])
+            self.assertEqual(groups[1][global_index - len(groups[0])], targets[global_index])
+            self.assertTrue(1920 <= targets[global_index][0] < 3840)
+            grouped = targets_by_screen(desktop_targets(screens, 5, 91), screens)
+            self.assertEqual([len(group) for group in grouped], [25, 25])
+            for index, (x, y, width, height) in enumerate(screens):
+                local = [(round(px - x), round(py - y)) for px, py in grouped[index]]
+                self.assertTrue(all(0 <= px < width and 0 <= py < height for px, py in local))
+            self.assertGreaterEqual(grouped[1][0][0], 1920)
 
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(GazeCoreTests)
     result = unittest.TextTestRunner(verbosity=2).run(suite)
@@ -839,11 +872,13 @@ def _run_gui(args: argparse.Namespace) -> None:
                 worker.close()
 
     class CalibrationCanvas(QWidget):
-        def __init__(self, owner: object, camera_ids: Sequence[str], geometry: tuple[int, int, int, int]) -> None:
+        def __init__(self, owner: object, camera_ids: Sequence[str], geometry: tuple[int, int, int, int], screen_index: int = 0) -> None:
             super().__init__()
             self.owner = owner
             self.screen_geometry = geometry
+            self.screen_index = screen_index
             self.camera_ids = list(camera_ids)
+            self.preview_images: dict[str, QImage] = {}
 
         def resizeEvent(self, event: object) -> None:
             super().resizeEvent(event)
@@ -853,32 +888,13 @@ def _run_gui(args: argparse.Namespace) -> None:
             painter = QPainter(self)
             painter.fillRect(self.rect(), QColor("#10151d"))
             preview_height = min(200, max(120, self.height() // 6))
-            preview_width = preview_height * 4 // 3
             for index, serial in enumerate(owner.camera_ids):
-                _, frame, _, landmarks = owner.camera_frames.get(serial, (0.0, None, None, None))
-                if frame is None:
+                image = self.preview_images.get(serial)
+                if image is None:
                     continue
-                image = frame.copy()
-                if landmarks is not None:
-                    for landmark in landmarks[[33, 133, 159, 145, 468, 362, 263, 386, 374, 473]]:
-                        cv2.circle(
-                            image,
-                            (int(landmark[0] * image.shape[1]), int(landmark[1] * image.shape[0])),
-                            2,
-                            (50, 220, 120),
-                            -1,
-                        )
-                qimage = QImage(
-                    image.data, image.shape[1], image.shape[0], image.strides[0],
-                    QImage.Format.Format_RGB888,
-                ).copy()
-                pixmap = QPixmap.fromImage(qimage).scaled(
-                    preview_width, preview_height, Qt.AspectRatioMode.KeepAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation,
-                )
-                left = self.width() - preview_width - 24
+                left = self.width() - image.width() - 24
                 top = 76 + index * (preview_height + 12)
-                painter.drawPixmap(left, top, pixmap)
+                painter.drawImage(left, top, image)
                 painter.setPen(QColor("#e2e8f0"))
                 painter.drawText(left, top - 6, serial)
             painter.setPen(QColor("#e2e8f0"))
@@ -897,27 +913,33 @@ def _run_gui(args: argparse.Namespace) -> None:
                 painter.setPen(QColor("#f8fafc"))
                 painter.drawText(24, self.height() - 58, "Look at the target; press Space to collect matched samples.")
             if owner.phase in ("calibrating", "validating"):
-                targets = owner.targets if owner.phase == "calibrating" else owner.valid_targets
-                if owner.target_index < len(targets):
-                    target = targets[owner.target_index]
+                global_targets = owner.targets if owner.phase == "calibrating" else owner.valid_targets
+                screen_targets = (
+                    owner.targets_by_screen[self.screen_index]
+                    if owner.phase == "calibrating"
+                    else owner.valid_targets_by_screen[self.screen_index]
+                )
+                screen_offset = sum(
+                    len(owner.targets_by_screen[index] if owner.phase == "calibrating" else owner.valid_targets_by_screen[index])
+                    for index in range(self.screen_index)
+                )
+                local_target_index = owner.target_index - screen_offset
+                if 0 <= local_target_index < len(screen_targets):
+                    target = screen_targets[local_target_index]
                     sx, sy, sw, sh = self.screen_geometry
-                    if sx <= target[0] < sx + sw and sy <= target[1] < sy + sh:
-                        x, y = desktop_point(target, owner.screen_geometry)
-                    else:
-                        target = None
-                    if target is not None:
-                        painter.setPen(QPen(QColor("#fbbf24"), 3))
-                        painter.setBrush(QColor("#fbbf24"))
-                        painter.drawEllipse(x - 13, y - 13, 26, 26)
-                        painter.setBrush(Qt.BrushStyle.NoBrush)
-                        painter.drawEllipse(x - 23, y - 23, 46, 46)
+                    x, y = round(target[0] - sx), round(target[1] - sy)
+                    painter.setPen(QPen(QColor("#fbbf24"), 3))
+                    painter.setBrush(QColor("#fbbf24"))
+                    painter.drawEllipse(x - 13, y - 13, 26, 26)
+                    painter.setBrush(Qt.BrushStyle.NoBrush)
+                    painter.drawEllipse(x - 23, y - 23, 46, 46)
                     count = len(owner.target_samples[-1]) if owner.collection is not None else 0
                     suffix = f"  ·  {count}/24 samples" if owner.collection is not None else ""
                     painter.setPen(QColor("#f8fafc"))
                     painter.drawText(
                         24,
                         self.height() - 30,
-                        f"{owner.phase.title()}  ·  target {owner.target_index + 1}/{len(targets)}{suffix}",
+                        f"{owner.phase.title()}  ·  target {owner.target_index + 1}/{len(global_targets)}{suffix}",
                     )
             elif owner.phase == "live" and owner.gaze_filter.value is not None:
                 point = owner.gaze_filter.value
@@ -981,7 +1003,9 @@ def _run_gui(args: argparse.Namespace) -> None:
             self.camera_models = {serial: GazeModel() for serial in self.camera_ids}
             self.gaze_filter = GazeFilter()
             self.targets = desktop_targets(self.screens, 5, 91)
+            self.targets_by_screen = targets_by_screen(self.targets, self.screens)
             self.valid_targets = desktop_targets(self.screens, 4, 271, validation=True)
+            self.valid_targets_by_screen = targets_by_screen(self.valid_targets, self.screens)
             self.target_samples: list[list[np.ndarray]] = []
             self.valid_samples: list[list[np.ndarray]] = []
             self.individual_samples = {serial: [] for serial in self.camera_ids}
@@ -1032,13 +1056,22 @@ def _run_gui(args: argparse.Namespace) -> None:
                 }),
                 flush=True,
             )
-            self.close()
+            self.timer.stop()
+            self.camera_thread.stop()
+            for canvas in self.display_canvases:
+                canvas.close()
+            QApplication.quit()
 
         def _build_ui(self) -> None:
-            self.canvas = CalibrationCanvas(self, self.camera_ids, self.screen_geometry)
+            self.targets_by_screen = targets_by_screen(self.targets, self.screens)
+            self.valid_targets_by_screen = targets_by_screen(self.valid_targets, self.screens)
+        def _build_ui(self) -> None:
+            self.display_canvases = [
+                CalibrationCanvas(self, self.camera_ids, geometry, index)
+                for index, geometry in enumerate(self.screens)
+            ]
+            self.canvas = self.display_canvases[0]
             self.canvas.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-            self.setCentralWidget(self.canvas)
-            self.setGeometry(*self.screen_geometry)
             self.shortcuts = []
             for sequence, callback in (
                 (QKeySequence(Qt.Key.Key_Space), self._start_or_advance),
@@ -1049,7 +1082,24 @@ def _run_gui(args: argparse.Namespace) -> None:
                 shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
                 shortcut.activated.connect(callback)
                 self.shortcuts.append(shortcut)
+                for canvas in self.display_canvases:
+                    local_shortcut = QShortcut(sequence, canvas)
+                    local_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+                    local_shortcut.activated.connect(callback)
+                    self.shortcuts.append(local_shortcut)
 
+        def _show_overlays(self) -> None:
+            for screen, canvas in zip(QApplication.screens(), self.display_canvases):
+                canvas.setWindowFlags(
+                    Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint
+                )
+                canvas.setGeometry(screen.geometry())
+                canvas.showFullScreen()
+                canvas.raise_()
+
+        def _update_canvases(self) -> None:
+            for canvas in self.display_canvases:
+                canvas.update()
 
         def _load_existing_profile(self) -> None:
             try:
@@ -1088,7 +1138,7 @@ def _run_gui(args: argparse.Namespace) -> None:
             self.pattern_index = 0
             self.gaze_filter.reset()
             self.message = "Press Space to calibrate both cameras over both displays."
-            self.canvas.update()
+            self._update_canvases()
 
         def _start_or_advance(self) -> None:
             if self.phase in ("uncalibrated", "live", "loaded"):
@@ -1120,15 +1170,43 @@ def _run_gui(args: argparse.Namespace) -> None:
                     self.collection = (self.phase, sample_index)
                     self.collect_after = time.monotonic() + 0.65
                     self.message = "Hold gaze on the lit target while both cameras collect samples."
-            self.canvas.update()
+            self._update_canvases()
 
         def _on_camera_failure(self, serial: str, message: str) -> None:
             self.message = f"Camera {serial} failed: {message}"
-            self.canvas.update()
+            self._update_canvases()
 
         def _update_frame(self) -> None:
             now = time.monotonic()
             self.camera_frames = {serial: self.camera_thread.snapshot(serial) for serial in self.camera_ids}
+            if now - getattr(self, "last_preview_update", 0.0) >= 0.1:
+                target_height = min(200, max(120, self.screen_geometry[3] // 6))
+                for serial, (_, frame, _, landmarks) in self.camera_frames.items():
+                    if frame is None:
+                        continue
+                    image = frame.copy()
+                    if landmarks is not None:
+                        for landmark in landmarks[[33, 133, 159, 145, 468, 362, 263, 386, 374, 473]]:
+                            cv2.circle(
+                                image,
+                                (int(landmark[0] * image.shape[1]), int(landmark[1] * image.shape[0])),
+                                2,
+                                (50, 220, 120),
+                                -1,
+                            )
+                    qimage = QImage(
+                        image.data, image.shape[1], image.shape[0], image.strides[0],
+                        QImage.Format.Format_RGB888,
+                    ).copy()
+                    height = target_height
+                    width = round(qimage.width() * height / qimage.height())
+                    self.display_canvases[0].preview_images[serial] = qimage.scaled(
+                        width, height, Qt.AspectRatioMode.IgnoreAspectRatio
+                    )
+                    for canvas in self.display_canvases[1:]:
+                        canvas.preview_images[serial] = self.display_canvases[0].preview_images[serial]
+                self.last_preview_update = now
+
             pair = paired_camera_features(
                 {serial: (entry[0], entry[2]) for serial, entry in self.camera_frames.items()},
                 self.camera_ids,
@@ -1154,7 +1232,7 @@ def _run_gui(args: argparse.Namespace) -> None:
             if self.collection is not None and pair is not None and now >= self.collect_after:
                 pair_time = tuple(self.camera_frames[serial][0] for serial in self.camera_ids)
                 if pair_time == self.last_collected_pair:
-                    self.canvas.update()
+                    self._update_canvases()
                     return
                 phase, index = self.collection
                 groups = self.target_samples if phase == "calibrating" else self.valid_samples
@@ -1206,7 +1284,7 @@ def _run_gui(args: argparse.Namespace) -> None:
                         )
                     )
                 print(json.dumps(record, separators=(",", ":")), file=sys.stdout, flush=True)
-            self.canvas.update()
+            self._update_canvases()
 
         def _finish_phase(self) -> None:
             if self.phase == "calibrating":
@@ -1226,7 +1304,7 @@ def _run_gui(args: argparse.Namespace) -> None:
                 self.target_index = 0
                 self.valid_samples.clear()
                 self.message = "Hold-out validation. Look at each target and press Space."
-                self.canvas.update()
+                self._update_canvases()
             elif self.phase == "validating":
                 if len(self.valid_samples) != len(self.valid_targets) or any(
                     not samples for samples in self.valid_samples
@@ -1263,7 +1341,7 @@ def _run_gui(args: argparse.Namespace) -> None:
                     "Calibration saved; gaze is live."
                 )
                 self._report_models_and_start_motion(targets, predictions)
-                self.canvas.update()
+                self._update_canvases()
 
         def _fit_profile(self) -> None:
             individual_features = {serial: [] for serial in self.camera_ids}
@@ -1328,7 +1406,7 @@ def _run_gui(args: argparse.Namespace) -> None:
                 f"{monitor_errors}. Next: follow the moving target."
             )
             self.phase = "ready_motion"
-            self.canvas.update()
+            self._update_canvases()
 
         def _start_motion(self) -> None:
             screen_index = self.pattern_index % len(self.screens)
@@ -1351,7 +1429,7 @@ def _run_gui(args: argparse.Namespace) -> None:
             if round_index >= len(rounds):
                 prompt += " and slowly move your head and body"
             self.message = f"{prompt}; follow the target for 5 seconds."
-            self.canvas.update()
+            self._update_canvases()
 
         def _finish_motion(self) -> None:
             if len(self.movement_samples) < 40:
@@ -1404,12 +1482,14 @@ def _run_gui(args: argparse.Namespace) -> None:
         def closeEvent(self, event: object) -> None:
             self.timer.stop()
             self.camera_thread.stop()
+            for canvas in self.display_canvases:
+                canvas.close()
             super().closeEvent(event)
 
     application = QApplication.instance() or QApplication([])
     window = CalibrationWindow()
-    window.show()
-    window.canvas.setFocus()
+    window._show_overlays()
+    window.display_canvases[0].setFocus()
     raise SystemExit(application.exec())
 
 
