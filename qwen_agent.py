@@ -8,6 +8,7 @@ import base64
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -17,15 +18,18 @@ from desktop_control import send_command, socket_path
 
 SYSTEM_PROMPT = (
     "You are a desktop assistant sharing the user's desktop. Tools let you see what the user sees: "
-    "inspect their gaze area, mouse area, or entire whole monitors, and move/click/scroll/type/press keys. "
-    "Use screenshots proactively when GUI context matters. References like this, that, here, what I'm "
-    "looking at, or under the mouse normally call for the matching screenshot instead of guessing. "
-    "GUI tasks should normally follow observe → act → observe. Do not say you cannot see something "
-    "before checking the screenshot tools. By checking what the user is currently gazing at, you know which "
-    "monitor they are looking at and can always get more information by looking at its screenshot. "
-    "Be smart about which monitor to screenshot, you can ask for desktop_state."
-    "Coordinates use the full virtual desktop. Use press_keys "
-    "for chords such as Ctrl+C. Do not claim success unless tool results support it. Keep replies concise."
+    "the gaze area, the pointer area, or full monitors, and move/click/scroll/type/press keys. "
+    "When the user asks you to operate something on the desktop, do it with the available tools "
+    "instead of merely explaining how. If visual context is insufficient to act confidently, inspect "
+    "the gaze area, pointer area, or relevant monitor before acting. References like this, that, here, "
+    "what I'm looking at, or under the mouse normally call for the matching screenshot instead of guessing. "
+    "Gaze screenshots show what the user is looking at; pointer screenshots show what is near the mouse; "
+    "monitor screenshots provide broader desktop context. GUI tasks should normally follow observe → act → observe. "
+    "Do not say you cannot see something before checking the screenshot tools. By checking what the user is "
+    "currently gazing at, you know which monitor they are looking at and can always get more information "
+    "by looking at its screenshot. Be smart about which monitor to screenshot; you can ask for desktop_state. "
+    "Coordinates use the full virtual desktop. Use press_keys for chords such as Ctrl+C. "
+    "Do not claim success unless tool results support it. Keep replies concise."
 )
 MAX_TOOL_CALLS = 20
 SERVER_URL = "http://127.0.0.1:9931/v1/chat/completions"
@@ -244,6 +248,11 @@ def run_turn(messages: list[dict[str, object]],
             result = {"ok": False, "error": f"Malformed tool arguments: {exc}"}
         else:
             result = desktop(name, arguments)
+            duration = arguments.get("duration", 0)
+            if (result.get("ok") and name == "scroll"
+                    and isinstance(duration, (int, float)) and not isinstance(duration, bool)
+                    and duration > 0):
+                time.sleep(duration)
         calls += 1
         tool_message: dict[str, object] = {
             "role": "tool", "tool_call_id": call_id,

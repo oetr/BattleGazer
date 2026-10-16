@@ -3,7 +3,9 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+import qwen_agent
 from qwen_agent import compact_history, run_turn
 
 
@@ -31,6 +33,31 @@ class QwenAgentTests(unittest.TestCase):
         self.assertEqual(actions, [("move_pointer", {"x": 12, "y": 34})])
         self.assertEqual(requests[1][-1]["role"], "tool")
         self.assertIn('"mouse":[12,34]', requests[1][-1]["content"])
+
+    def test_timed_scroll_finishes_before_the_next_model_step(self) -> None:
+        events = []
+        responses = iter((
+            {"tool_calls": [{"id": "scroll-1", "function": {
+                "name": "scroll", "arguments": '{"dy":-120,"duration":4}'}}]},
+            {"content": "Done."},
+        ))
+
+        def ask(messages, tools):
+            events.append("ask")
+            return next(responses)
+
+        def desktop(name, arguments):
+            events.append("desktop")
+            return {"ok": True}
+
+        def sleep(duration):
+            events.append(("sleep", duration))
+
+        with patch.object(qwen_agent.time, "sleep", side_effect=sleep):
+            answer = run_turn([], ask, desktop)
+
+        self.assertEqual(answer, "Done.")
+        self.assertEqual(events, ["ask", "desktop", ("sleep", 4), "ask"])
 
     def test_tool_call_limit_stops_a_repeating_model(self) -> None:
         calls = []
