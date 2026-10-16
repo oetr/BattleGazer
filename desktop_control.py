@@ -64,6 +64,7 @@ def main() -> None:
     scroll = add_command("scroll")
     scroll.add_argument("dx", type=int)
     scroll.add_argument("dy", type=int)
+    scroll.add_argument("--duration", type=float, default=0)
     keys = add_command("keys")
     keys.add_argument("keys", nargs="+", help="modifiers followed by the key to press")
     text = add_command("type")
@@ -84,7 +85,7 @@ def main() -> None:
     elif args.command == "click":
         request.update(button=args.button, count=args.count)
     elif args.command == "scroll":
-        request.update(dx=args.dx, dy=args.dy)
+        request.update(dx=args.dx, dy=args.dy, duration=args.duration)
     elif args.command == "keys":
         request["keys"] = args.keys
     elif args.command == "type":

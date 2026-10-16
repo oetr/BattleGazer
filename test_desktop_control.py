@@ -5,7 +5,7 @@ import types
 import unittest
 from unittest.mock import patch
 
-from gaze_overlay import DesktopController, OverlayApplication, screenshot_crop
+from gaze_overlay import DesktopController, OverlayApplication, overlay_local_rect, screenshot_crop
 
 
 class DesktopControlTests(unittest.TestCase):
@@ -52,6 +52,7 @@ class DesktopControlTests(unittest.TestCase):
         keyboard_module.Key, keyboard_module.Controller = FakeKey, lambda: keyboard
         with patch.dict(sys.modules, {"pynput.mouse": mouse_module, "pynput.keyboard": keyboard_module}):
             desktop = object.__new__(OverlayApplication)
+            desktop.timed_scroller = types.SimpleNamespace(start=lambda dx, dy, duration: mouse.scroll(dx, dy))
             for button in ("left", "right", "middle"):
                 desktop.click(button)
             desktop.press_keys(["ctrl", "down"])
@@ -60,6 +61,53 @@ class DesktopControlTests(unittest.TestCase):
         self.assertEqual(mouse.calls[-1], ("scroll", 2, -3))
         self.assertIn(("press", FakeKey.down), keyboard.calls)
         self.assertIn(("press", FakeKey.ctrl), keyboard.calls)
+
+    def test_timed_scroll_repeats_and_is_replaced_by_a_new_command(self) -> None:
+        import time
+        from PySide6.QtWidgets import QApplication
+        from gaze_overlay import TimedScroller
+
+        app = QApplication.instance() or QApplication([])
+        events = []
+        scroller = TimedScroller(lambda dx, dy: events.append((dx, dy)))
+        scroller.start(0, -1, 0.4)
+        deadline = time.monotonic() + 0.55
+        while time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.01)
+        self.assertGreater(len(events), 1)
+        scroller.start(1, 0, 0.4)
+        deadline = time.monotonic() + 0.12
+        while time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.01)
+        scroller.start(-1, 0, 0)
+        count = len(events)
+        deadline = time.monotonic() + 0.15
+        while time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.01)
+        self.assertEqual(len(events), count)
+        self.assertEqual(events[-1], (-1, 0))
+
+    def test_screenshot_save_precedes_flash_and_flash_maps_global_bounds(self) -> None:
+        from pathlib import Path
+        from unittest.mock import Mock
+        flashed = []
+        pixmap = Mock(isNull=lambda: False, save=lambda path, fmt: True, width=lambda: 480, height=lambda: 320)
+        class Harness:
+            _save_pixmap = OverlayApplication._save_pixmap
+            args = types.SimpleNamespace(screenshots=Path("/tmp"))
+            screenshot_number = 0
+            overlay = types.SimpleNamespace(flash_region=lambda rect: (events.append("flash"), flashed.append(rect)))
+        events = []
+        harness = Harness()
+        pixmap.save = lambda path, fmt: (events.append("save") or True)
+        harness._save_pixmap(pixmap, "monitor-1", (1920, 0, 1920, 1080))
+        self.assertEqual(events, ["save", "flash"])
+        self.assertEqual(flashed, [(1920, 0, 1920, 1080)])
+        self.assertEqual(overlay_local_rect((1920, 0, 1920, 1080), (0, 0, 3840, 1080)),
+                         (1920, 0, 1920, 1080))
 
     def test_screenshot_crop_stays_inside_the_selected_monitor(self) -> None:
         monitors = [(0, 0, 1920, 1080), (1920, 0, 1920, 1080)]

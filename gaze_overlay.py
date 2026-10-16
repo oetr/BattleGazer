@@ -75,6 +75,12 @@ def screenshot_crop(center: Sequence[float], bounds: Sequence[int]) -> tuple[int
     return left, top, SCREENSHOT_WIDTH, SCREENSHOT_HEIGHT
 
 
+def overlay_local_rect(rect: Sequence[int], desktop_bounds: Sequence[int]) -> tuple[int, int, int, int]:
+    x, y, width, height = map(int, rect)
+    origin_x, origin_y = map(int, desktop_bounds[:2])
+    return x - origin_x, y - origin_y, width, height
+
+
 class DesktopController:
     def __init__(self, desktop: object) -> None:
         self.desktop = desktop
@@ -97,7 +103,9 @@ class DesktopController:
             if command == "click":
                 return {"ok": True, **self.desktop.click(request.get("button"), request.get("count", 1))}
             if command == "scroll":
-                return {"ok": True, **self.desktop.scroll(request.get("dx", 0), request.get("dy", 0))}
+                return {"ok": True, **self.desktop.scroll(
+                    request.get("dx", 0), request.get("dy", 0), request.get("duration", 0)
+                )}
             if command == "keys":
                 return {"ok": True, **self.desktop.press_keys(request.get("keys"))}
             if command == "type":
@@ -123,6 +131,33 @@ class DesktopControlBridge(QObject):
             envelope["response"] = self.controller.dispatch(envelope["request"])
         finally:
             envelope["done"].set()
+
+
+class TimedScroller(QObject):
+    def __init__(self, emit_scroll: object) -> None:
+        super().__init__()
+        self.emit_scroll = emit_scroll
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.tick)
+        self.deadline = 0.0
+        self.dx = self.dy = 0
+
+    def start(self, dx: int, dy: int, duration: float) -> None:
+        self.timer.stop()
+        if duration <= 0:
+            self.emit_scroll(dx, dy)
+            return
+        self.dx, self.dy = dx, dy
+        self.deadline = time.monotonic() + duration
+        self.emit_scroll(self.dx, self.dy)
+        self.timer.start(100)
+
+    @Slot()
+    def tick(self) -> None:
+        if time.monotonic() >= self.deadline:
+            self.timer.stop()
+            return
+        self.emit_scroll(self.dx, self.dy)
 
 
 class DesktopSocketServer:
@@ -481,6 +516,11 @@ class GazeOverlay(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.status_lines = ("Desktop control: starting", "", "")
+        self.flash_rect: tuple[int, int, int, int] | None = None
+        self.flash_until = 0.0
+        self.flash_timer = QTimer(self)
+        self.flash_timer.setSingleShot(True)
+        self.flash_timer.timeout.connect(self.clear_flash)
         self.winId()
         self.windowHandle().setScreen(screen)
         self.setGeometry(*screen_bounds)
@@ -491,6 +531,16 @@ class GazeOverlay(QWidget):
 
     def set_status(self, lines: tuple[str, str, str]) -> None:
         self.status_lines = lines
+        self.update()
+
+    def flash_region(self, rect: tuple[int, int, int, int]) -> None:
+        self.flash_rect = overlay_local_rect(rect, self.screen_bounds)
+        self.flash_until = time.monotonic() + 0.2
+        self.flash_timer.start(200)
+        self.update()
+
+    def clear_flash(self) -> None:
+        self.flash_rect = None
         self.update()
 
     def paintEvent(self, event: object) -> None:
@@ -507,6 +557,10 @@ class GazeOverlay(QWidget):
                 painter.drawRect(left, top, SCREENSHOT_WIDTH, SCREENSHOT_HEIGHT)
                 painter.setPen(QPen(QColor(96, 220, 255, 30), 1))
                 painter.drawRect(left, top, SCREENSHOT_WIDTH, SCREENSHOT_HEIGHT)
+        if self.flash_rect is not None and time.monotonic() < self.flash_until:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(255, 0, 0, 70))
+            painter.drawRect(*self.flash_rect)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor(12, 16, 22, 220))
         painter.drawRoundedRect(12, 12, 500, 102, 8, 8)
@@ -620,6 +674,7 @@ class OverlayApplication:
         self.control_server.start()
         self.latest: dict[str, tuple[np.ndarray, np.ndarray, float]] = {}
         self.last_pair: tuple[float, float] | None = None
+        self.timed_scroller = TimedScroller(self._emit_scroll)
         self.filtered_point: tuple[float, float] | None = None
         self.last_prediction_log = 0.0
         self.screenshot_number = 0
@@ -708,13 +763,22 @@ class OverlayApplication:
         Controller().click(getattr(Button, button), count)
         return {"button": button, "count": count}
 
-    def scroll(self, dx: object, dy: object) -> dict[str, object]:
+    def _emit_scroll(self, dx: int, dy: int) -> None:
+        from pynput.mouse import Controller
+        Controller().scroll(dx, dy)
+
+    def scroll(self, dx: object, dy: object, duration: object = 0) -> dict[str, object]:
         for value, name in ((dx, "dx"), (dy, "dy")):
             if isinstance(value, bool) or not isinstance(value, int):
                 raise ValueError(f"{name} must be an integer")
-        from pynput.mouse import Controller
-        Controller().scroll(dx, dy)
-        return {"dx": dx, "dy": dy}
+        if dx == 0 and dy == 0:
+            raise ValueError("At least one scroll delta must be non-zero")
+        if isinstance(duration, bool) or not isinstance(duration, (int, float)) or not np.isfinite(duration):
+            raise ValueError("duration must be a finite number of seconds")
+        if not 0 <= duration <= 10:
+            raise ValueError("duration must be between 0 and 10 seconds")
+        self.timed_scroller.start(dx, dy, float(duration))
+        return {"dx": dx, "dy": dy, "duration": duration}
 
     def press_keys(self, keys: object) -> dict[str, object]:
         from pynput.keyboard import Controller, Key
@@ -766,7 +830,8 @@ class OverlayApplication:
         ))
         return {"status": True}
 
-    def _save_pixmap(self, pixmap: QPixmap, label: str) -> dict[str, object]:
+    def _save_pixmap(self, pixmap: QPixmap, label: str,
+                     flash_rect: tuple[int, int, int, int]) -> dict[str, object]:
         if pixmap.isNull():
             raise RuntimeError("Screenshot capture failed")
         self.args.screenshots.mkdir(parents=True, exist_ok=True)
@@ -775,6 +840,7 @@ class OverlayApplication:
         path = self.args.screenshots / f"{label}-{stamp}-{self.screenshot_number:04d}.png"
         if not pixmap.save(str(path), "PNG"):
             raise RuntimeError(f"Could not save screenshot: {path}")
+        self.overlay.flash_region(flash_rect)
         return {"path": str(path), "width": pixmap.width(), "height": pixmap.height()}
 
     def _capture_region(self, left: int, top: int, width: int, height: int) -> QPixmap:
@@ -819,7 +885,10 @@ class OverlayApplication:
         if matching is None:
             raise RuntimeError("Screenshot center is not on a monitor")
         left, top, width, height = screenshot_crop(center, matching)
-        return self._save_pixmap(self._capture_clean_region(left, top, width, height), center_name)
+        return self._save_pixmap(
+            self._capture_clean_region(left, top, width, height), center_name,
+            (left, top, width, height),
+        )
 
     def capture_monitor(self, monitor: object) -> dict[str, object]:
         if isinstance(monitor, bool) or not isinstance(monitor, int) or not 0 <= monitor < len(self.application.screens()):
@@ -827,9 +896,9 @@ class OverlayApplication:
         screen = self.application.screens()[monitor]
         geometry = screen.geometry()
         left, top = geometry.x(), geometry.y()
+        bounds = (left, top, geometry.width(), geometry.height())
         return self._save_pixmap(
-            self._capture_clean_region(left, top, geometry.width(), geometry.height()),
-            f"monitor-{monitor}",
+            self._capture_clean_region(*bounds), f"monitor-{monitor}", bounds,
         )
 
     def on_status(self, message: str) -> None:
@@ -912,6 +981,7 @@ class OverlayApplication:
             return
         self.shutdown_complete = True
         self.timer.stop()
+        self.timed_scroller.timer.stop()
         self.bridge.stop()
         self.control_server.stop()
         for thread in self.camera_threads:

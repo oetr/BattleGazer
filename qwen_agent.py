@@ -17,10 +17,13 @@ from typing import Callable
 from desktop_control import send_command, socket_path
 
 SYSTEM_PROMPT = (
-    "You control the user's desktop through tools. Coordinates use the full virtual desktop. "
-    "Observe when visual information is needed, and normally use observe → act → observe. "
-    "Screenshots provide visual desktop information. Use press_keys for chords such as Ctrl+C. "
-    "Do not claim an action succeeded unless its tool result supports that. Keep replies concise."
+    "You are a desktop assistant sharing the user's desktop. Tools let you see what the user sees: "
+    "inspect their gaze area, mouse area, or either full monitor, and move/click/scroll/type/press keys. "
+    "Use screenshots proactively when GUI context matters. References like this, that, here, what I'm "
+    "looking at, or under the mouse normally call for the matching screenshot instead of guessing. "
+    "GUI tasks should normally follow observe → act → observe. Do not say you cannot see something "
+    "before checking the screenshot tools. Coordinates use the full virtual desktop. Use press_keys "
+    "for chords such as Ctrl+C. Do not claim success unless tool results support it. Keep replies concise."
 )
 MAX_TOOL_CALLS = 20
 SERVER_URL = "http://127.0.0.1:9931/v1/chat/completions"
@@ -52,15 +55,16 @@ TOOLS = [
     tool("click", "Click at the pointer: left, right, or middle; count=2 double-clicks.", {
         "button": {"type": "string", "enum": ["left", "right", "middle"]},
         "count": {"type": "integer", "minimum": 1, "maximum": 3}}, ["button"]),
-    tool("scroll", "Scroll at the pointer; positive dy is up, negative dy is down.", {
-        "dx": {"type": "integer"}, "dy": {"type": "integer"}}),
+    tool("scroll", "Scroll at the pointer; positive dy is up, negative dy is down. Optional duration smoothly repeats for up to 10 seconds.", {
+        "dx": {"type": "integer"}, "dy": {"type": "integer"},
+        "duration": {"type": "number", "minimum": 0, "maximum": 10}}),
     tool("press_keys", "Press named keys or modifiers, e.g. [down], [ctrl, c], [shift, tab].", {
         "keys": {"type": "array", "items": {"type": "string"}, "minItems": 1}}, ["keys"]),
     tool("type_text", "Type literal text into the focused application.", {
         "text": {"type": "string"}}, ["text"]),
-    tool("screenshot_gaze", "Capture and inspect the 480x320 region around gaze."),
-    tool("screenshot_pointer", "Capture and inspect the 480x320 region around the mouse."),
-    tool("screenshot_monitor", "Capture and inspect a full monitor by zero-based index.", {
+    tool("screenshot_gaze", "Capture the region the user is currently looking at. Use for references to what they are looking at or words like this/that."),
+    tool("screenshot_pointer", "Capture the region around the current mouse pointer. Use for references to something under or near the pointer."),
+    tool("screenshot_monitor", "Capture an entire monitor. Use for broader desktop context, locating windows, or when gaze/pointer crops are insufficient.", {
         "monitor": {"type": "integer", "minimum": 0}}, ["monitor"]),
     tool("set_status", "Update short user, agent, and action lines in the overlay.", {
         "user": {"type": "string"}, "agent": {"type": "string"},
@@ -75,7 +79,8 @@ def call_desktop(name: str, arguments: dict[str, object],
         "move_pointer": ("move", {key: arguments.get(key) for key in ("x", "y")}),
         "move_pointer_relative": ("move_relative", {key: arguments.get(key) for key in ("dx", "dy")}),
         "click": ("click", {"button": arguments.get("button"), "count": arguments.get("count", 1)}),
-        "scroll": ("scroll", {"dx": arguments.get("dx", 0), "dy": arguments.get("dy", 0)}),
+        "scroll": ("scroll", {"dx": arguments.get("dx", 0), "dy": arguments.get("dy", 0),
+                                "duration": arguments.get("duration", 0)}),
         "press_keys": ("keys", {"keys": arguments.get("keys")}),
         "type_text": ("type", {"text": arguments.get("text")}),
         "screenshot_gaze": ("screenshot_gaze", {}),
@@ -199,7 +204,8 @@ def short_action(name: str, arguments: dict[str, object]) -> str:
         dx, dy = arguments.get("dx", 0), arguments.get("dy", 0)
         direction = "down" if dy < 0 else "up" if dy > 0 else "right" if dx > 0 else "left"
         amount = abs(dy) if dy else abs(dx)
-        return f"scroll {direction} {amount}"
+        duration = arguments.get("duration", 0)
+        return f"scroll {direction} {amount}" + (f" for {duration:g}s" if duration else "")
     if name.startswith("screenshot_"):
         return name.replace("_", " ")
     return name.replace("_", " ")
