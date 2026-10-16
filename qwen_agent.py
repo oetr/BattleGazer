@@ -19,6 +19,9 @@ from desktop_control import send_command, socket_path
 SYSTEM_PROMPT = (
     "You are a desktop assistant sharing the user's desktop. Tools let you see what the user sees: "
     "the gaze area, the pointer area, or full monitors, and move/click/scroll/type/press keys. "
+    "Before starting desktop work, you MUST call thinking_about with a brief user-facing update; "
+    "use it again when a longer task changes phase or takes time. Keep updates factual and concise, "
+    "and describe your plan or action rather than private reasoning. "
     "When the user asks you to operate something on the desktop, do it with the available tools "
     "instead of merely explaining how. If visual context is insufficient to act confidently, inspect "
     "the gaze area, pointer area, or relevant monitor before acting. References like this, that, here, "
@@ -54,6 +57,8 @@ def tool(name: str, description: str, properties: dict[str, object] | None = Non
 
 
 TOOLS = [
+    tool("thinking_about", "Tell the user briefly what you are doing or what you will do next; share progress, not private reasoning.", {
+        "message": {"type": "string", "minLength": 1}}, ["message"]),
     tool("desktop_state", "Get gaze and pointer coordinates, and monitor geometries."),
     tool("move_pointer", "Move to absolute virtual-desktop coordinates.", {
         "x": {"type": "number"}, "y": {"type": "number"}}, ["x", "y"]),
@@ -258,6 +263,8 @@ def tool_details(name: str, arguments: dict[str, object], result: dict[str, obje
         gaze = point(result.get("gaze")) or "unavailable"
         mouse = point(result.get("mouse")) or "unavailable"
         return f"gaze at {gaze}, pointer at {mouse}"
+    if name == "thinking_about":
+        return str(arguments.get("message", ""))
     return ""
 
 
@@ -265,7 +272,8 @@ def run_turn(messages: list[dict[str, object]],
              ask: Callable[[list[dict[str, object]], list[dict[str, object]]], dict[str, object]] = chat,
              desktop: Callable[[str, dict[str, object]], dict[str, object]] = call_desktop,
              max_calls: int = MAX_TOOL_CALLS,
-             before_ask: Callable[[list[dict[str, object]]], None] | None = None) -> str:
+             before_ask: Callable[[list[dict[str, object]]], None] | None = None,
+             on_thinking: Callable[[str], None] | None = None) -> str:
     calls = 0
     pending_calls: list[dict[str, object]] = []
     while True:
@@ -298,7 +306,16 @@ def run_turn(messages: list[dict[str, object]],
         except (TypeError, json.JSONDecodeError, ValueError) as exc:
             result = {"ok": False, "error": f"Malformed tool arguments: {exc}"}
         else:
-            result = desktop(name, arguments)
+            if name == "thinking_about":
+                message = arguments.get("message")
+                if not isinstance(message, str) or not message.strip():
+                    result = {"ok": False, "error": "message must be a non-empty string"}
+                else:
+                    if on_thinking is not None:
+                        on_thinking(message.strip())
+                    result = {"ok": True}
+            else:
+                result = desktop(name, arguments)
             duration = arguments.get("duration", 0)
         details = tool_details(name, arguments, result) if arguments_valid else ""
         suffix = f" — {details}" if details else ""
@@ -411,6 +428,7 @@ def main() -> None:
                 ask=lambda messages, tools: chat(messages, tools, args.server),
                 desktop=desktop,
                 before_ask=lambda current: maybe_compact(current, args.server, args.compact_when),
+                on_thinking=lambda message: show_status(agent="thinking", action=message),
             )
         except RuntimeError as exc:
             print(f"AI> I stopped this request: {exc}")

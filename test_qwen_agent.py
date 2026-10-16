@@ -111,6 +111,38 @@ class QwenAgentTests(unittest.TestCase):
             "Tool screenshot_monitor: OK — monitor 3 (index 2); gaze at (10, 20), pointer at (30, 40)",
         ])
 
+    def test_progress_update_reaches_user_before_desktop_action(self) -> None:
+        responses = iter((
+            {"tool_calls": [{"id": "progress-1", "function": {
+                "name": "thinking_about", "arguments": '{"message":"Checking the screen before clicking."}'}}]},
+            {"tool_calls": [{"id": "click-1", "function": {
+                "name": "click", "arguments": '{"button":"left"}'}}]},
+            {"content": "Done."},
+        ))
+        events = []
+
+        def ask(messages, tools):
+            events.append("ask")
+            return next(responses)
+
+        def desktop(name, arguments):
+            events.append(("desktop", name))
+            return {"ok": True, "mouse": [30, 40]}
+
+        answer = run_turn(
+            [], ask, desktop,
+            on_thinking=lambda message: events.append(("user", message)),
+        )
+
+        self.assertEqual(answer, "Done.")
+        self.assertEqual(events, [
+            "ask",
+            ("user", "Checking the screen before clicking."),
+            "ask",
+            ("desktop", "click"),
+            "ask",
+        ])
+
     def test_tool_call_limit_stops_a_repeating_model(self) -> None:
         calls = []
 
