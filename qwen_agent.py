@@ -18,11 +18,14 @@ from desktop_control import send_command, socket_path
 
 SYSTEM_PROMPT = (
     "You are a desktop assistant sharing the user's desktop. Tools let you see what the user sees: "
-    "inspect their gaze area, mouse area, or either full monitor, and move/click/scroll/type/press keys. "
+    "inspect their gaze area, mouse area, or entire whole monitors, and move/click/scroll/type/press keys. "
     "Use screenshots proactively when GUI context matters. References like this, that, here, what I'm "
     "looking at, or under the mouse normally call for the matching screenshot instead of guessing. "
     "GUI tasks should normally follow observe → act → observe. Do not say you cannot see something "
-    "before checking the screenshot tools. Coordinates use the full virtual desktop. Use press_keys "
+    "before checking the screenshot tools. By checking what the user is currently gazing at, you know which "
+    "monitor they are looking at and can always get more information by looking at its screenshot. "
+    "Be smart about which monitor to screenshot, you can ask for desktop_state."
+    "Coordinates use the full virtual desktop. Use press_keys "
     "for chords such as Ctrl+C. Do not claim success unless tool results support it. Keep replies concise."
 )
 MAX_TOOL_CALLS = 20
@@ -47,7 +50,7 @@ def tool(name: str, description: str, properties: dict[str, object] | None = Non
 
 
 TOOLS = [
-    tool("desktop_state", "Get gaze, pointer, and monitor geometries."),
+    tool("desktop_state", "Get gaze and pointer coordinates, and monitor geometries."),
     tool("move_pointer", "Move to absolute virtual-desktop coordinates.", {
         "x": {"type": "number"}, "y": {"type": "number"}}, ["x", "y"]),
     tool("move_pointer_relative", "Move relative to the current pointer position.", {
@@ -257,14 +260,14 @@ def main() -> None:
                 desktop=desktop,
             )
         except RuntimeError as exc:
-            print(f"Qwen> I stopped this request: {exc}")
+            print(f"AI> I stopped this request: {exc}")
             show_status(agent="stopped", action="tool-call limit")
             continue
         except (OSError, urllib.error.URLError, TimeoutError, RuntimeError, ValueError, KeyError) as exc:
-            print(f"Qwen error: {exc}", file=sys.stderr)
+            print(f"AI error: {exc}", file=sys.stderr)
             show_status(agent="error", action=str(exc)[:72])
             continue
-        print(f"Qwen> {answer}")
+        print(f"AI> {answer}")
         show_status(agent="done", action="")
 
 
