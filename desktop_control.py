@@ -48,10 +48,13 @@ def main() -> None:
         return command_parser
 
     add_command("state")
-    add_command("screenshot-gaze")
-    add_command("screenshot-pointer")
+    gaze = add_command("screenshot-gaze")
+    gaze.add_argument("--mode", choices=("desktop", "overlays", "combined"), default="desktop")
+    pointer = add_command("screenshot-pointer")
+    pointer.add_argument("--mode", choices=("desktop", "overlays", "combined"), default="desktop")
     monitor = add_command("screenshot-monitor")
     monitor.add_argument("monitor", type=int)
+    monitor.add_argument("--mode", choices=("desktop", "overlays", "combined"), default="desktop")
     move = add_command("move")
     move.add_argument("x", type=float)
     move.add_argument("y", type=float)
@@ -77,7 +80,9 @@ def main() -> None:
 
     request: dict[str, object] = {"command": args.command.replace("-", "_")}
     if args.command == "screenshot-monitor":
-        request["monitor"] = args.monitor
+        request.update(monitor=args.monitor, mode=args.mode)
+    elif args.command in ("screenshot-gaze", "screenshot-pointer"):
+        request["mode"] = args.mode
     elif args.command == "move":
         request.update(x=args.x, y=args.y)
     elif args.command == "move-relative":

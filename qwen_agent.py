@@ -28,6 +28,10 @@ SYSTEM_PROMPT = (
     "what I'm looking at, or under the mouse normally call for the matching screenshot instead of guessing. "
     "Gaze screenshots show what the user is looking at; pointer screenshots show what is near the mouse; "
     "monitor screenshots provide broader desktop context. GUI tasks should normally follow observe → act → observe. "
+    "You have a persistent transparent annotation layer: draw text and simple shapes incrementally, erase rectangular regions, or clear all annotations. "
+    "Annotations remain until erased or cleared. Drawing uses the same virtual-desktop coordinates as other desktop tools. "
+    "Screenshots can show the desktop alone (desktop), your annotations alone (overlays), or both (combined); "
+    "use annotation-only screenshots to check what you have drawn. "
     "Do not say you cannot see something before checking the screenshot tools. By checking what the user is "
     "currently gazing at, you know which monitor they are looking at and can always get more information "
     "by looking at its screenshot. Be smart about which monitor to screenshot; you can ask for desktop_state. "
@@ -74,10 +78,23 @@ TOOLS = [
         "keys": {"type": "array", "items": {"type": "string"}, "minItems": 1}}, ["keys"]),
     tool("type_text", "Type literal text into the focused application.", {
         "text": {"type": "string"}}, ["text"]),
-    tool("screenshot_gaze", "Capture the region the user is currently looking at. Use for references to what they are looking at or words like this/that."),
-    tool("screenshot_pointer", "Capture the region around the current mouse pointer. Use for references to something under or near the pointer."),
-    tool("screenshot_monitor", "Capture an entire monitor. Use for broader desktop context, locating windows, or when gaze/pointer crops are insufficient.", {
-        "monitor": {"type": "integer", "minimum": 0}}, ["monitor"]),
+    tool("screenshot_gaze", "Capture the gaze region: desktop=screen only, overlays=your annotations only, combined=screen with annotations.", {
+        "mode": {"type": "string", "enum": ["desktop", "overlays", "combined"]}}),
+    tool("screenshot_pointer", "Capture the pointer region: desktop=screen only, overlays=your annotations only, combined=screen with annotations.", {
+        "mode": {"type": "string", "enum": ["desktop", "overlays", "combined"]}}),
+    tool("screenshot_monitor", "Capture a monitor: desktop=screen only, overlays=your annotations only, combined=screen with annotations.", {
+        "monitor": {"type": "integer", "minimum": 0},
+        "mode": {"type": "string", "enum": ["desktop", "overlays", "combined"]}}, ["monitor"]),
+    tool("draw_overlay", "Incrementally draw text, an outline rectangle/ellipse, a line, or erase a rectangular region.", {
+        "operation": {"type": "string", "enum": ["text", "rect", "ellipse", "line", "erase"]},
+        "x": {"type": "number"}, "y": {"type": "number"},
+        "width": {"type": "integer", "minimum": 1}, "height": {"type": "integer", "minimum": 1},
+        "x1": {"type": "number"}, "y1": {"type": "number"},
+        "x2": {"type": "number"}, "y2": {"type": "number"},
+        "text": {"type": "string"}, "size": {"type": "integer", "minimum": 1, "maximum": 512},
+        "color": {"type": "string"},
+        "stroke_width": {"type": "integer", "minimum": 1, "maximum": 512}}, ["operation"]),
+    tool("clear_overlays", "Clear all persistent desktop annotations."),
     tool("set_status", "Update short user, agent, and action lines in the overlay.", {
         "user": {"type": "string"}, "agent": {"type": "string"},
         "action": {"type": "string"}}),
@@ -95,9 +112,13 @@ def call_desktop(name: str, arguments: dict[str, object],
                                 "duration": arguments.get("duration", 0)}),
         "press_keys": ("keys", {"keys": arguments.get("keys")}),
         "type_text": ("type", {"text": arguments.get("text")}),
-        "screenshot_gaze": ("screenshot_gaze", {}),
-        "screenshot_pointer": ("screenshot_pointer", {}),
-        "screenshot_monitor": ("screenshot_monitor", {"monitor": arguments.get("monitor")}),
+        "screenshot_gaze": ("screenshot_gaze", {"mode": arguments.get("mode", "desktop")}),
+        "screenshot_pointer": ("screenshot_pointer", {"mode": arguments.get("mode", "desktop")}),
+        "screenshot_monitor": ("screenshot_monitor", {
+            "monitor": arguments.get("monitor"), "mode": arguments.get("mode", "desktop")
+        }),
+        "draw_overlay": ("draw_overlay", arguments),
+        "clear_overlays": ("clear_overlays", {}),
         "set_status": ("status", {key: arguments.get(key, "") for key in ("user", "agent", "action")}),
     }
     if name not in commands:
@@ -265,6 +286,12 @@ def tool_details(name: str, arguments: dict[str, object], result: dict[str, obje
         return f"gaze at {gaze}, pointer at {mouse}"
     if name == "thinking_about":
         return str(arguments.get("message", ""))
+    if name == "draw_overlay":
+        operation = arguments.get("operation")
+        return {"text": "draw text", "rect": "draw rectangle", "ellipse": "draw ellipse",
+                "line": "draw line", "erase": "erase overlay"}.get(operation, "draw overlay")
+    if name == "clear_overlays":
+        return "clear overlays"
     return ""
 
 
@@ -375,7 +402,13 @@ def short_action(name: str, arguments: dict[str, object]) -> str:
         duration = arguments.get("duration", 0)
         return f"scroll {direction} {amount}" + (f" for {duration:g}s" if duration else "")
     if name.startswith("screenshot_"):
-        return name.replace("_", " ")
+        return f"screenshot {arguments.get('mode', 'desktop')}"
+    if name == "draw_overlay":
+        return {"text": "draw text", "rect": "draw rectangle", "ellipse": "draw ellipse",
+                "line": "draw line", "erase": "erase overlay"}.get(
+                    arguments.get("operation"), "draw overlay")
+    if name == "clear_overlays":
+        return "clear overlays"
     return name.replace("_", " ")
 
 
