@@ -9,6 +9,7 @@ Wayland may deny global input hooks or always-on-top surfaces.
 from __future__ import annotations
 
 import argparse
+import base64
 import glob
 import json
 import os
@@ -25,7 +26,7 @@ from typing import Sequence
 import numpy as np
 import torch
 from torch import nn
-from PySide6.QtCore import Qt, QThread, QTimer, Signal, QObject, Slot
+from PySide6.QtCore import Qt, QThread, QTimer, Signal, QObject, Slot, QBuffer, QIODevice
 from PySide6.QtGui import QColor, QCursor, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QApplication, QWidget
 
@@ -45,10 +46,9 @@ SPECIAL_KEYS = {
     "backspace": "backspace", "delete": "delete", "home": "home", "end": "end",
     "page_up": "page_up", "page_down": "page_down",
 }
-MAX_CONTROL_LINE = 65536
+MAX_CONTROL_LINE = 32 * 1024 * 1024
 DEFAULT_CHECKPOINT = Path.home() / ".config" / "battlegazer" / "gaze-cnn.pt"
 DEFAULT_LANDMARKER = Path("face_landmarker.task")
-DEFAULT_SCREENSHOTS = Path.home() / "Pictures" / "BattleGazer"
 
 
 def default_socket_path() -> Path:
@@ -663,7 +663,6 @@ class OverlayApplication:
         self.timed_scroller = TimedScroller(self._emit_scroll)
         self.filtered_point: tuple[float, float] | None = None
         self.last_prediction_log = 0.0
-        self.screenshot_number = 0
         cameras = discover_cameras()
         if set(cameras) != set(self.camera_ids):
             raise RuntimeError(
@@ -815,18 +814,17 @@ class OverlayApplication:
         ))
         return {"status": True}
 
-    def _save_pixmap(self, pixmap: QPixmap, label: str,
-                     flash_rect: tuple[int, int, int, int]) -> dict[str, object]:
+    def _encode_pixmap(self, pixmap: QPixmap, flash_rect: tuple[int, int, int, int]) -> dict[str, object]:
         if pixmap.isNull():
             raise RuntimeError("Screenshot capture failed")
-        self.args.screenshots.mkdir(parents=True, exist_ok=True)
-        self.screenshot_number += 1
-        stamp = time.strftime("%Y%m%d-%H%M%S")
-        path = self.args.screenshots / f"{label}-{stamp}-{self.screenshot_number:04d}.png"
-        if not pixmap.save(str(path), "PNG"):
-            raise RuntimeError(f"Could not save screenshot: {path}")
+        buffer = QBuffer()
+        buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+        if not pixmap.save(buffer, "PNG"):
+            raise RuntimeError("Could not encode screenshot")
+        image = base64.b64encode(bytes(buffer.data())).decode("ascii")
+        buffer.close()
         self.overlay.flash_region(flash_rect)
-        return {"path": str(path), "width": pixmap.width(), "height": pixmap.height()}
+        return {"image": image, "mime_type": "image/png", "width": pixmap.width(), "height": pixmap.height()}
 
     def _capture_region(self, left: int, top: int, width: int, height: int) -> QPixmap:
         image = QPixmap(width, height)
@@ -870,9 +868,8 @@ class OverlayApplication:
         if matching is None:
             raise RuntimeError("Screenshot center is not on a monitor")
         left, top, width, height = screenshot_crop(center, matching)
-        return self._save_pixmap(
-            self._capture_clean_region(left, top, width, height), center_name,
-            (left, top, width, height),
+        return self._encode_pixmap(
+            self._capture_clean_region(left, top, width, height), (left, top, width, height),
         )
 
     def capture_monitor(self, monitor: object) -> dict[str, object]:
@@ -882,9 +879,7 @@ class OverlayApplication:
         geometry = screen.geometry()
         left, top = geometry.x(), geometry.y()
         bounds = (left, top, geometry.width(), geometry.height())
-        return self._save_pixmap(
-            self._capture_clean_region(*bounds), f"monitor-{monitor}", bounds,
-        )
+        return self._encode_pixmap(self._capture_clean_region(*bounds), bounds)
 
     def on_status(self, message: str) -> None:
         print(message, flush=True)
@@ -953,14 +948,6 @@ class OverlayApplication:
                 flush=True,
             )
 
-    def save_screenshots(self) -> None:
-        try:
-            result = self.capture_crop("gaze")
-        except (OSError, RuntimeError, ValueError) as exc:
-            print(f"Screenshot failed: {exc}", file=sys.stderr, flush=True)
-            return
-        print(f"Saved gaze-area screenshot: {result['path']}", flush=True)
-
     def shutdown(self) -> None:
         if getattr(self, "shutdown_complete", False):
             return
@@ -978,7 +965,6 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, default=DEFAULT_CHECKPOINT)
     parser.add_argument("--landmarker", type=Path, default=DEFAULT_LANDMARKER)
-    parser.add_argument("--screenshots", type=Path, default=DEFAULT_SCREENSHOTS)
     parser.add_argument("--socket", type=Path, default=default_socket_path())
     args = parser.parse_args()
     if not args.checkpoint.is_file():

@@ -81,13 +81,11 @@ class QwenAgentTests(unittest.TestCase):
             {"content": "A desktop view."},
         ))
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "shot.png"
-            path.write_bytes(b"small test image")
             history = []
             answer = run_turn(
                 history,
                 lambda messages, tools: (requests.append(list(messages)), next(responses))[1],
-                lambda name, args: {"ok": True, "path": str(path)},
+                lambda name, args: {"ok": True, "image": "c21hbGwgdGVzdCBpbWFnZQ==", "mime_type": "image/png", "width": 480, "height": 320},
             )
         self.assertEqual(answer, "A desktop view.")
         tool_result = requests[1][-1]

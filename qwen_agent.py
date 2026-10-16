@@ -6,7 +6,6 @@ from __future__ import annotations
 import argparse
 import base64
 import json
-import mimetypes
 import os
 import sys
 import urllib.error
@@ -101,10 +100,7 @@ def call_desktop(name: str, arguments: dict[str, object],
         return {"ok": False, "error": str(exc)}
 
 
-def image_message(path: str, text: str) -> dict[str, object]:
-    image_path = Path(path)
-    data = base64.b64encode(image_path.read_bytes()).decode("ascii")
-    mime = mimetypes.guess_type(image_path.name)[0] or "image/png"
+def image_message(data: str, mime: str, text: str) -> dict[str, object]:
     return {
         "role": "tool",
         "content": [
@@ -256,12 +252,15 @@ def run_turn(messages: list[dict[str, object]],
         }
         if result.get("ok") and name.startswith("screenshot_"):
             try:
-                tool_message = image_message(str(result.get("path", "")), f"Screenshot captured by {name}.")
+                tool_message = image_message(
+                    str(result["image"]), str(result.get("mime_type", "image/png")),
+                    f"Screenshot captured by {name} ({result.get('width')}x{result.get('height')}).",
+                )
                 tool_message["tool_call_id"] = call_id
                 tool_message["name"] = name
                 tool_message["content"].insert(0, {
                     "type": "text",
-                    "text": json.dumps({key: value for key, value in result.items() if key != "path"}),
+                    "text": json.dumps({key: value for key, value in result.items() if key != "image"}),
                 })
             except (OSError, ValueError) as exc:
                 tool_message["content"] = json.dumps({"ok": False, "error": f"Could not load screenshot: {exc}"})

@@ -90,21 +90,25 @@ class DesktopControlTests(unittest.TestCase):
         self.assertEqual(len(events), count)
         self.assertEqual(events[-1], (-1, 0))
 
-    def test_screenshot_save_precedes_flash_and_flash_maps_global_bounds(self) -> None:
-        from pathlib import Path
+    def test_screenshot_encoding_precedes_flash_and_keeps_global_bounds(self) -> None:
         from unittest.mock import Mock
-        flashed = []
-        pixmap = Mock(isNull=lambda: False, save=lambda path, fmt: True, width=lambda: 480, height=lambda: 320)
-        class Harness:
-            _save_pixmap = OverlayApplication._save_pixmap
-            args = types.SimpleNamespace(screenshots=Path("/tmp"))
-            screenshot_number = 0
-            overlay = types.SimpleNamespace(flash_region=lambda rect: (events.append("flash"), flashed.append(rect)))
+        from PySide6.QtCore import QBuffer, QIODevice
+        from gaze_overlay import OverlayApplication
+
         events = []
-        harness = Harness()
-        pixmap.save = lambda path, fmt: (events.append("save") or True)
-        harness._save_pixmap(pixmap, "monitor-1", (1920, 0, 1920, 1080))
-        self.assertEqual(events, ["save", "flash"])
+        flashed = []
+        pixmap = Mock(isNull=lambda: False, width=lambda: 480, height=lambda: 320)
+        def save(buffer, fmt):
+            events.append("encode")
+            buffer.write(b"png-data")
+            return True
+        pixmap.save = save
+        class Harness:
+            _encode_pixmap = OverlayApplication._encode_pixmap
+            overlay = types.SimpleNamespace(flash_region=lambda rect: (events.append("flash"), flashed.append(rect)))
+        result = Harness()._encode_pixmap(pixmap, (1920, 0, 1920, 1080))
+        self.assertEqual(events, ["encode", "flash"])
+        self.assertEqual(result["image"], "cG5nLWRhdGE=")
         self.assertEqual(flashed, [(1920, 0, 1920, 1080)])
         self.assertEqual(overlay_local_rect((1920, 0, 1920, 1080), (0, 0, 3840, 1080)),
                          (1920, 0, 1920, 1080))
