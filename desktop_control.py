@@ -21,6 +21,23 @@ def socket_path() -> Path:
     return Path(tempfile.gettempdir()) / f"battlegazer-{os.getuid()}.sock"
 
 
+def send_command(request: dict[str, object], path: Path | None = None) -> dict[str, object]:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(30)
+        client.connect(str(path or socket_path()))
+        client.sendall(json.dumps(request, separators=(",", ":")).encode() + b"\n")
+        response = bytearray()
+        while not response.endswith(b"\n"):
+            chunk = client.recv(4096)
+            if not chunk:
+                raise RuntimeError("Desktop-control server closed without a response")
+            response.extend(chunk)
+    result = json.loads(response)
+    if not isinstance(result, dict):
+        raise RuntimeError("Desktop-control server returned an invalid response")
+    return result
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -70,17 +87,7 @@ def main() -> None:
         request.update(user=args.user, agent=args.agent, action=args.action)
 
     try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-            client.settimeout(30)
-            client.connect(str(args.socket))
-            client.sendall(json.dumps(request, separators=(",", ":")).encode() + b"\n")
-            response = b""
-            while not response.endswith(b"\n"):
-                chunk = client.recv(4096)
-                if not chunk:
-                    raise RuntimeError("Desktop-control server closed without a response")
-                response += chunk
-        result = json.loads(response)
+        result = send_command(request, args.socket)
     except (OSError, RuntimeError, json.JSONDecodeError) as exc:
         parser.error(str(exc))
     print(json.dumps(result, indent=2))

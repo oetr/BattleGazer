@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""Typed terminal agent for the BattleGazer desktop-control service."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import mimetypes
+import os
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Callable
+
+from desktop_control import send_command, socket_path
+
+SYSTEM_PROMPT = (
+    "You control the user's desktop through tools. Coordinates use the full virtual desktop. "
+    "Observe when visual information is needed, and normally use observe → act → observe. "
+    "Screenshots provide visual desktop information. Use press_keys for chords such as Ctrl+C. "
+    "Do not claim an action succeeded unless its tool result supports that. Keep replies concise."
+)
+MAX_TOOL_CALLS = 20
+SERVER_URL = "http://127.0.0.1:9931/v1/chat/completions"
+
+
+def tool(name: str, description: str, properties: dict[str, object] | None = None,
+         required: list[str] | None = None) -> dict[str, object]:
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": {
+                "type": "object",
+                "properties": properties or {},
+                "required": required or [],
+                "additionalProperties": False,
+            },
+        },
+    }
+
+
+TOOLS = [
+    tool("desktop_state", "Get gaze, pointer, and monitor geometries."),
+    tool("move_pointer", "Move to absolute virtual-desktop coordinates.", {
+        "x": {"type": "number"}, "y": {"type": "number"}}, ["x", "y"]),
+    tool("move_pointer_relative", "Move relative to the current pointer position.", {
+        "dx": {"type": "number"}, "dy": {"type": "number"}}, ["dx", "dy"]),
+    tool("click", "Click at the current pointer position.", {
+        "button": {"type": "string", "enum": ["left", "middle", "right"]}}, ["button"]),
+    tool("press_keys", "Press modifiers and a final key, for example [ctrl, c].", {
+        "keys": {"type": "array", "items": {"type": "string"}, "minItems": 1}}, ["keys"]),
+    tool("type_text", "Type literal text into the focused application.", {
+        "text": {"type": "string"}}, ["text"]),
+    tool("screenshot_gaze", "Capture and inspect the 480x320 region around gaze."),
+    tool("screenshot_pointer", "Capture and inspect the 480x320 region around the mouse."),
+    tool("screenshot_monitor", "Capture and inspect a full monitor by zero-based index.", {
+        "monitor": {"type": "integer", "minimum": 0}}, ["monitor"]),
+    tool("set_status", "Update short user, agent, and action lines in the overlay.", {
+        "user": {"type": "string"}, "agent": {"type": "string"},
+        "action": {"type": "string"}}),
+]
+
+
+def call_desktop(name: str, arguments: dict[str, object],
+                 send: Callable[..., dict[str, object]] = send_command) -> dict[str, object]:
+    commands = {
+        "desktop_state": ("state", {}),
+        "move_pointer": ("move", {key: arguments.get(key) for key in ("x", "y")}),
+        "move_pointer_relative": ("move_relative", {key: arguments.get(key) for key in ("dx", "dy")}),
+        "click": ("click", {"button": arguments.get("button")}),
+        "press_keys": ("keys", {"keys": arguments.get("keys")}),
+        "type_text": ("type", {"text": arguments.get("text")}),
+        "screenshot_gaze": ("screenshot_gaze", {}),
+        "screenshot_pointer": ("screenshot_pointer", {}),
+        "screenshot_monitor": ("screenshot_monitor", {"monitor": arguments.get("monitor")}),
+        "set_status": ("status", {key: arguments.get(key, "") for key in ("user", "agent", "action")}),
+    }
+    if name not in commands:
+        return {"ok": False, "error": f"Unknown tool: {name}"}
+    command, fields = commands[name]
+    try:
+        return send({"command": command, **fields})
+    except (OSError, RuntimeError, ValueError) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def image_message(path: str, text: str) -> dict[str, object]:
+    image_path = Path(path)
+    data = base64.b64encode(image_path.read_bytes()).decode("ascii")
+    mime = mimetypes.guess_type(image_path.name)[0] or "image/png"
+    return {
+        "role": "tool",
+        "content": [
+            {"type": "text", "text": text},
+            {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{data}"}},
+        ],
+    }
+
+
+def chat(messages: list[dict[str, object]], tools: list[dict[str, object]],
+         server_url: str = SERVER_URL) -> dict[str, object]:
+    body = json.dumps({
+        "messages": messages,
+        "tools": tools,
+        "tool_choice": "auto",
+        "parallel_tool_calls": False,
+        "stream": False,
+        "temperature": 0.2,
+    }).encode()
+    request = urllib.request.Request(
+        server_url, data=body, headers={"Content-Type": "application/json"}, method="POST"
+    )
+    with urllib.request.urlopen(request, timeout=180) as response:
+        payload = json.loads(response.read())
+    return payload["choices"][0]["message"]
+
+
+def run_turn(messages: list[dict[str, object]],
+             ask: Callable[[list[dict[str, object]], list[dict[str, object]]], dict[str, object]] = chat,
+             desktop: Callable[[str, dict[str, object]], dict[str, object]] = call_desktop,
+             max_calls: int = MAX_TOOL_CALLS) -> str:
+    calls = 0
+    pending_calls: list[dict[str, object]] = []
+    while True:
+        response: dict[str, object] | None = None
+        if not pending_calls:
+            response = ask(messages, TOOLS)
+            pending_calls = list(response.get("tool_calls") or [])
+            if not pending_calls:
+                answer = response.get("content") or ""
+                messages.append(response)
+                return str(answer)
+        if calls + 1 > max_calls:
+            raise RuntimeError(f"Maximum of {max_calls} desktop tool calls reached")
+        call = pending_calls.pop(0)
+        if response is not None:
+            messages.append(response)
+        function = call.get("function", {})
+        name = function.get("name", "")
+        call_id = call.get("id", "")
+        try:
+            arguments = json.loads(function.get("arguments") or "{}")
+            if not isinstance(arguments, dict):
+                raise ValueError("Tool arguments must be a JSON object")
+        except (TypeError, json.JSONDecodeError, ValueError) as exc:
+            result = {"ok": False, "error": f"Malformed tool arguments: {exc}"}
+        else:
+            result = desktop(name, arguments)
+        calls += 1
+        tool_message: dict[str, object] = {
+            "role": "tool", "tool_call_id": call_id,
+            "name": name,
+            "content": json.dumps(result, separators=(",", ":")),
+        }
+        if result.get("ok") and name.startswith("screenshot_"):
+            try:
+                tool_message = image_message(str(result.get("path", "")), f"Screenshot captured by {name}.")
+                tool_message["tool_call_id"] = call_id
+                tool_message["name"] = name
+                tool_message["content"].insert(0, {
+                    "type": "text",
+                    "text": json.dumps({key: value for key, value in result.items() if key != "path"}),
+                })
+            except (OSError, ValueError) as exc:
+                tool_message["content"] = json.dumps({"ok": False, "error": f"Could not load screenshot: {exc}"})
+        messages.append(tool_message)
+
+
+def update_status(user: str, agent: str, action: str,
+                  send: Callable[..., dict[str, object]] = send_command) -> None:
+    try:
+        send({"command": "status", "user": user, "agent": agent, "action": action})
+    except (OSError, RuntimeError, ValueError):
+        pass
+
+
+def short_action(name: str, arguments: dict[str, object]) -> str:
+    if name == "move_pointer":
+        return f"move {arguments.get('x')} {arguments.get('y')}"
+    if name == "move_pointer_relative":
+        return f"move relative {arguments.get('dx')} {arguments.get('dy')}"
+    if name == "press_keys":
+        return "keys " + "+".join(map(str, arguments.get("keys", [])))
+    if name == "type_text":
+        text = str(arguments.get("text", ""))
+        return f"type {text[:48]}"
+    if name == "click":
+        return f"click {arguments.get('button')}"
+    if name.startswith("screenshot_"):
+        return name.replace("_", " ")
+    return name.replace("_", " ")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--server", default=os.environ.get("LLAMA_SERVER_URL", SERVER_URL))
+    parser.add_argument("--socket", type=Path, default=socket_path())
+    args = parser.parse_args()
+    history: list[dict[str, object]] = [{"role": "system", "content": SYSTEM_PROMPT}]
+    send = lambda request: send_command(request, args.socket)
+    status = {"user": "", "agent": "ready", "action": ""}
+
+    def show_status(user: str | None = None, agent: str | None = None,
+                    action: str | None = None) -> None:
+        if user is not None:
+            status["user"] = user
+        if agent is not None:
+            status["agent"] = agent
+        if action is not None:
+            status["action"] = action
+        update_status(status["user"], status["agent"], status["action"], send)
+
+    def desktop(name: str, arguments: dict[str, object]) -> dict[str, object]:
+        action = short_action(name, arguments)
+        show_status(agent="working", action=action)
+        result = call_desktop(name, arguments, send)
+        if result.get("ok"):
+            show_status(agent="working", action="")
+        else:
+            show_status(agent="tool error", action=str(result.get("error", "failed"))[:64])
+        return result
+
+    while True:
+        try:
+            user = input("You> ").strip()
+        except EOFError:
+            print()
+            break
+        if not user:
+            continue
+        history.append({"role": "user", "content": user})
+        show_status(user=user, agent="thinking", action="")
+        try:
+            answer = run_turn(
+                history,
+                ask=lambda messages, tools: chat(messages, tools, args.server),
+                desktop=desktop,
+            )
+        except RuntimeError as exc:
+            print(f"Qwen> I stopped this request: {exc}")
+            show_status(agent="stopped", action="tool-call limit")
+            continue
+        except (OSError, urllib.error.URLError, TimeoutError, RuntimeError, ValueError, KeyError) as exc:
+            print(f"Qwen error: {exc}", file=sys.stderr)
+            show_status(agent="error", action=str(exc)[:72])
+            continue
+        print(f"Qwen> {answer}")
+        show_status(agent="done", action="")
+
+
+if __name__ == "__main__":
+    main()
