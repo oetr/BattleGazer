@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from qwen_agent import run_turn
+from qwen_agent import compact_history, run_turn
 
 
 class QwenAgentTests(unittest.TestCase):
@@ -46,6 +46,32 @@ class QwenAgentTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Maximum of 2"):
             run_turn([], ask, desktop, max_calls=2)
         self.assertEqual(len(calls), 2)
+
+    def test_context_compaction_keeps_recent_turns_and_summarized_memory(self) -> None:
+        messages = [
+            {"role": "system", "content": "base prompt"},
+            {"role": "user", "content": "Always call me Alex; use short replies."},
+            {"role": "assistant", "content": "Understood."},
+            {"role": "user", "content": "Move the pointer to the terminal."},
+            {"role": "assistant", "tool_calls": [{"id": "m1", "function": {
+                "name": "move_pointer", "arguments": '{"x":20,"y":30}'}}]},
+            {"role": "tool", "tool_call_id": "m1", "name": "move_pointer",
+             "content": '{"ok":true,"mouse":[20,30]}'},
+            {"role": "assistant", "content": "Moved it."},
+            {"role": "user", "content": "Now click it."},
+        ]
+        summaries = []
+        compacted = compact_history(
+            messages,
+            lambda prompt, tools: (summaries.append(prompt), {"content": "User is Alex and prefers short replies. Recent action: pointer moved to terminal."})[1],
+            lambda current: 1000,
+            compact_when=100,
+            keep_recent=2,
+        )
+        self.assertTrue(compacted)
+        self.assertIn("Alex", messages[1]["content"])
+        self.assertEqual(messages[-1]["content"], "Now click it.")
+        self.assertTrue(any(message.get("tool_call_id") == "m1" for message in messages))
 
     def test_screenshot_result_attaches_image_to_tool_feedback(self) -> None:
         requests = []

@@ -30,6 +30,7 @@ SYSTEM_PROMPT = (
 )
 MAX_TOOL_CALLS = 20
 SERVER_URL = "http://127.0.0.1:9931/v1/chat/completions"
+DEFAULT_COMPACT_WHEN = 42000
 
 
 def tool(name: str, description: str, properties: dict[str, object] | None = None,
@@ -131,15 +132,100 @@ def chat(messages: list[dict[str, object]], tools: list[dict[str, object]],
     return payload["choices"][0]["message"]
 
 
+def estimate_tokens(messages: list[dict[str, object]], server_url: str = SERVER_URL) -> int:
+    def for_count(message: dict[str, object]) -> dict[str, object]:
+        content = message.get("content")
+        if isinstance(content, list):
+            content = " ".join(str(part.get("text", "[image]")) for part in content)
+        return {key: value for key, value in message.items() if key != "content"} | {"content": content}
+
+    text = json.dumps([for_count(message) for message in messages], ensure_ascii=False, separators=(",", ":"))
+    request = urllib.request.Request(
+        server_url.removesuffix("/v1/chat/completions") + "/tokenize",
+        data=json.dumps({"content": text}).encode(),
+        headers={"Content-Type": "application/json"}, method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=30) as response:
+        token_count = len(json.loads(response.read())["tokens"])
+    image_count = sum(
+        1 for message in messages if isinstance(message.get("content"), list)
+        for part in message["content"] if part.get("type") == "image_url"
+    )
+    return token_count + image_count * 2048
+
+
+def compact_history(messages: list[dict[str, object]], ask: Callable[..., dict[str, object]],
+                    token_count: Callable[[list[dict[str, object]]], int],
+                    compact_when: int, keep_recent: int = 2) -> bool:
+    system = messages[0]
+    complete_turns: list[list[dict[str, object]]] = []
+    current: list[dict[str, object]] = []
+    for message in messages[1:]:
+        if message.get("role") == "user" and current and message.get("tool_call_id") is None:
+            complete_turns.append(current)
+            current = []
+        current.append(message)
+    if current:
+        complete_turns.append(current)
+    if len(complete_turns) <= keep_recent:
+        return False
+
+    recent = complete_turns[-keep_recent:]
+    older = [message for turn in complete_turns[:-keep_recent] for message in turn]
+    if token_count([system, *older, *[m for turn in recent for m in turn]]) < compact_when:
+        return False
+
+    def summarize(message: dict[str, object]) -> dict[str, object]:
+        content = message.get("content")
+        if isinstance(content, list):
+            content = " ".join(str(part.get("text", "[image omitted]")) for part in content)
+        if message.get("role") == "tool":
+            content = str(content)[:500]
+        return {key: value for key, value in message.items() if key != "content"} | {"content": content}
+
+    older = [summarize(message) for message in older]
+    prompt = [
+        {"role": "system", "content": (
+            "Summarize the prior desktop-assistant conversation for continuity. Preserve durable "
+            "user preferences, explicit instructions, names and facts, unresolved goals, and a short "
+            "summary of actions/results. Omit obsolete details and tool JSON. Be concise; do not "
+            "invent facts. Return only the memory text."
+        )},
+        {"role": "user", "content": json.dumps(older, ensure_ascii=False)},
+    ]
+    memory = str(ask(prompt, []).get("content") or "").strip()
+    if not memory:
+        return False
+    messages[:] = [
+        system,
+        {"role": "system", "content": f"Conversation memory: {memory}"},
+        *[message for turn in recent for message in turn],
+    ]
+    return True
+
+
+def maybe_compact(messages: list[dict[str, object]], server_url: str,
+                  compact_when: int) -> bool:
+    return compact_history(
+        messages,
+        lambda prompt, tools: chat(prompt, tools, server_url),
+        lambda current: estimate_tokens(current, server_url),
+        compact_when,
+    )
+
+
 def run_turn(messages: list[dict[str, object]],
              ask: Callable[[list[dict[str, object]], list[dict[str, object]]], dict[str, object]] = chat,
              desktop: Callable[[str, dict[str, object]], dict[str, object]] = call_desktop,
-             max_calls: int = MAX_TOOL_CALLS) -> str:
+             max_calls: int = MAX_TOOL_CALLS,
+             before_ask: Callable[[list[dict[str, object]]], None] | None = None) -> str:
     calls = 0
     pending_calls: list[dict[str, object]] = []
     while True:
         response: dict[str, object] | None = None
         if not pending_calls:
+            if before_ask is not None:
+                before_ask(messages)
             response = ask(messages, TOOLS)
             pending_calls = list(response.get("tool_calls") or [])
             if not pending_calls:
@@ -218,7 +304,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--server", default=os.environ.get("LLAMA_SERVER_URL", SERVER_URL))
     parser.add_argument("--socket", type=Path, default=socket_path())
+    parser.add_argument("--compact-when", type=int, default=DEFAULT_COMPACT_WHEN,
+                        help="compact conversation history before this many tokens (default: 42000)")
     args = parser.parse_args()
+    if args.compact_when < 1:
+        parser.error("--compact-when must be a positive token count")
     history: list[dict[str, object]] = [{"role": "system", "content": SYSTEM_PROMPT}]
     send = lambda request: send_command(request, args.socket)
     status = {"user": "", "agent": "ready", "action": ""}
@@ -258,6 +348,7 @@ def main() -> None:
                 history,
                 ask=lambda messages, tools: chat(messages, tools, args.server),
                 desktop=desktop,
+                before_ask=lambda current: maybe_compact(current, args.server, args.compact_when),
             )
         except RuntimeError as exc:
             print(f"AI> I stopped this request: {exc}")
