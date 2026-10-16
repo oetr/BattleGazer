@@ -60,6 +60,10 @@ def main() -> None:
     relative.add_argument("dy", type=float)
     click = add_command("click")
     click.add_argument("button", choices=("left", "middle", "right"))
+    click.add_argument("--count", type=int, default=1, choices=(1, 2, 3))
+    scroll = add_command("scroll")
+    scroll.add_argument("dx", type=int)
+    scroll.add_argument("dy", type=int)
     keys = add_command("keys")
     keys.add_argument("keys", nargs="+", help="modifiers followed by the key to press")
     text = add_command("type")
@@ -78,7 +82,9 @@ def main() -> None:
     elif args.command == "move-relative":
         request.update(dx=args.dx, dy=args.dy)
     elif args.command == "click":
-        request["button"] = args.button
+        request.update(button=args.button, count=args.count)
+    elif args.command == "scroll":
+        request.update(dx=args.dx, dy=args.dy)
     elif args.command == "keys":
         request["keys"] = args.keys
     elif args.command == "type":

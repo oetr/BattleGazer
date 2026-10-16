@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import sys
+import types
 import unittest
+from unittest.mock import patch
 
-from gaze_overlay import DesktopController, screenshot_crop
+from gaze_overlay import DesktopController, OverlayApplication, screenshot_crop
 
 
 class DesktopControlTests(unittest.TestCase):
@@ -23,6 +26,40 @@ class DesktopControlTests(unittest.TestCase):
         self.assertFalse(controller.dispatch({"command": "unknown"})["ok"])
         self.assertEqual(controller.dispatch({"command": "move", "x": 5, "y": 6}),
                          {"ok": True, "mouse": [5, 6]})
+
+    def test_input_mappings_cover_buttons_keys_and_scroll(self) -> None:
+        class FakeKey:
+            ctrl = object()
+            down = object()
+
+        class FakeButton:
+            left, right, middle = object(), object(), object()
+
+        class FakeMouse:
+            def __init__(self): self.calls = []
+            def click(self, button, count): self.calls.append(("click", button, count))
+            def scroll(self, dx, dy): self.calls.append(("scroll", dx, dy))
+
+        class FakeKeyboard:
+            def __init__(self): self.calls = []
+            def press(self, key): self.calls.append(("press", key))
+            def release(self, key): self.calls.append(("release", key))
+
+        mouse, keyboard = FakeMouse(), FakeKeyboard()
+        mouse_module = types.ModuleType("pynput.mouse")
+        mouse_module.Button, mouse_module.Controller = FakeButton, lambda: mouse
+        keyboard_module = types.ModuleType("pynput.keyboard")
+        keyboard_module.Key, keyboard_module.Controller = FakeKey, lambda: keyboard
+        with patch.dict(sys.modules, {"pynput.mouse": mouse_module, "pynput.keyboard": keyboard_module}):
+            desktop = object.__new__(OverlayApplication)
+            for button in ("left", "right", "middle"):
+                desktop.click(button)
+            desktop.press_keys(["ctrl", "down"])
+            desktop.scroll(2, -3)
+        self.assertEqual([call[0] for call in mouse.calls], ["click"] * 3 + ["scroll"])
+        self.assertEqual(mouse.calls[-1], ("scroll", 2, -3))
+        self.assertIn(("press", FakeKey.down), keyboard.calls)
+        self.assertIn(("press", FakeKey.ctrl), keyboard.calls)
 
     def test_screenshot_crop_stays_inside_the_selected_monitor(self) -> None:
         monitors = [(0, 0, 1920, 1080), (1920, 0, 1920, 1080)]

@@ -37,6 +37,14 @@ EYE_CROP_HEIGHT = 24
 GAZE_FEATURE_COUNT = 22
 SCREENSHOT_WIDTH = 480
 SCREENSHOT_HEIGHT = 320
+MOUSE_BUTTONS = ("left", "middle", "right")
+MODIFIER_KEYS = {"ctrl": "ctrl", "control": "ctrl", "alt": "alt", "shift": "shift", "super": "cmd", "cmd": "cmd"}
+SPECIAL_KEYS = {
+    "up": "up", "down": "down", "left": "left", "right": "right",
+    "enter": "enter", "escape": "esc", "tab": "tab", "space": "space",
+    "backspace": "backspace", "delete": "delete", "home": "home", "end": "end",
+    "page_up": "page_up", "page_down": "page_down",
+}
 MAX_CONTROL_LINE = 65536
 DEFAULT_CHECKPOINT = Path.home() / ".config" / "battlegazer" / "gaze-cnn.pt"
 DEFAULT_LANDMARKER = Path("face_landmarker.task")
@@ -87,7 +95,9 @@ class DesktopController:
             if command == "move_relative":
                 return {"ok": True, **self.desktop.move_pointer_relative(request.get("dx"), request.get("dy"))}
             if command == "click":
-                return {"ok": True, **self.desktop.click(request.get("button"))}
+                return {"ok": True, **self.desktop.click(request.get("button"), request.get("count", 1))}
+            if command == "scroll":
+                return {"ok": True, **self.desktop.scroll(request.get("dx", 0), request.get("dy", 0))}
             if command == "keys":
                 return {"ok": True, **self.desktop.press_keys(request.get("keys"))}
             if command == "type":
@@ -689,29 +699,36 @@ class OverlayApplication:
         current = QCursor.pos()
         return self.move_pointer(current.x() + self._number(dx, "dx"), current.y() + self._number(dy, "dy"))
 
-    def click(self, button: object) -> dict[str, object]:
+    def click(self, button: object, count: object = 1) -> dict[str, object]:
         from pynput.mouse import Button, Controller
-        buttons = {"left": Button.left, "middle": Button.middle, "right": Button.right}
-        if not isinstance(button, str) or button not in buttons:
-            raise ValueError("button must be left, middle, or right")
-        Controller().click(buttons[button], 1)
-        return {"button": button}
+        if not isinstance(button, str) or button not in MOUSE_BUTTONS:
+            raise ValueError("button must be left, right, or middle")
+        if isinstance(count, bool) or not isinstance(count, int) or count not in (1, 2, 3):
+            raise ValueError("count must be an integer from 1 to 3")
+        Controller().click(getattr(Button, button), count)
+        return {"button": button, "count": count}
+
+    def scroll(self, dx: object, dy: object) -> dict[str, object]:
+        for value, name in ((dx, "dx"), (dy, "dy")):
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ValueError(f"{name} must be an integer")
+        from pynput.mouse import Controller
+        Controller().scroll(dx, dy)
+        return {"dx": dx, "dy": dy}
 
     def press_keys(self, keys: object) -> dict[str, object]:
         from pynput.keyboard import Controller, Key
         if not isinstance(keys, list) or not keys or any(not isinstance(key, str) for key in keys):
             raise ValueError("keys must be a non-empty list of key names")
-        if len(keys) == 1 and len(keys[0]) > 1:
-            raise ValueError("A named key requires at least one modifier")
-        aliases = {"ctrl": "ctrl", "control": "ctrl", "alt": "alt", "shift": "shift", "cmd": "cmd", "super": "cmd"}
         modifiers = []
         for name in keys[:-1]:
-            canonical = aliases.get(name.lower())
+            canonical = MODIFIER_KEYS.get(name.lower())
             if canonical is None:
                 raise ValueError(f"Unknown modifier: {name}")
             modifiers.append(getattr(Key, canonical))
         final_name = keys[-1].lower()
-        final_key = getattr(Key, final_name, None)
+        key_name = SPECIAL_KEYS.get(final_name, final_name)
+        final_key = getattr(Key, key_name, None)
         if final_key is None:
             if len(final_name) == 1:
                 final_key = final_name

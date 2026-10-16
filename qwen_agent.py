@@ -49,9 +49,12 @@ TOOLS = [
         "x": {"type": "number"}, "y": {"type": "number"}}, ["x", "y"]),
     tool("move_pointer_relative", "Move relative to the current pointer position.", {
         "dx": {"type": "number"}, "dy": {"type": "number"}}, ["dx", "dy"]),
-    tool("click", "Click at the current pointer position.", {
-        "button": {"type": "string", "enum": ["left", "middle", "right"]}}, ["button"]),
-    tool("press_keys", "Press modifiers and a final key, for example [ctrl, c].", {
+    tool("click", "Click at the pointer: left, right, or middle; count=2 double-clicks.", {
+        "button": {"type": "string", "enum": ["left", "right", "middle"]},
+        "count": {"type": "integer", "minimum": 1, "maximum": 3}}, ["button"]),
+    tool("scroll", "Scroll at the pointer; positive dy is up, negative dy is down.", {
+        "dx": {"type": "integer"}, "dy": {"type": "integer"}}),
+    tool("press_keys", "Press named keys or modifiers, e.g. [down], [ctrl, c], [shift, tab].", {
         "keys": {"type": "array", "items": {"type": "string"}, "minItems": 1}}, ["keys"]),
     tool("type_text", "Type literal text into the focused application.", {
         "text": {"type": "string"}}, ["text"]),
@@ -71,7 +74,8 @@ def call_desktop(name: str, arguments: dict[str, object],
         "desktop_state": ("state", {}),
         "move_pointer": ("move", {key: arguments.get(key) for key in ("x", "y")}),
         "move_pointer_relative": ("move_relative", {key: arguments.get(key) for key in ("dx", "dy")}),
-        "click": ("click", {"button": arguments.get("button")}),
+        "click": ("click", {"button": arguments.get("button"), "count": arguments.get("count", 1)}),
+        "scroll": ("scroll", {"dx": arguments.get("dx", 0), "dy": arguments.get("dy", 0)}),
         "press_keys": ("keys", {"keys": arguments.get("keys")}),
         "type_text": ("type", {"text": arguments.get("text")}),
         "screenshot_gaze": ("screenshot_gaze", {}),
@@ -189,7 +193,13 @@ def short_action(name: str, arguments: dict[str, object]) -> str:
         text = str(arguments.get("text", ""))
         return f"type {text[:48]}"
     if name == "click":
-        return f"click {arguments.get('button')}"
+        count = arguments.get("count", 1)
+        return f"{arguments.get('button')} click" + (" x2" if count == 2 else "" if count == 1 else f" x{count}")
+    if name == "scroll":
+        dx, dy = arguments.get("dx", 0), arguments.get("dy", 0)
+        direction = "down" if dy < 0 else "up" if dy > 0 else "right" if dx > 0 else "left"
+        amount = abs(dy) if dy else abs(dx)
+        return f"scroll {direction} {amount}"
     if name.startswith("screenshot_"):
         return name.replace("_", " ")
     return name.replace("_", " ")
