@@ -10,19 +10,23 @@ from __future__ import annotations
 
 import argparse
 import glob
+import json
 import os
+import socket
 import signal
+import stat
 import sys
-from threading import Lock
+from threading import Event, Lock, Thread
 import time
 from pathlib import Path
+import tempfile
 from typing import Sequence
 
 import numpy as np
 import torch
 from torch import nn
-from PySide6.QtCore import Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QColor, QPainter, QPen, QPixmap
+from PySide6.QtCore import Qt, QThread, QTimer, Signal, QObject, Slot
+from PySide6.QtGui import QColor, QCursor, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QApplication, QWidget
 
 
@@ -33,9 +37,153 @@ EYE_CROP_HEIGHT = 24
 GAZE_FEATURE_COUNT = 22
 SCREENSHOT_WIDTH = 480
 SCREENSHOT_HEIGHT = 320
+MAX_CONTROL_LINE = 65536
 DEFAULT_CHECKPOINT = Path.home() / ".config" / "battlegazer" / "gaze-cnn.pt"
 DEFAULT_LANDMARKER = Path("face_landmarker.task")
 DEFAULT_SCREENSHOTS = Path.home() / "Pictures" / "BattleGazer"
+
+
+def default_socket_path() -> Path:
+    configured = os.environ.get("BATTLEGAZER_SOCKET")
+    if configured:
+        return Path(configured)
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime_dir:
+        return Path(runtime_dir) / "battlegazer.sock"
+    return Path(tempfile.gettempdir()) / f"battlegazer-{os.getuid()}.sock"
+
+
+def screenshot_crop(center: Sequence[float], bounds: Sequence[int]) -> tuple[int, int, int, int]:
+    if len(center) != 2 or len(bounds) != 4:
+        raise ValueError("Expected a point and screen bounds")
+    x, y = map(float, center)
+    sx, sy, width, height = map(int, bounds)
+    if not np.isfinite((x, y)).all() or min(width, height) <= 0:
+        raise ValueError("Invalid screenshot point or screen bounds")
+    if width < SCREENSHOT_WIDTH or height < SCREENSHOT_HEIGHT:
+        raise ValueError("Monitor is smaller than the screenshot crop")
+    left = min(max(round(x - SCREENSHOT_WIDTH / 2), sx), sx + width - SCREENSHOT_WIDTH)
+    top = min(max(round(y - SCREENSHOT_HEIGHT / 2), sy), sy + height - SCREENSHOT_HEIGHT)
+    return left, top, SCREENSHOT_WIDTH, SCREENSHOT_HEIGHT
+
+
+class DesktopController:
+    def __init__(self, desktop: object) -> None:
+        self.desktop = desktop
+
+    def dispatch(self, request: object) -> dict[str, object]:
+        try:
+            if not isinstance(request, dict) or not isinstance(request.get("command"), str):
+                raise ValueError("Request must be an object with a command")
+            command = request["command"]
+            if command == "state":
+                return {"ok": True, **self.desktop.desktop_state()}
+            if command in ("screenshot_gaze", "screenshot_pointer"):
+                return {"ok": True, **self.desktop.capture_crop(command.removeprefix("screenshot_"))}
+            if command == "screenshot_monitor":
+                return {"ok": True, **self.desktop.capture_monitor(request.get("monitor"))}
+            if command == "move":
+                return {"ok": True, **self.desktop.move_pointer(request.get("x"), request.get("y"))}
+            if command == "move_relative":
+                return {"ok": True, **self.desktop.move_pointer_relative(request.get("dx"), request.get("dy"))}
+            if command == "click":
+                return {"ok": True, **self.desktop.click(request.get("button"))}
+            if command == "keys":
+                return {"ok": True, **self.desktop.press_keys(request.get("keys"))}
+            if command == "type":
+                return {"ok": True, **self.desktop.type_text(request.get("text"))}
+            if command == "status":
+                return {"ok": True, **self.desktop.set_status(request)}
+            raise ValueError(f"Unknown command: {command}")
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+
+class DesktopControlBridge(QObject):
+    request = Signal(object)
+
+    def __init__(self, controller: DesktopController) -> None:
+        super().__init__()
+        self.controller = controller
+        self.request.connect(self.execute, Qt.ConnectionType.QueuedConnection)
+
+    @Slot(object)
+    def execute(self, envelope: dict[str, object]) -> None:
+        try:
+            envelope["response"] = self.controller.dispatch(envelope["request"])
+        finally:
+            envelope["done"].set()
+
+
+class DesktopSocketServer:
+    def __init__(self, path: Path, bridge: DesktopControlBridge) -> None:
+        self.path = path
+        self.bridge = bridge
+        self.stopping = Event()
+        self.server: socket.socket | None = None
+        self.thread: Thread | None = None
+
+    def start(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if self.path.exists():
+            if not stat.S_ISSOCK(self.path.stat().st_mode):
+                raise RuntimeError(f"Control socket path is not a socket: {self.path}")
+            probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                probe.connect(str(self.path))
+            except OSError:
+                self.path.unlink()
+            else:
+                raise RuntimeError(f"Another desktop-control server is using {self.path}")
+            finally:
+                probe.close()
+        self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.server.bind(str(self.path))
+        os.chmod(self.path, 0o600)
+        self.server.listen(1)
+        self.server.settimeout(0.5)
+        self.thread = Thread(target=self.serve, name="desktop-control", daemon=True)
+        self.thread.start()
+
+    def serve(self) -> None:
+        while not self.stopping.is_set() and self.server is not None:
+            try:
+                connection, _ = self.server.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            with connection, connection.makefile("rwb") as stream:
+                while not self.stopping.is_set():
+                    line = stream.readline(MAX_CONTROL_LINE + 1)
+                    if not line:
+                        break
+                    try:
+                        if len(line) > MAX_CONTROL_LINE or not line.endswith(b"\n"):
+                            raise ValueError("Request line is too long")
+                        request = json.loads(line)
+                        envelope: dict[str, object] = {"request": request, "done": Event()}
+                        self.bridge.request.emit(envelope)
+                        if not envelope["done"].wait(30):
+                            raise TimeoutError("Desktop request timed out")
+                        response = envelope["response"]
+                    except Exception as exc:
+                        response = {"ok": False, "error": str(exc)}
+                    stream.write(json.dumps(response, separators=(",", ":")).encode() + b"\n")
+                    stream.flush()
+
+    def stop(self) -> None:
+        self.stopping.set()
+        if self.server is not None:
+            self.server.close()
+            self.server = None
+        if self.thread is not None:
+            self.thread.join(timeout=1)
+            self.thread = None
+        try:
+            self.path.unlink()
+        except FileNotFoundError:
+            pass
 
 
 class EyeGazeCNN(nn.Module):
@@ -322,6 +470,7 @@ class GazeOverlay(QWidget):
         self.setWindowFlags(flags)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.status_lines = ("Desktop control: starting", "", "")
         self.winId()
         self.windowHandle().setScreen(screen)
         self.setGeometry(*screen_bounds)
@@ -330,22 +479,31 @@ class GazeOverlay(QWidget):
         self.gaze_point = point
         self.update()
 
+    def set_status(self, lines: tuple[str, str, str]) -> None:
+        self.status_lines = lines
+        self.update()
+
     def paintEvent(self, event: object) -> None:
-        if self.gaze_point is None:
-            return
-        sx, sy, sw, sh = self.screen_bounds
-        gx, gy = self.gaze_point
-        if not (sx <= gx < sx + sw and sy <= gy < sy + sh):
-            return
-        center_x, center_y = round(gx - sx), round(gy - sy)
-        left = min(max(center_x - SCREENSHOT_WIDTH // 2, 0), sw - SCREENSHOT_WIDTH)
-        top = min(max(center_y - SCREENSHOT_HEIGHT // 2, 0), sh - SCREENSHOT_HEIGHT)
         painter = QPainter(self)
-        painter.setPen(QPen(QColor(20, 20, 24, 220), 4))
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawRect(left, top, SCREENSHOT_WIDTH, SCREENSHOT_HEIGHT)
-        painter.setPen(QPen(QColor(96, 220, 255, 245), 2))
-        painter.drawRect(left, top, SCREENSHOT_WIDTH, SCREENSHOT_HEIGHT)
+        if self.gaze_point is not None:
+            sx, sy, sw, sh = self.screen_bounds
+            gx, gy = self.gaze_point
+            if sx <= gx < sx + sw and sy <= gy < sy + sh:
+                center_x, center_y = round(gx - sx), round(gy - sy)
+                left = min(max(center_x - SCREENSHOT_WIDTH // 2, 0), sw - SCREENSHOT_WIDTH)
+                top = min(max(center_y - SCREENSHOT_HEIGHT // 2, 0), sh - SCREENSHOT_HEIGHT)
+                painter.setPen(QPen(QColor(20, 20, 24, 220), 4))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawRect(left, top, SCREENSHOT_WIDTH, SCREENSHOT_HEIGHT)
+                painter.setPen(QPen(QColor(96, 220, 255, 245), 2))
+                painter.drawRect(left, top, SCREENSHOT_WIDTH, SCREENSHOT_HEIGHT)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(12, 16, 22, 220))
+        painter.drawRoundedRect(12, 12, 500, 102, 8, 8)
+        painter.setPen(QColor(230, 237, 243, 245))
+        painter.drawText(24, 34, self.status_lines[0][:72])
+        for index, text in enumerate(self.status_lines[1:]):
+            painter.drawText(24, 56 + index * 22, text[:72])
         painter.end()
 
 
@@ -372,11 +530,21 @@ class HotkeyBridge(QWidget):
         keypad_enter = getattr(keyboard.Key, "num_enter", None)
         if keypad_enter is not None:
             screenshot_keys.add(keypad_enter)
+        emergency_groups = (
+            {keyboard.Key.ctrl_l, keyboard.Key.ctrl_r, keyboard.Key.ctrl},
+            {keyboard.Key.alt_l, keyboard.Key.alt_r, keyboard.Key.alt},
+            {keyboard.Key.shift, keyboard.Key.shift_r},
+            {keyboard.Key.esc},
+        )
+        pressed: set[object] = set()
+        emergency_fired = False
 
         def on_press(key: object) -> None:
-            if key == keyboard.Key.esc:
+            nonlocal emergency_fired
+            pressed.add(key)
+            if not emergency_fired and all(group & pressed for group in emergency_groups):
+                emergency_fired = True
                 self.quit_requested.emit()
-                return
             if key in screenshot_keys:
                 now = time.monotonic()
                 with self.request_lock:
@@ -385,7 +553,13 @@ class HotkeyBridge(QWidget):
                     self.last_request = now
                 self.screenshot_requested.emit()
 
-        self.listener = keyboard.Listener(on_press=on_press)
+        def on_release(key: object) -> None:
+            nonlocal emergency_fired
+            pressed.discard(key)
+            if not all(group & pressed for group in emergency_groups):
+                emergency_fired = False
+
+        self.listener = keyboard.Listener(on_press=on_press, on_release=on_release)
         self.listener.start()
 
     def stop(self) -> None:
@@ -430,6 +604,10 @@ class OverlayApplication:
         qt_screens = self.application.screens()
         self.overlay = GazeOverlay(qt_screens[0], self.geometry)
         self.camera_threads: list[CameraThread] = []
+        self.desktop_controller = DesktopController(self)
+        self.control_bridge = DesktopControlBridge(self.desktop_controller)
+        self.control_server = DesktopSocketServer(args.socket, self.control_bridge)
+        self.control_server.start()
         self.latest: dict[str, tuple[np.ndarray, np.ndarray, float]] = {}
         self.last_pair: tuple[float, float] | None = None
         self.filtered_point: tuple[float, float] | None = None
@@ -458,9 +636,11 @@ class OverlayApplication:
         self.timer.timeout.connect(self.update_prediction)
         self.timer.start(30)
         self.overlay.show()
+        self.overlay.set_status(("Desktop control: connected", "", ""))
         self.overlay.raise_()
         self.application.aboutToQuit.connect(self.shutdown)
         session = os.environ.get("XDG_SESSION_TYPE", "unknown")
+        print(f"Desktop control socket: {self.control_server.path}", flush=True)
         print(
             f"Using checkpoint desktop geometry {self.geometry}; camera order {self.camera_ids}.",
             flush=True,
@@ -478,6 +658,162 @@ class OverlayApplication:
                 file=sys.stderr,
                 flush=True,
             )
+
+    def desktop_state(self) -> dict[str, object]:
+        point = self.filtered_point
+        position = QCursor.pos()
+        return {
+            "gaze": None if point is None else [round(point[0]), round(point[1])],
+            "mouse": [position.x(), position.y()],
+            "monitors": [list(map(int, geometry)) for geometry in self.screen_geometries],
+        }
+
+    @staticmethod
+    def _number(value: object, name: str) -> float:
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not np.isfinite(value):
+            raise ValueError(f"{name} must be a finite number")
+        return float(value)
+
+    def move_pointer(self, x: object, y: object) -> dict[str, object]:
+        x_value, y_value = self._number(x, "x"), self._number(y, "y")
+        if not any(
+            sx <= x_value < sx + width and sy <= y_value < sy + height
+            for sx, sy, width, height in self.screen_geometries
+        ):
+            raise ValueError("Pointer coordinates are outside all monitors")
+        from pynput.mouse import Controller
+        Controller().position = (round(x_value), round(y_value))
+        return {"mouse": [round(x_value), round(y_value)]}
+
+    def move_pointer_relative(self, dx: object, dy: object) -> dict[str, object]:
+        current = QCursor.pos()
+        return self.move_pointer(current.x() + self._number(dx, "dx"), current.y() + self._number(dy, "dy"))
+
+    def click(self, button: object) -> dict[str, object]:
+        from pynput.mouse import Button, Controller
+        buttons = {"left": Button.left, "middle": Button.middle, "right": Button.right}
+        if not isinstance(button, str) or button not in buttons:
+            raise ValueError("button must be left, middle, or right")
+        Controller().click(buttons[button], 1)
+        return {"button": button}
+
+    def press_keys(self, keys: object) -> dict[str, object]:
+        from pynput.keyboard import Controller, Key
+        if not isinstance(keys, list) or not keys or any(not isinstance(key, str) for key in keys):
+            raise ValueError("keys must be a non-empty list of key names")
+        if len(keys) == 1 and len(keys[0]) > 1:
+            raise ValueError("A named key requires at least one modifier")
+        aliases = {"ctrl": "ctrl", "control": "ctrl", "alt": "alt", "shift": "shift", "cmd": "cmd", "super": "cmd"}
+        modifiers = []
+        for name in keys[:-1]:
+            canonical = aliases.get(name.lower())
+            if canonical is None:
+                raise ValueError(f"Unknown modifier: {name}")
+            modifiers.append(getattr(Key, canonical))
+        final_name = keys[-1].lower()
+        final_key = getattr(Key, final_name, None)
+        if final_key is None:
+            if len(final_name) == 1:
+                final_key = final_name
+            else:
+                raise ValueError(f"Unknown key: {keys[-1]}")
+        controller = Controller()
+        pressed = []
+        try:
+            for modifier in modifiers:
+                controller.press(modifier)
+                pressed.append(modifier)
+            try:
+                controller.press(final_key)
+            finally:
+                controller.release(final_key)
+        finally:
+            for modifier in reversed(pressed):
+                controller.release(modifier)
+        return {"keys": [key.lower() for key in keys]}
+
+    def type_text(self, text: object) -> dict[str, object]:
+        if not isinstance(text, str):
+            raise ValueError("text must be a string")
+        from pynput.keyboard import Controller
+        Controller().type(text)
+        return {"characters": len(text)}
+
+    def set_status(self, request: dict[str, object]) -> dict[str, object]:
+        lines = tuple(request.get(key, "") for key in ("user", "agent", "action"))
+        if any(not isinstance(line, str) for line in lines):
+            raise ValueError("user, agent, and action must be strings")
+        self.overlay.set_status((
+            "Desktop control: connected",
+            *(f"{name}: {line[:72]}" for name, line in zip(("User", "Agent", "Action"), lines)),
+        ))
+        return {"status": True}
+
+    def _save_pixmap(self, pixmap: QPixmap, label: str) -> dict[str, object]:
+        if pixmap.isNull():
+            raise RuntimeError("Screenshot capture failed")
+        self.args.screenshots.mkdir(parents=True, exist_ok=True)
+        self.screenshot_number += 1
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        path = self.args.screenshots / f"{label}-{stamp}-{self.screenshot_number:04d}.png"
+        if not pixmap.save(str(path), "PNG"):
+            raise RuntimeError(f"Could not save screenshot: {path}")
+        return {"path": str(path), "width": pixmap.width(), "height": pixmap.height()}
+
+    def _capture_region(self, left: int, top: int, width: int, height: int) -> QPixmap:
+        image = QPixmap(width, height)
+        image.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(image)
+        for screen in self.application.screens():
+            geometry = screen.geometry()
+            sx, sy, sw, sh = geometry.x(), geometry.y(), geometry.width(), geometry.height()
+            x1, y1 = max(left, sx), max(top, sy)
+            x2, y2 = min(left + width, sx + sw), min(top + height, sy + sh)
+            if x1 >= x2 or y1 >= y2:
+                continue
+            capture = screen.grabWindow(0, x1 - sx, y1 - sy, x2 - x1, y2 - y1)
+            painter.drawPixmap(x1 - left, y1 - top, capture)
+        painter.end()
+        return image
+
+    def _capture_clean_region(self, left: int, top: int, width: int, height: int) -> QPixmap:
+        self.overlay.hide()
+        self.application.processEvents()
+        try:
+            return self._capture_region(left, top, width, height)
+        finally:
+            self.overlay.show()
+            self.overlay.raise_()
+            self.application.processEvents()
+
+    def capture_crop(self, center_name: str) -> dict[str, object]:
+        if center_name == "gaze":
+            if self.filtered_point is None:
+                raise RuntimeError("Gaze position is not available yet")
+            center = self.filtered_point
+        elif center_name == "pointer":
+            position = QCursor.pos()
+            center = (position.x(), position.y())
+        else:
+            raise ValueError("Unknown screenshot crop")
+        matching = next((geometry for geometry in self.screen_geometries
+                         if geometry[0] <= center[0] < geometry[0] + geometry[2]
+                         and geometry[1] <= center[1] < geometry[1] + geometry[3]), None)
+        if matching is None:
+            raise RuntimeError("Screenshot center is not on a monitor")
+        left, top, width, height = screenshot_crop(center, matching)
+        return self._save_pixmap(self._capture_clean_region(left, top, width, height), center_name)
+
+    def capture_monitor(self, monitor: object) -> dict[str, object]:
+        if isinstance(monitor, bool) or not isinstance(monitor, int) or not 0 <= monitor < len(self.application.screens()):
+            raise ValueError("monitor must be a valid zero-based index")
+        screen = self.application.screens()[monitor]
+        geometry = screen.geometry()
+        left, top = geometry.x(), geometry.y()
+        return self._save_pixmap(
+            self._capture_clean_region(left, top, geometry.width(), geometry.height()),
+            f"monitor-{monitor}",
+        )
 
     def on_status(self, message: str) -> None:
         print(message, flush=True)
@@ -547,61 +883,12 @@ class OverlayApplication:
             )
 
     def save_screenshots(self) -> None:
-        if self.filtered_point is None:
-            print("Screenshot skipped: gaze position is not available yet.", file=sys.stderr, flush=True)
-            return
-        self.args.screenshots.mkdir(parents=True, exist_ok=True)
-        gx, gy = self.filtered_point
-        left = round(gx - SCREENSHOT_WIDTH / 2)
-        top = round(gy - SCREENSHOT_HEIGHT / 2)
-        left = min(max(left, self.geometry[0]), self.geometry[0] + self.geometry[2] - SCREENSHOT_WIDTH)
-        top = min(max(top, self.geometry[1]), self.geometry[1] + self.geometry[3] - SCREENSHOT_HEIGHT)
-
-        self.overlay.hide()
-        self.application.processEvents()
         try:
-            screenshot = QPixmap(SCREENSHOT_WIDTH, SCREENSHOT_HEIGHT)
-            screenshot.fill(Qt.GlobalColor.transparent)
-            painter = QPainter(screenshot)
-            for screen in self.application.screens():
-                sx, sy, sw, sh = (
-                    screen.geometry().x(), screen.geometry().y(),
-                    screen.geometry().width(), screen.geometry().height(),
-                )
-                overlap_left = max(left, sx)
-                overlap_top = max(top, sy)
-                overlap_right = min(left + SCREENSHOT_WIDTH, sx + sw)
-                overlap_bottom = min(top + SCREENSHOT_HEIGHT, sy + sh)
-                if overlap_left >= overlap_right or overlap_top >= overlap_bottom:
-                    continue
-                capture = screen.grabWindow(
-                    0,
-                    overlap_left - sx,
-                    overlap_top - sy,
-                    overlap_right - overlap_left,
-                    overlap_bottom - overlap_top,
-                )
-                if capture.isNull():
-                    print(f"Screenshot capture failed for monitor {screen.name()}.", file=sys.stderr, flush=True)
-                    continue
-                painter.drawPixmap(
-                    overlap_left - left,
-                    overlap_top - top,
-                    capture,
-                )
-            painter.end()
-        finally:
-            self.overlay.show()
-            self.overlay.raise_()
-            self.application.processEvents()
-
-        stamp = time.strftime("%Y%m%d-%H%M%S")
-        self.screenshot_number += 1
-        path = self.args.screenshots / f"gaze-{stamp}-{self.screenshot_number:04d}.png"
-        if not screenshot.save(str(path), "PNG"):
-            print(f"Could not save screenshot: {path}", file=sys.stderr, flush=True)
-        else:
-            print(f"Saved gaze-area screenshot: {path} ({SCREENSHOT_WIDTH}x{SCREENSHOT_HEIGHT} at {left},{top})", flush=True)
+            result = self.capture_crop("gaze")
+        except (OSError, RuntimeError, ValueError) as exc:
+            print(f"Screenshot failed: {exc}", file=sys.stderr, flush=True)
+            return
+        print(f"Saved gaze-area screenshot: {result['path']}", flush=True)
 
     def shutdown(self) -> None:
         if getattr(self, "shutdown_complete", False):
@@ -609,6 +896,7 @@ class OverlayApplication:
         self.shutdown_complete = True
         self.timer.stop()
         self.bridge.stop()
+        self.control_server.stop()
         for thread in self.camera_threads:
             thread.stop()
         self.overlay.close()
@@ -619,6 +907,7 @@ def main() -> None:
     parser.add_argument("--checkpoint", type=Path, default=DEFAULT_CHECKPOINT)
     parser.add_argument("--landmarker", type=Path, default=DEFAULT_LANDMARKER)
     parser.add_argument("--screenshots", type=Path, default=DEFAULT_SCREENSHOTS)
+    parser.add_argument("--socket", type=Path, default=default_socket_path())
     args = parser.parse_args()
     if not args.checkpoint.is_file():
         parser.error(f"CNN checkpoint not found: {args.checkpoint}; run train_gaze_cnn.py first")
@@ -630,12 +919,14 @@ def main() -> None:
         parser.error(str(exc))
     application = QApplication.instance()
     previous_sigint = signal.getsignal(signal.SIGINT)
-    signal.signal(signal.SIGINT, lambda signum, frame: application.quit())
+    signal.signal(signal.SIGINT, lambda signum, frame: None)
     interrupt_timer = QTimer()
     interrupt_timer.start(250)
-    result = application.exec()
-    interrupt_timer.stop()
-    signal.signal(signal.SIGINT, previous_sigint)
+    try:
+        result = application.exec()
+    finally:
+        interrupt_timer.stop()
+        signal.signal(signal.SIGINT, previous_sigint)
     overlay.shutdown()
     raise SystemExit(result)
 

@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""Send one command to the running BattleGazer desktop-control socket."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import socket
+import tempfile
+from pathlib import Path
+
+
+def socket_path() -> Path:
+    configured = os.environ.get("BATTLEGAZER_SOCKET")
+    if configured:
+        return Path(configured)
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime_dir:
+        return Path(runtime_dir) / "battlegazer.sock"
+    return Path(tempfile.gettempdir()) / f"battlegazer-{os.getuid()}.sock"
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    def add_command(name: str) -> argparse.ArgumentParser:
+        command_parser = subparsers.add_parser(name)
+        command_parser.add_argument("--socket", type=Path, default=socket_path())
+        return command_parser
+
+    add_command("state")
+    add_command("screenshot-gaze")
+    add_command("screenshot-pointer")
+    monitor = add_command("screenshot-monitor")
+    monitor.add_argument("monitor", type=int)
+    move = add_command("move")
+    move.add_argument("x", type=float)
+    move.add_argument("y", type=float)
+    relative = add_command("move-relative")
+    relative.add_argument("dx", type=float)
+    relative.add_argument("dy", type=float)
+    click = add_command("click")
+    click.add_argument("button", choices=("left", "middle", "right"))
+    keys = add_command("keys")
+    keys.add_argument("keys", nargs="+", help="modifiers followed by the key to press")
+    text = add_command("type")
+    text.add_argument("text")
+    status = add_command("status")
+    status.add_argument("--user", default="")
+    status.add_argument("--agent", default="")
+    status.add_argument("--action", default="")
+    args = parser.parse_args()
+
+    request: dict[str, object] = {"command": args.command.replace("-", "_")}
+    if args.command == "screenshot-monitor":
+        request["monitor"] = args.monitor
+    elif args.command == "move":
+        request.update(x=args.x, y=args.y)
+    elif args.command == "move-relative":
+        request.update(dx=args.dx, dy=args.dy)
+    elif args.command == "click":
+        request["button"] = args.button
+    elif args.command == "keys":
+        request["keys"] = args.keys
+    elif args.command == "type":
+        request["text"] = args.text
+    elif args.command == "status":
+        request.update(user=args.user, agent=args.agent, action=args.action)
+
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(30)
+            client.connect(str(args.socket))
+            client.sendall(json.dumps(request, separators=(",", ":")).encode() + b"\n")
+            response = b""
+            while not response.endswith(b"\n"):
+                chunk = client.recv(4096)
+                if not chunk:
+                    raise RuntimeError("Desktop-control server closed without a response")
+                response += chunk
+        result = json.loads(response)
+    except (OSError, RuntimeError, json.JSONDecodeError) as exc:
+        parser.error(str(exc))
+    print(json.dumps(result, indent=2))
+    if not result.get("ok"):
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()
