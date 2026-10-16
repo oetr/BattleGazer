@@ -214,6 +214,53 @@ def maybe_compact(messages: list[dict[str, object]], server_url: str,
     )
 
 
+def tool_details(name: str, arguments: dict[str, object], result: dict[str, object]) -> str:
+    def point(value: object) -> str | None:
+        if isinstance(value, (list, tuple)) and len(value) == 2:
+            return f"({value[0]}, {value[1]})"
+        return None
+
+    def monitor(value: object) -> str:
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            return f"monitor {value + 1} (index {value})"
+        return "monitor unknown"
+
+    if name == "click":
+        count = arguments.get("count", 1)
+        action = f"{arguments.get('button', 'left')} click" + (f" x{count}" if count != 1 else "")
+        position = point(result.get("mouse"))
+        return f"{action} at {position}" if position else action
+    if name == "type_text":
+        return f"text: {arguments.get('text', '')!r}"
+    if name == "press_keys":
+        keys = arguments.get("keys", [])
+        return "keys: " + "+".join(map(str, keys)) if isinstance(keys, list) else f"keys: {keys}"
+    if name == "move_pointer":
+        return f"to {point(result.get('mouse')) or point([arguments.get('x'), arguments.get('y')])}"
+    if name == "move_pointer_relative":
+        target = point(result.get("mouse"))
+        delta = point([arguments.get("dx"), arguments.get("dy")])
+        return f"by {delta}" + (f", now at {target}" if target else "")
+    if name == "scroll":
+        duration = arguments.get("duration", 0)
+        return f"dx={arguments.get('dx', 0)}, dy={arguments.get('dy', 0)}, duration={duration}s"
+    if name in ("screenshot_gaze", "screenshot_pointer"):
+        center_name = "gaze" if name == "screenshot_gaze" else "pointer"
+        gaze = point(result.get("gaze")) or "unavailable"
+        pointer = point(result.get("pointer")) or "unavailable"
+        return f"{center_name} screenshot; gaze at {gaze}, pointer at {pointer}, {monitor(result.get('monitor'))}"
+    if name == "screenshot_monitor":
+        gaze = point(result.get("gaze")) or "unavailable"
+        pointer = point(result.get("pointer")) or "unavailable"
+        return (f"{monitor(result.get('monitor', arguments.get('monitor')))}; "
+                f"gaze at {gaze}, pointer at {pointer}")
+    if name == "desktop_state":
+        gaze = point(result.get("gaze")) or "unavailable"
+        mouse = point(result.get("mouse")) or "unavailable"
+        return f"gaze at {gaze}, pointer at {mouse}"
+    return ""
+
+
 def run_turn(messages: list[dict[str, object]],
              ask: Callable[[list[dict[str, object]], list[dict[str, object]]], dict[str, object]] = chat,
              desktop: Callable[[str, dict[str, object]], dict[str, object]] = call_desktop,
@@ -241,16 +288,21 @@ def run_turn(messages: list[dict[str, object]],
         name = function.get("name", "")
         call_id = call.get("id", "")
         duration = 0
+        arguments: dict[str, object] = {}
+        arguments_valid = False
         try:
             arguments = json.loads(function.get("arguments") or "{}")
             if not isinstance(arguments, dict):
                 raise ValueError("Tool arguments must be a JSON object")
+            arguments_valid = True
         except (TypeError, json.JSONDecodeError, ValueError) as exc:
             result = {"ok": False, "error": f"Malformed tool arguments: {exc}"}
         else:
             result = desktop(name, arguments)
             duration = arguments.get("duration", 0)
-        print(f"Tool {name}: {'OK' if result.get('ok') else 'FAILED'}")
+        details = tool_details(name, arguments, result) if arguments_valid else ""
+        suffix = f" — {details}" if details else ""
+        print(f"Tool {name}: {'OK' if result.get('ok') else 'FAILED'}{suffix}")
         if (result.get("ok") and name == "scroll"
                 and isinstance(duration, (int, float)) and not isinstance(duration, bool)
                 and duration > 0):

@@ -744,8 +744,10 @@ class OverlayApplication:
             raise ValueError("button must be left, right, or middle")
         if isinstance(count, bool) or not isinstance(count, int) or count not in (1, 2, 3):
             raise ValueError("count must be an integer from 1 to 3")
-        Controller().click(getattr(Button, button), count)
-        return {"button": button, "count": count}
+        mouse = Controller()
+        position = mouse.position
+        mouse.click(getattr(Button, button), count)
+        return {"button": button, "count": count, "mouse": list(position)}
 
     def _emit_scroll(self, dx: int, dy: int) -> None:
         from pynput.mouse import Controller
@@ -853,33 +855,46 @@ class OverlayApplication:
             self.application.processEvents()
 
     def capture_crop(self, center_name: str) -> dict[str, object]:
+        gaze_position = None if self.filtered_point is None else [round(value) for value in self.filtered_point]
+        mouse_position = QCursor.pos()
+        pointer_position = [mouse_position.x(), mouse_position.y()]
         if center_name == "gaze":
-            if self.filtered_point is None:
+            if gaze_position is None:
                 raise RuntimeError("Gaze position is not available yet")
             center = self.filtered_point
         elif center_name == "pointer":
-            position = QCursor.pos()
-            center = (position.x(), position.y())
+            center = (pointer_position[0], pointer_position[1])
         else:
             raise ValueError("Unknown screenshot crop")
-        matching = next((geometry for geometry in self.screen_geometries
+        matching = next(((index, geometry) for index, geometry in enumerate(self.screen_geometries)
                          if geometry[0] <= center[0] < geometry[0] + geometry[2]
                          and geometry[1] <= center[1] < geometry[1] + geometry[3]), None)
         if matching is None:
             raise RuntimeError("Screenshot center is not on a monitor")
-        left, top, width, height = screenshot_crop(center, matching)
-        return self._encode_pixmap(
+        monitor, geometry = matching
+        left, top, width, height = screenshot_crop(center, geometry)
+        result = self._encode_pixmap(
             self._capture_clean_region(left, top, width, height), (left, top, width, height),
         )
+        result["gaze"] = gaze_position
+        result["pointer"] = pointer_position
+        result["monitor"] = monitor
+        return result
 
     def capture_monitor(self, monitor: object) -> dict[str, object]:
         if isinstance(monitor, bool) or not isinstance(monitor, int) or not 0 <= monitor < len(self.application.screens()):
             raise ValueError("monitor must be a valid zero-based index")
         screen = self.application.screens()[monitor]
+        gaze_position = None if self.filtered_point is None else [round(value) for value in self.filtered_point]
+        mouse_position = QCursor.pos()
         geometry = screen.geometry()
         left, top = geometry.x(), geometry.y()
         bounds = (left, top, geometry.width(), geometry.height())
-        return self._encode_pixmap(self._capture_clean_region(*bounds), bounds)
+        result = self._encode_pixmap(self._capture_clean_region(*bounds), bounds)
+        result["gaze"] = gaze_position
+        result["pointer"] = [mouse_position.x(), mouse_position.y()]
+        result["monitor"] = monitor
+        return result
 
     def on_status(self, message: str) -> None:
         print(message, flush=True)

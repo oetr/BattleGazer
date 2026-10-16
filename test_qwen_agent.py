@@ -66,22 +66,49 @@ class QwenAgentTests(unittest.TestCase):
             {"tool_calls": [
                 {"id": "state-1", "function": {"name": "desktop_state", "arguments": "{}"}},
                 {"id": "click-1", "function": {"name": "click", "arguments": '{"button":"left"}'}},
+                {"id": "type-1", "function": {"name": "type_text", "arguments": '{"text":"hello"}'}},
+                {"id": "keys-1", "function": {"name": "press_keys", "arguments": '{"keys":["ctrl","c"]}'}},
+                {"id": "pointer-1", "function": {"name": "screenshot_pointer", "arguments": "{}"}},
+                {"id": "gaze-1", "function": {"name": "screenshot_gaze", "arguments": "{}"}},
+                {"id": "monitor-1", "function": {"name": "screenshot_monitor", "arguments": '{"monitor":2}'}},
             ]},
             {"content": "Finished."},
         ))
         output = StringIO()
 
+        def desktop(name, arguments):
+            if name == "desktop_state":
+                return {"ok": True, "gaze": [10, 20], "mouse": [30, 40]}
+            if name == "click":
+                return {"ok": True, "mouse": [30, 40]}
+            if name == "screenshot_pointer":
+                return {"ok": True, "gaze": [10, 20], "pointer": [30, 40], "monitor": 0,
+                        "image": "image", "width": 10, "height": 10}
+            if name == "screenshot_gaze":
+                return {"ok": True, "gaze": [10, 20], "pointer": [30, 40], "monitor": 1,
+                        "image": "image", "width": 10, "height": 10}
+            if name == "screenshot_monitor":
+                return {"ok": True, "monitor": arguments["monitor"],
+                        "gaze": [10, 20], "pointer": [30, 40],
+                        "image": "image", "width": 10, "height": 10}
+            return {"ok": name != "press_keys"}
+
         with redirect_stdout(output):
             answer = run_turn(
                 [],
                 lambda messages, tools: next(responses),
-                lambda name, arguments: {"ok": name == "desktop_state"},
+                desktop,
             )
 
         self.assertEqual(answer, "Finished.")
         self.assertEqual(output.getvalue().splitlines(), [
-            "Tool desktop_state: OK",
-            "Tool click: FAILED",
+            "Tool desktop_state: OK — gaze at (10, 20), pointer at (30, 40)",
+            "Tool click: OK — left click at (30, 40)",
+            "Tool type_text: OK — text: 'hello'",
+            "Tool press_keys: FAILED — keys: ctrl+c",
+            "Tool screenshot_pointer: OK — pointer screenshot; gaze at (10, 20), pointer at (30, 40), monitor 1 (index 0)",
+            "Tool screenshot_gaze: OK — gaze screenshot; gaze at (10, 20), pointer at (30, 40), monitor 2 (index 1)",
+            "Tool screenshot_monitor: OK — monitor 3 (index 2); gaze at (10, 20), pointer at (30, 40)",
         ])
 
     def test_tool_call_limit_stops_a_repeating_model(self) -> None:

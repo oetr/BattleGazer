@@ -36,7 +36,7 @@ class DesktopControlTests(unittest.TestCase):
             left, right, middle = object(), object(), object()
 
         class FakeMouse:
-            def __init__(self): self.calls = []
+            def __init__(self): self.calls = []; self.position = (12, 34)
             def click(self, button, count): self.calls.append(("click", button, count))
             def scroll(self, dx, dy): self.calls.append(("scroll", dx, dy))
 
@@ -53,10 +53,12 @@ class DesktopControlTests(unittest.TestCase):
         with patch.dict(sys.modules, {"pynput.mouse": mouse_module, "pynput.keyboard": keyboard_module}):
             desktop = object.__new__(OverlayApplication)
             desktop.timed_scroller = types.SimpleNamespace(start=lambda dx, dy, duration: mouse.scroll(dx, dy))
-            for button in ("left", "right", "middle"):
+            click_result = desktop.click("left")
+            for button in ("right", "middle"):
                 desktop.click(button)
             desktop.press_keys(["ctrl", "down"])
             desktop.scroll(2, -3)
+        self.assertEqual(click_result, {"button": "left", "count": 1, "mouse": [12, 34]})
         self.assertEqual([call[0] for call in mouse.calls], ["click"] * 3 + ["scroll"])
         self.assertEqual(mouse.calls[-1], ("scroll", 2, -3))
         self.assertIn(("press", FakeKey.down), keyboard.calls)
@@ -122,6 +124,26 @@ class DesktopControlTests(unittest.TestCase):
             self.assertLessEqual(left + width, monitor[0] + monitor[2])
             self.assertLessEqual(top + height, monitor[1] + monitor[3])
             self.assertEqual((width, height), (480, 320))
+
+    def test_pointer_screenshot_reports_capture_positions_and_monitor(self) -> None:
+        from gaze_overlay import OverlayApplication
+
+        class CursorPosition:
+            def x(self): return 2050
+            def y(self): return 300
+
+        desktop = object.__new__(OverlayApplication)
+        desktop.filtered_point = (120.4, 80.6)
+        desktop.screen_geometries = [(0, 0, 1920, 1080), (1920, 0, 1920, 1080)]
+        desktop._capture_clean_region = lambda *bounds: bounds
+        desktop._encode_pixmap = lambda image, bounds: {"image": "clean", "bounds": bounds}
+        with patch("gaze_overlay.QCursor.pos", return_value=CursorPosition()):
+            result = desktop.capture_crop("pointer")
+
+        self.assertEqual(result["image"], "clean")
+        self.assertEqual(result["gaze"], [120, 81])
+        self.assertEqual(result["pointer"], [2050, 300])
+        self.assertEqual(result["monitor"], 1)
 
 
 if __name__ == "__main__":
