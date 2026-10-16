@@ -27,7 +27,7 @@ import numpy as np
 import torch
 from torch import nn
 from PySide6.QtCore import Qt, QThread, QTimer, Signal, QObject, Slot, QBuffer, QIODevice
-from PySide6.QtGui import QColor, QCursor, QPainter, QPen, QPixmap
+from PySide6.QtGui import QColor, QCursor, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QApplication, QWidget
 
 
@@ -38,6 +38,7 @@ EYE_CROP_HEIGHT = 24
 GAZE_FEATURE_COUNT = 22
 SCREENSHOT_WIDTH = 480
 SCREENSHOT_HEIGHT = 320
+SCREENSHOT_MODES = ("desktop", "overlays", "combined")
 MOUSE_BUTTONS = ("left", "middle", "right")
 MODIFIER_KEYS = {"ctrl": "ctrl", "control": "ctrl", "alt": "alt", "shift": "shift", "super": "cmd", "cmd": "cmd"}
 SPECIAL_KEYS = {
@@ -81,6 +82,107 @@ def overlay_local_rect(rect: Sequence[int], desktop_bounds: Sequence[int]) -> tu
     return x - origin_x, y - origin_y, width, height
 
 
+def paint_annotation(canvas: QImage, desktop_bounds: Sequence[int], request: object) -> None:
+    if not isinstance(request, dict):
+        raise ValueError("Drawing request must be an object")
+    operation = request.get("operation")
+    if operation not in ("text", "rect", "ellipse", "line", "erase"):
+        raise ValueError("operation must be text, rect, ellipse, line, or erase")
+    origin_x, origin_y = map(int, desktop_bounds[:2])
+
+    def coordinate(name: str) -> int:
+        value = request.get(name)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not np.isfinite(value):
+            raise ValueError(f"{name} must be a finite number")
+        result = round(value)
+        if not -(2**31) <= result < 2**31:
+            raise ValueError(f"{name} is outside the supported coordinate range")
+        return result
+
+    def positive_integer(name: str, default: int | None = None, maximum: int = 512) -> int:
+        value = request.get(name, default)
+        if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= maximum:
+            raise ValueError(f"{name} must be an integer from 1 to {maximum}")
+        return value
+
+    x = coordinate("x") - origin_x if operation != "line" else None
+    y = coordinate("y") - origin_y if operation != "line" else None
+    if operation == "text":
+        text = request.get("text")
+        if not isinstance(text, str) or not text:
+            raise ValueError("text must be a non-empty string")
+        size = positive_integer("size", 24)
+        color = QColor(request.get("color", "#ff0000"))
+        if not color.isValid():
+            raise ValueError("color must be a valid Qt color")
+        painter = QPainter(canvas)
+        font = painter.font()
+        font.setPixelSize(size)
+        painter.setFont(font)
+        painter.setPen(color)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.drawText(x, y, text)
+        painter.end()
+        return
+
+    if operation == "line":
+        x1, y1 = coordinate("x1") - origin_x, coordinate("y1") - origin_y
+        x2, y2 = coordinate("x2") - origin_x, coordinate("y2") - origin_y
+        dimensions = (x1, y1, x2, y2)
+    else:
+        width = positive_integer("width", maximum=32768)
+        height = positive_integer("height", maximum=32768)
+        dimensions = (x, y, width, height)
+
+    if operation == "erase":
+        painter = QPainter(canvas)
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Clear)
+        painter.fillRect(*dimensions, Qt.GlobalColor.transparent)
+        painter.end()
+        return
+
+    color = QColor(request.get("color", "#ff0000"))
+    if not color.isValid():
+        raise ValueError("color must be a valid Qt color")
+    stroke_width = positive_integer("stroke_width", 3)
+    painter = QPainter(canvas)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setPen(QPen(color, stroke_width))
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    if operation == "rect":
+        painter.drawRect(*dimensions)
+    elif operation == "ellipse":
+        painter.drawEllipse(*dimensions)
+    else:
+        painter.drawLine(*dimensions)
+    painter.end()
+
+
+def screenshot_image(mode: str, desktop_image: object, annotation_canvas: QImage | None,
+                     rect: Sequence[int], desktop_bounds: Sequence[int]) -> object:
+    if mode not in SCREENSHOT_MODES:
+        raise ValueError(f"mode must be one of: {', '.join(SCREENSHOT_MODES)}")
+    if mode == "desktop":
+        if desktop_image is None:
+            raise ValueError("desktop image is required for this screenshot mode")
+        return desktop_image
+    if annotation_canvas is None:
+        raise ValueError("annotation canvas is required for this screenshot mode")
+    local_rect = overlay_local_rect(rect, desktop_bounds)
+    annotations = annotation_canvas.copy(*local_rect)
+    if mode == "overlays":
+        return annotations
+    if desktop_image is None:
+        raise ValueError("desktop image is required for this screenshot mode")
+    desktop = desktop_image.toImage() if isinstance(desktop_image, QPixmap) else desktop_image.copy()
+    if not isinstance(desktop, QImage) or desktop.size() != annotations.size():
+        raise ValueError("Desktop and annotation crops must have matching dimensions")
+    painter = QPainter(desktop)
+    painter.drawImage(0, 0, annotations)
+    painter.end()
+    return desktop
+
+
 class DesktopController:
     def __init__(self, desktop: object) -> None:
         self.desktop = desktop
@@ -93,9 +195,17 @@ class DesktopController:
             if command == "state":
                 return {"ok": True, **self.desktop.desktop_state()}
             if command in ("screenshot_gaze", "screenshot_pointer"):
-                return {"ok": True, **self.desktop.capture_crop(command.removeprefix("screenshot_"))}
+                return {"ok": True, **self.desktop.capture_crop(
+                    command.removeprefix("screenshot_"), request.get("mode", "desktop")
+                )}
             if command == "screenshot_monitor":
-                return {"ok": True, **self.desktop.capture_monitor(request.get("monitor"))}
+                return {"ok": True, **self.desktop.capture_monitor(
+                    request.get("monitor"), request.get("mode", "desktop")
+                )}
+            if command == "draw_overlay":
+                return {"ok": True, **self.desktop.draw_overlay(request)}
+            if command == "clear_overlays":
+                return {"ok": True, **self.desktop.clear_overlays()}
             if command == "move":
                 return {"ok": True, **self.desktop.move_pointer(request.get("x"), request.get("y"))}
             if command == "move_relative":
@@ -516,6 +626,10 @@ class GazeOverlay(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.status_lines = ("Desktop control: starting", "", "")
+        self.annotation_canvas = QImage(
+            screen_bounds[2], screen_bounds[3], QImage.Format.Format_ARGB32_Premultiplied,
+        )
+        self.annotation_canvas.fill(Qt.GlobalColor.transparent)
         self.flash_rect: tuple[int, int, int, int] | None = None
         self.flash_until = 0.0
         self.flash_timer = QTimer(self)
@@ -545,6 +659,7 @@ class GazeOverlay(QWidget):
 
     def paintEvent(self, event: object) -> None:
         painter = QPainter(self)
+        painter.drawImage(0, 0, self.annotation_canvas)
         if self.gaze_point is not None:
             sx, sy, sw, sh = self.screen_bounds
             gx, gy = self.gaze_point
@@ -816,7 +931,17 @@ class OverlayApplication:
         ))
         return {"status": True}
 
-    def _encode_pixmap(self, pixmap: QPixmap, flash_rect: tuple[int, int, int, int]) -> dict[str, object]:
+    def draw_overlay(self, request: dict[str, object]) -> dict[str, object]:
+        paint_annotation(self.overlay.annotation_canvas, self.geometry, request)
+        self.overlay.update()
+        return {"operation": request.get("operation")}
+
+    def clear_overlays(self) -> dict[str, object]:
+        self.overlay.annotation_canvas.fill(Qt.GlobalColor.transparent)
+        self.overlay.update()
+        return {"cleared": True}
+
+    def _encode_pixmap(self, pixmap: QImage | QPixmap, flash_rect: tuple[int, int, int, int]) -> dict[str, object]:
         if pixmap.isNull():
             raise RuntimeError("Screenshot capture failed")
         buffer = QBuffer()
@@ -854,7 +979,9 @@ class OverlayApplication:
             self.overlay.raise_()
             self.application.processEvents()
 
-    def capture_crop(self, center_name: str) -> dict[str, object]:
+    def capture_crop(self, center_name: str, mode: str = "desktop") -> dict[str, object]:
+        if mode not in SCREENSHOT_MODES:
+            raise ValueError(f"mode must be one of: {', '.join(SCREENSHOT_MODES)}")
         gaze_position = None if self.filtered_point is None else [round(value) for value in self.filtered_point]
         mouse_position = QCursor.pos()
         pointer_position = [mouse_position.x(), mouse_position.y()]
@@ -873,15 +1000,20 @@ class OverlayApplication:
             raise RuntimeError("Screenshot center is not on a monitor")
         monitor, geometry = matching
         left, top, width, height = screenshot_crop(center, geometry)
-        result = self._encode_pixmap(
-            self._capture_clean_region(left, top, width, height), (left, top, width, height),
+        rect = (left, top, width, height)
+        desktop_image = None if mode == "overlays" else self._capture_clean_region(*rect)
+        image = desktop_image if mode == "desktop" else screenshot_image(
+            mode, desktop_image, self.overlay.annotation_canvas, rect, self.geometry,
         )
+        result = self._encode_pixmap(image, rect)
         result["gaze"] = gaze_position
         result["pointer"] = pointer_position
         result["monitor"] = monitor
         return result
 
-    def capture_monitor(self, monitor: object) -> dict[str, object]:
+    def capture_monitor(self, monitor: object, mode: str = "desktop") -> dict[str, object]:
+        if mode not in SCREENSHOT_MODES:
+            raise ValueError(f"mode must be one of: {', '.join(SCREENSHOT_MODES)}")
         if isinstance(monitor, bool) or not isinstance(monitor, int) or not 0 <= monitor < len(self.application.screens()):
             raise ValueError("monitor must be a valid zero-based index")
         screen = self.application.screens()[monitor]
@@ -890,7 +1022,11 @@ class OverlayApplication:
         geometry = screen.geometry()
         left, top = geometry.x(), geometry.y()
         bounds = (left, top, geometry.width(), geometry.height())
-        result = self._encode_pixmap(self._capture_clean_region(*bounds), bounds)
+        desktop_image = None if mode == "overlays" else self._capture_clean_region(*bounds)
+        image = desktop_image if mode == "desktop" else screenshot_image(
+            mode, desktop_image, self.overlay.annotation_canvas, bounds, self.geometry,
+        )
+        result = self._encode_pixmap(image, bounds)
         result["gaze"] = gaze_position
         result["pointer"] = [mouse_position.x(), mouse_position.y()]
         result["monitor"] = monitor

@@ -5,10 +5,65 @@ import types
 import unittest
 from unittest.mock import patch
 
-from gaze_overlay import DesktopController, OverlayApplication, overlay_local_rect, screenshot_crop
+from gaze_overlay import (
+    DesktopController, OverlayApplication, overlay_local_rect, paint_annotation,
+    screenshot_crop, screenshot_image,
+)
 
 
 class DesktopControlTests(unittest.TestCase):
+    def test_annotation_canvas_draw_erase_and_clear(self) -> None:
+        from PySide6.QtCore import Qt
+        from PySide6.QtGui import QImage
+        from PySide6.QtWidgets import QApplication
+
+        app = QApplication.instance() or QApplication([])
+        canvas = QImage(80, 60, QImage.Format.Format_ARGB32_Premultiplied)
+        canvas.fill(Qt.GlobalColor.transparent)
+        bounds = (-40, 10, 80, 60)
+
+        paint_annotation(canvas, bounds, {
+            "operation": "rect", "x": -30, "y": 20, "width": 24, "height": 20,
+        })
+        self.assertFalse(canvas.isNull())
+        self.assertGreater(sum(canvas.pixelColor(x, y).alpha() > 0
+                               for y in range(canvas.height()) for x in range(canvas.width())), 0)
+
+        paint_annotation(canvas, bounds, {
+            "operation": "erase", "x": -32, "y": 18, "width": 28, "height": 24,
+        })
+        self.assertFalse(any(canvas.pixelColor(x, y).alpha()
+                             for y in range(18, 42) for x in range(8, 36)))
+
+        paint_annotation(canvas, bounds, {"operation": "text", "x": -20, "y": 35, "text": "2"})
+        class OverlayHarness:
+            overlay = types.SimpleNamespace(annotation_canvas=canvas, update=lambda: None)
+
+        OverlayApplication.clear_overlays(OverlayHarness())
+        self.assertFalse(any(canvas.pixelColor(x, y).alpha()
+                             for y in range(canvas.height()) for x in range(canvas.width())))
+
+    def test_screenshot_modes_select_and_composite_pixels(self) -> None:
+        from PySide6.QtCore import Qt
+        from PySide6.QtGui import QColor, QImage
+
+        desktop = QImage(2, 2, QImage.Format.Format_ARGB32_Premultiplied)
+        desktop.fill(QColor("blue"))
+        annotations = QImage(4, 4, QImage.Format.Format_ARGB32_Premultiplied)
+        annotations.fill(Qt.GlobalColor.transparent)
+        annotations.setPixelColor(1, 1, QColor("red"))
+        rect = (-1, -1, 2, 2)
+        bounds = (-2, -2, 4, 4)
+
+        desktop_only = screenshot_image("desktop", desktop, None, rect, bounds)
+        annotations_only = screenshot_image("overlays", None, annotations, rect, bounds)
+        combined = screenshot_image("combined", desktop, annotations, rect, bounds)
+        self.assertEqual(desktop_only.pixelColor(0, 0), QColor("blue"))
+        self.assertEqual(annotations_only.pixelColor(0, 0), QColor("red"))
+        self.assertEqual(annotations_only.pixelColor(1, 1).alpha(), 0)
+        self.assertEqual(combined.pixelColor(0, 0), QColor("red"))
+        self.assertEqual(combined.pixelColor(1, 1), QColor("blue"))
+
     def test_dispatch_routes_requests_and_recovers_after_errors(self) -> None:
         class Desktop:
             def __init__(self) -> None:
