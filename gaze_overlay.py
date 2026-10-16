@@ -572,14 +572,11 @@ class GazeOverlay(QWidget):
 
 
 class HotkeyBridge(QWidget):
-    screenshot_requested = Signal()
     quit_requested = Signal()
 
     def __init__(self) -> None:
         super().__init__()
         self.listener = None
-        self.last_request = 0.0
-        self.request_lock = Lock()
 
     def start(self) -> None:
         try:
@@ -590,10 +587,6 @@ class HotkeyBridge(QWidget):
                 "They generally require an X11 session; Wayland may block global hooks."
             ) from exc
 
-        screenshot_keys = {keyboard.Key.space, keyboard.Key.enter}
-        keypad_enter = getattr(keyboard.Key, "num_enter", None)
-        if keypad_enter is not None:
-            screenshot_keys.add(keypad_enter)
         emergency_groups = (
             {keyboard.Key.ctrl_l, keyboard.Key.ctrl_r, keyboard.Key.ctrl},
             {keyboard.Key.alt_l, keyboard.Key.alt_r, keyboard.Key.alt},
@@ -609,13 +602,6 @@ class HotkeyBridge(QWidget):
             if not emergency_fired and all(group & pressed for group in emergency_groups):
                 emergency_fired = True
                 self.quit_requested.emit()
-            if key in screenshot_keys:
-                now = time.monotonic()
-                with self.request_lock:
-                    if now - self.last_request < 0.5:
-                        return
-                    self.last_request = now
-                self.screenshot_requested.emit()
 
         def on_release(key: object) -> None:
             nonlocal emergency_fired
@@ -685,7 +671,6 @@ class OverlayApplication:
                 f"found {sorted(cameras)}"
             )
         self.bridge = HotkeyBridge()
-        self.bridge.screenshot_requested.connect(self.save_screenshots)
         self.bridge.quit_requested.connect(self.application.quit)
         self.bridge.start()
 
@@ -712,8 +697,8 @@ class OverlayApplication:
         )
         print(
             f"Gaze overlay running on {session}; click-through marker enabled. "
-            f"Space or Enter saves a clean {SCREENSHOT_WIDTH}x{SCREENSHOT_HEIGHT} gaze-area screenshot; "
-            "the key is still delivered to the underlying app.",
+            "Screenshots are requested through desktop control; keyboard input is delivered "
+            "to the focused app.",
             flush=True,
         )
         if session.lower() == "wayland":
