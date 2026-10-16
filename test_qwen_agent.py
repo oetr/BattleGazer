@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
@@ -58,6 +60,29 @@ class QwenAgentTests(unittest.TestCase):
 
         self.assertEqual(answer, "Done.")
         self.assertEqual(events, ["ask", "desktop", ("sleep", 4), "ask"])
+
+    def test_tool_names_and_results_are_printed(self) -> None:
+        responses = iter((
+            {"tool_calls": [
+                {"id": "state-1", "function": {"name": "desktop_state", "arguments": "{}"}},
+                {"id": "click-1", "function": {"name": "click", "arguments": '{"button":"left"}'}},
+            ]},
+            {"content": "Finished."},
+        ))
+        output = StringIO()
+
+        with redirect_stdout(output):
+            answer = run_turn(
+                [],
+                lambda messages, tools: next(responses),
+                lambda name, arguments: {"ok": name == "desktop_state"},
+            )
+
+        self.assertEqual(answer, "Finished.")
+        self.assertEqual(output.getvalue().splitlines(), [
+            "Tool desktop_state: OK",
+            "Tool click: FAILED",
+        ])
 
     def test_tool_call_limit_stops_a_repeating_model(self) -> None:
         calls = []

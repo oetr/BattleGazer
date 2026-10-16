@@ -240,6 +240,7 @@ def run_turn(messages: list[dict[str, object]],
         function = call.get("function", {})
         name = function.get("name", "")
         call_id = call.get("id", "")
+        duration = 0
         try:
             arguments = json.loads(function.get("arguments") or "{}")
             if not isinstance(arguments, dict):
@@ -249,10 +250,11 @@ def run_turn(messages: list[dict[str, object]],
         else:
             result = desktop(name, arguments)
             duration = arguments.get("duration", 0)
-            if (result.get("ok") and name == "scroll"
-                    and isinstance(duration, (int, float)) and not isinstance(duration, bool)
-                    and duration > 0):
-                time.sleep(duration)
+        print(f"Tool {name}: {'OK' if result.get('ok') else 'FAILED'}")
+        if (result.get("ok") and name == "scroll"
+                and isinstance(duration, (int, float)) and not isinstance(duration, bool)
+                and duration > 0):
+            time.sleep(duration)
         calls += 1
         tool_message: dict[str, object] = {
             "role": "tool", "tool_call_id": call_id,
