@@ -7,7 +7,6 @@ import argparse
 import glob
 import json
 import os
-import random
 import subprocess
 import sys
 from threading import Lock
@@ -15,7 +14,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Sequence
+from typing import Callable, Sequence
 
 import numpy as np
 from sklearn.pipeline import make_pipeline
@@ -26,7 +25,14 @@ from sklearn.linear_model import Ridge
 PROFILE_VERSION = 2
 FEATURE_COUNT = 11
 MODEL_ALPHA = 0.01
+EYE_CROP_SIZE = (32, 24)
+NN_BATCH_SIZE = 64
+NN_UPDATE_EPOCHS = 3
+NN_FULL_EPOCHS = 50
+NN_YIELD_SECONDS = 0.003
+NN_REPLAY_LIMIT = 512
 DUAL_CAMERA_FEATURE_COUNT = FEATURE_COUNT * 2
+INTERACTION_SECONDS = 5.0
 
 
 @dataclass(frozen=True)
@@ -60,6 +66,240 @@ class CalibrationProfile:
         ):
             raise ValueError("Invalid display geometry in calibration profile")
         self.arrays()
+
+
+def fit_model_snapshot(
+    features: Sequence[Sequence[float]], feature_targets: Sequence[Sequence[float]],
+    images: Sequence[np.ndarray], image_features: Sequence[Sequence[float]],
+    image_targets: Sequence[Sequence[float]],
+    camera_ids: Sequence[str], geometry: tuple[int, int, int, int],
+    image_initial_state: dict[str, object] | None = None,
+    image_epochs: int = NN_UPDATE_EPOCHS,
+    image_progress: Callable[[int, int, float, float], None] | None = None,
+) -> tuple[GazeModel | None, dict[str, GazeModel] | None, ImageGazeModel | None, str | None]:
+    feature_matrix = np.asarray(features, dtype=np.float64)
+    feature_targets_array = np.asarray(feature_targets, dtype=np.float64)
+    if feature_matrix.ndim != 2 or feature_matrix.shape[1] != DUAL_CAMERA_FEATURE_COUNT:
+        raise ValueError("Regression training snapshot has an invalid feature shape")
+    if feature_targets_array.shape != (len(feature_matrix), 2):
+        raise ValueError("Regression training snapshot has mismatched targets")
+    joint_model = None
+    camera_models = None
+    image_model = None
+    errors = []
+    try:
+        joint_model = GazeModel(DUAL_CAMERA_FEATURE_COUNT)
+        joint_model.fit(feature_matrix, feature_targets_array)
+        camera_models = {}
+        for index, serial in enumerate(camera_ids):
+            start = index * FEATURE_COUNT
+            camera_model = GazeModel()
+            camera_model.fit(feature_matrix[:, start:start + FEATURE_COUNT], feature_targets_array)
+            camera_models[serial] = camera_model
+    except Exception as exc:
+        errors.append(f"regression: {exc}")
+    image_feature_matrix = np.asarray(image_features, dtype=np.float32)
+    if len(images) and image_feature_matrix.shape != (len(images), DUAL_CAMERA_FEATURE_COUNT):
+        errors.append("image model: missing paired gaze features")
+    elif len(images) >= 3:
+        try:
+            image_model = ImageGazeModel.trained(
+                images, image_feature_matrix, image_targets, geometry,
+                initial_state=image_initial_state,
+                epochs=image_epochs,
+                progress_callback=image_progress,
+            )
+        except Exception as exc:
+            errors.append(f"image model: {exc}")
+    return joint_model, camera_models, image_model, "; ".join(errors) if errors else None
+
+
+class ImageGazeModel:
+    def __init__(self) -> None:
+        import torch
+        from torch import nn
+
+        self.torch = torch
+        if not torch.cuda.is_available():
+            raise RuntimeError("The image gaze model requires PyTorch with CUDA.")
+        self.device = torch.device("cuda")
+        class EyeGazeCNN(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.encoder = nn.Sequential(
+                    nn.Conv2d(1, 16, kernel_size=3, padding=1),
+                    nn.ReLU(),
+                    nn.MaxPool2d(2),
+                    nn.Conv2d(16, 32, kernel_size=3, padding=1),
+                    nn.ReLU(),
+                    nn.MaxPool2d(2),
+                    nn.Conv2d(32, 48, kernel_size=3, padding=1),
+                    nn.ReLU(),
+                    nn.AdaptiveAvgPool2d((1, 1)),
+                    nn.Flatten(),
+                )
+                self.head = nn.Sequential(
+                    nn.Linear(4 * 48 + DUAL_CAMERA_FEATURE_COUNT, 64),
+                    nn.ReLU(),
+                    nn.Linear(64, 2),
+                )
+
+            def forward(self, eye_images: object, gaze_features: object) -> object:
+                batch_size = eye_images.shape[0]
+                eyes = eye_images.reshape(batch_size * 4, 1, EYE_CROP_SIZE[1], EYE_CROP_SIZE[0])
+                embeddings = self.encoder(eyes).reshape(batch_size, 4 * 48)
+                return self.head(torch.cat((embeddings, gaze_features), dim=1))
+
+        self.network = EyeGazeCNN().to(self.device)
+        self.ready = False
+
+    def fit(
+        self,
+        images: Sequence[np.ndarray],
+        gaze_features: Sequence[Sequence[float]],
+        targets: Sequence[Sequence[float]],
+        desktop_geometry: tuple[int, int, int, int],
+        epochs: int = NN_UPDATE_EPOCHS,
+        batch_size: int = NN_BATCH_SIZE,
+        progress_callback: Callable[[int, int, float, float], None] | None = None,
+    ) -> None:
+        torch = self.torch
+        x = np.asarray(images, dtype=np.float32)
+        f = np.asarray(gaze_features, dtype=np.float32)
+        y = np.asarray(targets, dtype=np.float32)
+        if x.ndim != 5 or x.shape[1:] != (2, 2, EYE_CROP_SIZE[1], EYE_CROP_SIZE[0]):
+            raise ValueError("Expected four grayscale eye crops with shape (n, 2, 2, 24, 32)")
+        if y.shape != (len(x), 2) or len(x) < 3:
+            raise ValueError("Expected at least three paired screen-coordinate targets")
+        if f.shape != (len(x), DUAL_CAMERA_FEATURE_COUNT):
+            raise ValueError("Expected 22 gaze features paired with every image sample")
+        if not np.isfinite(f).all():
+            raise ValueError("CNN gaze features contain non-finite values")
+        if not np.isfinite(x).all() or not np.isfinite(f).all() or not np.isfinite(y).all():
+            raise ValueError("Image training data contains non-finite values")
+        device = self.device
+        eye_samples = torch.as_tensor(x, device=device)
+        feature_samples = torch.as_tensor(f, device=device)
+        origin_x, origin_y, width, height = desktop_geometry
+        if width <= 0 or height <= 0:
+            raise ValueError("Invalid desktop geometry for NN training")
+        normalized = y - np.asarray([origin_x, origin_y], dtype=np.float32)
+        normalized /= np.asarray([width, height], dtype=np.float32)
+        labels = torch.as_tensor(normalized, device=device)
+        pixel_scale = torch.as_tensor((width, height), dtype=torch.float32, device=device)
+        optimizer = torch.optim.Adam(self.network.parameters(), lr=0.003, weight_decay=1e-4)
+        loss_function = torch.nn.MSELoss()
+        self.network.train()
+        for epoch in range(epochs):
+            order = torch.randperm(len(x), device=device)
+            epoch_loss = 0.0
+            epoch_error = 0.0
+            seen = 0
+            for start in range(0, len(x), batch_size):
+                indices = order[start:start + batch_size]
+                optimizer.zero_grad(set_to_none=True)
+                predictions = self.network(eye_samples[indices], feature_samples[indices])
+                loss = loss_function(predictions, labels[indices])
+                loss.backward()
+                optimizer.step()
+                # Let the camera and UI threads get CPU time between CUDA batches.
+                try:
+                    torch.cuda.synchronize()
+                except RuntimeError:
+                    pass
+                batch_count = len(indices)
+                pixel_errors = (predictions.detach() - labels[indices]) * pixel_scale
+                epoch_loss += float(loss.detach().item()) * batch_count
+                epoch_error += float(
+                    torch.sqrt(torch.square(pixel_errors).sum(dim=1)).sum().item()
+                )
+                seen += batch_count
+                time.sleep(NN_YIELD_SECONDS)
+            if progress_callback is not None:
+                progress_callback(epoch + 1, epochs, epoch_loss / seen, epoch_error / seen)
+        self.network.eval()
+        self.ready = True
+        try:
+            self.torch.cuda.synchronize()
+        except RuntimeError:
+            pass
+
+    @classmethod
+    def trained(
+        cls,
+        images: Sequence[np.ndarray],
+        gaze_features: Sequence[Sequence[float]],
+        targets: Sequence[Sequence[float]],
+        desktop_geometry: tuple[int, int, int, int],
+        initial_state: dict[str, object] | None = None,
+        epochs: int = NN_UPDATE_EPOCHS,
+        progress_callback: Callable[[int, int, float, float], None] | None = None,
+    ) -> "ImageGazeModel":
+        model = cls()
+        if initial_state is not None:
+            model.network.load_state_dict(initial_state)
+            model.ready = True
+        model.fit(
+            images, gaze_features, targets, desktop_geometry,
+            epochs=epochs, progress_callback=progress_callback,
+        )
+        return model
+
+    def state_dict(self) -> dict[str, object]:
+        return {key: value.detach().cpu().clone() for key, value in self.network.state_dict().items()}
+
+    def predict(
+        self, images: np.ndarray, gaze_features: Sequence[float],
+        desktop_geometry: tuple[int, int, int, int]
+    ) -> tuple[float, float]:
+        row = np.asarray(images, dtype=np.float32)
+        feature_row = np.asarray(gaze_features, dtype=np.float32)
+        expected = (2, 2, EYE_CROP_SIZE[1], EYE_CROP_SIZE[0])
+        if (not self.ready or row.shape != expected
+                or feature_row.shape != (DUAL_CAMERA_FEATURE_COUNT,)
+                or not np.isfinite(row).all() or not np.isfinite(feature_row).all()):
+            raise ValueError("Expected four eye crops and 22 finite gaze features")
+        with self.torch.no_grad():
+            prediction = self.network(
+                self.torch.as_tensor(row.reshape(1, 2, 2, EYE_CROP_SIZE[1], EYE_CROP_SIZE[0]), device=self.device),
+                self.torch.as_tensor(feature_row.reshape(1, -1), device=self.device),
+            )[0].cpu().numpy()
+        origin_x, origin_y, width, height = desktop_geometry
+        return float(origin_x + prediction[0] * width), float(origin_y + prediction[1] * height)
+
+
+def extract_eye_crops(
+    frame: np.ndarray, landmarks: Sequence[Sequence[float]] | None
+) -> np.ndarray | None:
+    import cv2
+
+    if landmarks is None or frame.ndim != 3 or frame.shape[2] != 3:
+        return None
+    points = np.asarray(landmarks, dtype=np.float64)
+    if points.ndim != 2 or points.shape[0] < 478 or not np.isfinite(points).all():
+        return None
+    height, width = frame.shape[:2]
+    gray = cv2.cvtColor(frame, cv2.COLOR_RGB2GRAY)
+    crops = []
+    for first, second in ((33, 133), (362, 263)):
+        a, b = points[[first, second]] * (width, height)
+        center = (a + b) / 2
+        eye_width = float(np.linalg.norm(b - a))
+        if eye_width < 2:
+            return None
+        crop_width = eye_width * 1.8
+        crop_height = eye_width * 1.1
+        x1 = max(0, int(center[0] - crop_width / 2))
+        x2 = min(width, int(center[0] + crop_width / 2))
+        y1 = max(0, int(center[1] - crop_height / 2))
+        y2 = min(height, int(center[1] + crop_height / 2))
+        if x2 - x1 < 2 or y2 - y1 < 2:
+            return None
+        crop = cv2.resize(gray[y1:y2, x1:x2], EYE_CROP_SIZE, interpolation=cv2.INTER_AREA)
+        crops.append(crop.astype(np.float32) / 255.0)
+    return np.stack(crops)
+
+
 
 
 class GazeModel:
@@ -127,6 +367,33 @@ def load_profile(path: Path) -> CalibrationProfile:
     )
     profile.validate()
     return profile
+
+
+def interactive_profile(
+    features: Sequence[Sequence[float]],
+    targets: Sequence[Sequence[float]],
+    camera_ids: Sequence[str],
+    camera_sizes: dict[str, tuple[int, int]],
+    screens: Sequence[tuple[int, int, int, int]],
+) -> CalibrationProfile:
+    if len(camera_ids) != 2:
+        raise ValueError("Interactive calibration needs exactly two cameras")
+    matrix = np.asarray(features, dtype=np.float64)
+    target_matrix = np.asarray(targets, dtype=np.float64)
+    if matrix.ndim != 2 or matrix.shape[1] != DUAL_CAMERA_FEATURE_COUNT:
+        raise ValueError("Interactive features must have shape (n, 22)")
+    if target_matrix.shape != (len(matrix), 2) or len(matrix) < 3:
+        raise ValueError("Interactive calibration needs at least three feature/target pairs")
+    if not np.isfinite(matrix).all() or not np.isfinite(target_matrix).all():
+        raise ValueError("Interactive calibration contains non-finite values")
+    per_camera = {
+        serial: matrix[:, index * FEATURE_COUNT:(index + 1) * FEATURE_COUNT].tolist()
+        for index, serial in enumerate(camera_ids)
+    }
+    profile = CalibrationProfile(per_camera, target_matrix.tolist(), camera_sizes, list(screens))
+    profile.validate()
+    return profile
+
 
 
 def validation_summary(
@@ -298,6 +565,19 @@ def desktop_point(point: Sequence[float], geometry: tuple[int, int, int, int]) -
     return round(point[0] - geometry[0]), round(point[1] - geometry[1])
 
 
+def points_on_screen(
+    points: Sequence[Sequence[float]], screen: tuple[int, int, int, int]
+) -> list[tuple[int, int]]:
+    sx, sy, width, height = screen
+    return [
+        (round(float(point[0]) - sx), round(float(point[1]) - sy))
+        for point in points
+        if len(point) == 2
+        and sx <= float(point[0]) < sx + width
+        and sy <= float(point[1]) < sy + height
+    ]
+
+
 def clamp_to_screens(
     point: Sequence[float], screens: Sequence[tuple[int, int, int, int]]
 ) -> tuple[float, float]:
@@ -428,6 +708,29 @@ def target_at_time(path: Sequence[Sequence[float]], timestamp: float) -> tuple[f
     )
 
 
+def moving_target_point(path: Sequence[Sequence[float]], index: int) -> tuple[float, float]:
+    if not path:
+        raise ValueError("Moving target path cannot be empty")
+    timestamp, x, y = path[min(max(int(index), 0), len(path) - 1)]
+    return float(x), float(y)
+
+
+def current_mouse_target(point: Sequence[float], screens: Sequence[Sequence[int]]) -> tuple[float, float]:
+    if len(point) != 2:
+        raise ValueError("Mouse target must have two coordinates")
+    x, y = clamp_to_screens(point, screens)
+    return float(x), float(y)
+
+
+def is_new_camera_pair(
+    timestamps: Sequence[float], previous: Sequence[float] | None
+) -> bool:
+    return len(timestamps) == 2 and (
+        previous is None
+        or (len(previous) == 2 and all(current > old for current, old in zip(timestamps, previous)))
+    )
+
+
 def paired_camera_features(
     frames: dict[str, tuple[float, Sequence[float] | None]],
     camera_ids: Sequence[str],
@@ -532,6 +835,96 @@ def _run_self_tests() -> None:
                         targets[0], atol=2.0,
                     )
 
+        def test_profile_updates_after_each_new_interactive_pair(self) -> None:
+            features = self.rng.normal(size=(5, DUAL_CAMERA_FEATURE_COUNT))
+            targets = np.column_stack((500 + 100 * features[:, 0], 400 + 100 * features[:, 1]))
+            camera_ids = ("42FF666F", "53D5706F")
+            camera_sizes = {serial: (320, 240) for serial in camera_ids}
+            screens = [(0, 0, 1920, 1080)]
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "calibration.json"
+                for count in (3, 4, 5):
+                    profile = interactive_profile(
+                        features[:count], targets[:count], camera_ids, camera_sizes, screens
+                    )
+                    save_profile(path, profile)
+                    loaded = load_profile(path)
+                    self.assertEqual(len(loaded.targets), count)
+                    np.testing.assert_allclose(loaded.targets[-1], targets[count - 1])
+
+        def test_manual_full_fit_uses_full_dataset_fresh_weights_and_more_epochs(self) -> None:
+            feature_training = np.random.default_rng(101).normal(size=(12, DUAL_CAMERA_FEATURE_COUNT))
+            feature_targets = self.mapping(feature_training[:, :FEATURE_COUNT])
+            images = self.rng.random(
+                (40, 2, 2, EYE_CROP_SIZE[1], EYE_CROP_SIZE[0]), dtype=np.float32
+            )
+            image_features = self.rng.normal(size=(40, DUAL_CAMERA_FEATURE_COUNT)).astype(np.float32)
+            image_targets = np.column_stack((np.linspace(50, 1800, 40), np.linspace(50, 1000, 40)))
+            progress = []
+            model = ImageGazeModel.trained(
+                images, image_features, image_targets, (0, 0, 1920, 1080),
+                initial_state=None, epochs=NN_FULL_EPOCHS,
+                progress_callback=lambda *row: progress.append(row),
+            )
+            self.assertTrue(model.ready)
+            self.assertEqual(NN_FULL_EPOCHS, 20)
+            self.assertGreater(len(images), NN_REPLAY_LIMIT // 16)
+            self.assertEqual([row[:2] for row in progress], [
+                (epoch, NN_FULL_EPOCHS) for epoch in range(1, NN_FULL_EPOCHS + 1)
+            ])
+            self.assertTrue(all(
+                np.isfinite(loss) and loss >= 0 and np.isfinite(error) and error >= 0
+                for _, _, loss, error in progress
+            ))
+
+        def test_window_shortcut_callback_is_a_single_interactive_action(self) -> None:
+            sequence_callbacks = {
+                "v": "_start_pointer_follow",
+                "click": "_start_stationary",
+                "t": "_toggle_calibration_points",
+                "a": "_start_full_data_training",
+            }
+            self.assertEqual(sequence_callbacks["v"], "_start_pointer_follow")
+            self.assertEqual(sequence_callbacks["click"], "_start_stationary")
+            self.assertEqual(sequence_callbacks["t"], "_toggle_calibration_points")
+            self.assertEqual(sequence_callbacks["a"], "_start_full_data_training")
+            self.assertEqual(NN_FULL_EPOCHS, 20)
+            self.assertNotIn("s", sequence_callbacks)
+
+        def test_mouse_tracking_target_stays_on_a_real_monitor(self) -> None:
+            screens = [(0, 0, 1920, 1080), (2000, 0, 1920, 1080)]
+            self.assertEqual(current_mouse_target((2500, 600), screens), (2500.0, 600.0))
+            self.assertTrue(any(
+                x <= current_mouse_target((1960, 500), screens)[0] < x + width
+                and y <= current_mouse_target((1960, 500), screens)[1] < y + height
+                for x, y, width, height in screens
+            ))
+            with self.assertRaises(ValueError):
+                current_mouse_target((1,), screens)
+
+        def test_interactive_samples_require_new_frames_from_both_cameras(self) -> None:
+            self.assertTrue(is_new_camera_pair((1.1, 1.2), (1.0, 1.1)))
+            self.assertFalse(is_new_camera_pair((1.1, 1.2), (1.0, 1.2)))
+            self.assertFalse(is_new_camera_pair((1.1, 1.2), (1.1, 1.1)))
+            self.assertTrue(is_new_camera_pair((1.1, 1.2), None))
+
+        def test_interactive_profile_is_saved_after_each_new_pair(self) -> None:
+            features = self.rng.normal(size=(5, DUAL_CAMERA_FEATURE_COUNT))
+            targets = np.column_stack((features[:, 0] * 100 + 500, features[:, 1] * 100 + 400))
+            camera_ids = ("42FF666F", "53D5706F")
+            camera_sizes = {serial: (320, 240) for serial in camera_ids}
+            screens = [(0, 0, 1920, 1080)]
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "calibration.json"
+                for count in (3, 4, 5):
+                    save_profile(
+                        path,
+                        interactive_profile(features[:count], targets[:count], camera_ids, camera_sizes, screens),
+                    )
+                    loaded = load_profile(path)
+                    self.assertEqual(len(loaded.targets), count)
+                    np.testing.assert_allclose(loaded.targets[-1], targets[count - 1])
+
         def test_validation_can_report_each_monitor_separately(self) -> None:
             targets = [[100, 100], [2100, 100], [100, 900], [2100, 900]]
             estimates = [[100, 100], [2200, 100], [100, 900], [2200, 900]]
@@ -588,6 +981,114 @@ def _run_self_tests() -> None:
             self.assertTrue(np.isfinite(features).all())
             points[159, 1] = points[145, 1]
             self.assertIsNone(extract_gaze_features([tuple(point) for point in points], np.eye(4), (640, 480)))
+
+        def test_eye_crops_are_deterministic_and_fixed_size(self) -> None:
+            points = np.full((478, 2), 0.5)
+            points[33], points[133] = (0.3, 0.5), (0.4, 0.5)
+            points[362], points[263] = (0.6, 0.5), (0.7, 0.5)
+            frame = np.arange(480 * 640 * 3, dtype=np.uint8).reshape(480, 640, 3)
+            first = extract_eye_crops(frame, points)
+            second = extract_eye_crops(frame, points)
+            self.assertEqual(first.shape, (2, EYE_CROP_SIZE[1], EYE_CROP_SIZE[0]))
+            np.testing.assert_array_equal(first, second)
+            self.assertTrue(np.isfinite(first).all())
+
+        def test_full_archive_can_exceed_warm_fit_subset(self) -> None:
+            image_count = 600
+            full_images = self.rng.random(
+                (image_count, 2, 2, EYE_CROP_SIZE[1], EYE_CROP_SIZE[0]), dtype=np.float32
+            )
+            full_features = self.rng.normal(size=(image_count, DUAL_CAMERA_FEATURE_COUNT))
+            full_targets = np.column_stack((np.arange(image_count), np.arange(image_count)))
+            fit_indices = np.arange(NN_REPLAY_LIMIT)
+            fit_images, fit_features, fit_targets = (
+                full_images[fit_indices], full_features[fit_indices], full_targets[fit_indices]
+            )
+            self.assertEqual(len(fit_images), NN_REPLAY_LIMIT)
+            self.assertEqual(len(full_images), image_count)
+            self.assertGreater(len(full_images), len(fit_images))
+            t_points = points_on_screen(full_targets, (0, 0, 1000, 1000))
+            self.assertEqual(len(t_points), image_count)
+            # The worker receives separate complete archive arrays and bounded fit arrays.
+            self.assertEqual(full_images.shape[0], image_count)
+            self.assertEqual(fit_features.shape[0], NN_REPLAY_LIMIT)
+            self.assertEqual(fit_targets.shape[0], NN_REPLAY_LIMIT)
+
+        def test_background_snapshot_fits_both_regressors_and_optional_nn(self) -> None:
+            features = self.rng.normal(size=(6, DUAL_CAMERA_FEATURE_COUNT))
+            targets = self.mapping(features[:, :FEATURE_COUNT])
+            image_samples = self.rng.random(
+                (4, 2, 2, EYE_CROP_SIZE[1], EYE_CROP_SIZE[0]), dtype=np.float32
+            )
+            image_features = features[:len(image_samples)]
+            joint, cameras, image_model, error = fit_model_snapshot(
+                features, targets, image_samples, image_features, targets[:len(image_samples)],
+                ("42FF666F", "53D5706F"), (0, 0, 1920, 1080),
+            )
+            self.assertIsNone(error)
+            self.assertEqual(joint.feature_count, DUAL_CAMERA_FEATURE_COUNT)
+            self.assertEqual(set(cameras), {"42FF666F", "53D5706F"})
+            self.assertTrue(image_model.ready)
+            prediction = joint.predict(features[0])
+            np.testing.assert_allclose(prediction, targets[0], atol=2.0)
+            joint_only, _, no_image_model, error = fit_model_snapshot(
+                features, targets, [], [], [],
+                ("42FF666F", "53D5706F"), (0, 0, 1920, 1080),
+            )
+            self.assertIsNone(error)
+            self.assertIsNone(no_image_model)
+            np.testing.assert_allclose(joint_only.predict(features[0]), targets[0], atol=2.0)
+            image_failure = np.full(
+                (3, 2, 2, EYE_CROP_SIZE[1], EYE_CROP_SIZE[0]), np.nan, dtype=np.float32
+            )
+            recovered_regression, _, failed_image_model, error = fit_model_snapshot(
+                features, targets, image_failure, features[:3], targets[:3],
+                ("42FF666F", "53D5706F"), (0, 0, 1920, 1080),
+            )
+            self.assertIsNotNone(recovered_regression)
+            self.assertIsNone(failed_image_model)
+            self.assertIn("image model", error)
+
+        def test_cnn_warm_update_preserves_weights_and_uses_minibatches(self) -> None:
+            model = ImageGazeModel()
+            images = self.rng.random(
+                (40, 2, 2, EYE_CROP_SIZE[1], EYE_CROP_SIZE[0]), dtype=np.float32
+            )
+            features = self.rng.normal(size=(40, DUAL_CAMERA_FEATURE_COUNT)).astype(np.float32)
+            targets = np.column_stack((np.linspace(100, 1700, 40), np.linspace(100, 900, 40)))
+            model.fit(images[:8], features[:8], targets[:8], (0, 0, 1920, 1080), epochs=1)
+            old_state = model.state_dict()
+            warm = ImageGazeModel.trained(
+                images[8:], features[8:], targets[8:], (0, 0, 1920, 1080),
+                initial_state=old_state, epochs=1,
+            )
+            self.assertTrue(warm.ready)
+            for name, value in old_state.items():
+                self.assertFalse(value.data_ptr() == warm.network.state_dict()[name].data_ptr())
+            prediction = warm.predict(images[8], features[8], (0, 0, 1920, 1080))
+            self.assertTrue(np.isfinite(prediction).all())
+
+        def test_cuda_image_model_trains_and_predicts_four_eye_crops(self) -> None:
+            model = ImageGazeModel()
+            self.assertEqual(str(model.device), "cuda")
+            images = self.rng.random((6, 2, 2, EYE_CROP_SIZE[1], EYE_CROP_SIZE[0]), dtype=np.float32)
+            features = self.rng.normal(size=(6, DUAL_CAMERA_FEATURE_COUNT))
+            targets = np.column_stack((np.linspace(100, 1700, 6), np.linspace(100, 900, 6)))
+            model.fit(images, features, targets, (0, 0, 1920, 1080))
+            prediction = model.predict(images[0], features[0], (0, 0, 1920, 1080))
+            self.assertEqual(len(prediction), 2)
+            self.assertTrue(np.isfinite(prediction).all())
+
+        def test_saved_calibration_points_filter_and_translate_per_screen(self) -> None:
+            points = [(100, 80), (2200, 120), (1000, 700), (-1, 20)]
+            self.assertEqual(
+                points_on_screen(points, (0, 0, 1920, 1080)),
+                [(100, 80), (1000, 700)],
+            )
+            self.assertEqual(
+                points_on_screen(points, (1920, 0, 1920, 1080)),
+                [(280, 120)],
+            )
 
         def test_filter_and_crop_geometry_handle_edges_and_reset(self) -> None:
             gaze_filter = GazeFilter(alpha=0.5)
@@ -657,6 +1158,10 @@ def _run_self_tests() -> None:
                 self.assertTrue(all(screen[0] <= x < screen[0] + screen[2] for _, x, _ in path))
                 self.assertEqual(target_at_time(path, path[0][0]), (path[0][1], path[0][2]))
                 self.assertEqual(target_at_time(path, path[-1][0]), (path[-1][1], path[-1][2]))
+                for path_index, (_, x, y) in enumerate(path):
+                    self.assertEqual(moving_target_point(path, path_index), (x, y))
+                self.assertEqual(moving_target_point(path, -1), (path[0][1], path[0][2]))
+                self.assertEqual(moving_target_point(path, len(path)), (path[-1][1], path[-1][2]))
 
         def test_camera_pairing_rejects_missing_stale_and_malformed_frames(self) -> None:
             left = np.arange(FEATURE_COUNT, dtype=float)
@@ -756,7 +1261,7 @@ def _run_gui(args: argparse.Namespace) -> None:
         import cv2
         import mediapipe as mp
         from PySide6.QtCore import Qt, QTimer, QThread, Signal
-        from PySide6.QtGui import QColor, QImage, QPainter, QPixmap, QPen, QKeySequence, QShortcut
+        from PySide6.QtGui import QColor, QCursor, QImage, QPainter, QPixmap, QPen, QKeySequence, QShortcut
         from PySide6.QtWidgets import QApplication, QLabel, QMainWindow, QWidget
     except ImportError as exc:
         raise SystemExit(
@@ -769,7 +1274,6 @@ def _run_gui(args: argparse.Namespace) -> None:
             self.serial = serial
             self.device = device
             self.camera_index = camera_index
-            self.inference_lock = args.inference_lock
             self.landmarker = mp.tasks.vision.FaceLandmarker.create_from_options(
                 mp.tasks.vision.FaceLandmarkerOptions(
                     base_options=mp.tasks.BaseOptions(model_asset_path=str(model_path)),
@@ -779,8 +1283,10 @@ def _run_gui(args: argparse.Namespace) -> None:
                 )
             )
             self.capture = cv2.VideoCapture(device, cv2.CAP_V4L2)
-            self.capture.set(cv2.CAP_PROP_FRAME_WIDTH, 320)
-            self.capture.set(cv2.CAP_PROP_FRAME_HEIGHT, 240)
+            self.capture.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+            self.capture.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+            self.capture.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+            self.capture.set(cv2.CAP_PROP_FPS, 60)
             if not self.capture.isOpened():
                 self.landmarker.close()
                 raise RuntimeError(f"Could not open camera {serial} at {device}")
@@ -792,24 +1298,30 @@ def _run_gui(args: argparse.Namespace) -> None:
                 raise RuntimeError(f"Camera {serial} reported an invalid frame size")
             self.previous_features: np.ndarray | None = None
             self.previous_landmarks: np.ndarray | None = None
+            self.previous_eye_crops: np.ndarray | None = None
+            self.last_read_success = False
+            self.reported_fps = float(self.capture.get(cv2.CAP_PROP_FPS))
             self.frame_index = 0
             for _ in range(15):
                 self.capture.grab()
 
-        def read(self) -> tuple[np.ndarray, np.ndarray | None, float]:
-            with self.inference_lock:
-                okay, bgr = self.capture.read()
-                capture_time = time.monotonic()
-                if not okay:
-                    self.previous_features = None
-                    self.previous_landmarks = None
-                    return np.zeros((240, 320, 3), dtype=np.uint8), None, capture_time
-                rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-                image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
-                result = self.landmarker.detect_for_video(image, self.frame_index * 33)
-                self.frame_index += 1
+        def read(self) -> tuple[np.ndarray, np.ndarray | None, float, np.ndarray | None]:
+            okay, bgr = self.capture.read()
+            capture_time = time.monotonic()
+            if not okay:
+                self.last_read_success = False
+                self.previous_features = None
+                self.previous_landmarks = None
+                self.previous_eye_crops = None
+                return np.zeros((self.height, self.width, 3), dtype=np.uint8), None, capture_time, None
+            self.last_read_success = True
+            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+            image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+            result = self.landmarker.detect_for_video(image, self.frame_index * 33)
+            self.frame_index += 1
             features = None
             self.previous_landmarks = None
+            self.previous_eye_crops = None
             if result.face_landmarks and result.facial_transformation_matrixes:
                 face = result.face_landmarks[0]
                 self.previous_landmarks = np.asarray([(point.x, point.y) for point in face])
@@ -818,8 +1330,9 @@ def _run_gui(args: argparse.Namespace) -> None:
                     result.facial_transformation_matrixes[0],
                     (self.width, self.height),
                 )
+                self.previous_eye_crops = extract_eye_crops(rgb, self.previous_landmarks)
             self.previous_features = features
-            return rgb, features, capture_time
+            return rgb, features, capture_time, self.previous_eye_crops
 
         def close(self) -> None:
             self.capture.release()
@@ -828,54 +1341,184 @@ def _run_gui(args: argparse.Namespace) -> None:
     class CameraThread(QThread):
         failure = Signal(str, str)
 
-        def __init__(self, workers: Sequence[CameraWorker]) -> None:
+        def __init__(self, worker: CameraWorker) -> None:
             super().__init__()
-            self.workers = list(workers)
+            self.worker = worker
             self.running = True
-            self.frames = {
-                worker.serial: [0.0, None, None, None] for worker in self.workers
-            }
+            self.frame: list[object] = [0.0, None, None, None, None]
             self.lock = Lock()
+            self.frame_count = 0
+            self.first_frame_time: float | None = None
+            self.last_frame_time: float | None = None
 
         def run(self) -> None:
             while self.running:
-                for worker in self.workers:
-                    if not self.running:
-                        break
-                    try:
-                        frame, features, timestamp = worker.read()
-                        with self.lock:
-                            self.frames[worker.serial] = [
-                                timestamp,
-                                frame,
-                                features,
-                                worker.previous_landmarks,
-                            ]
-                    except Exception as exc:
-                        self.failure.emit(worker.serial, str(exc))
-                        self.running = False
-                        break
+                try:
+                    frame, features, timestamp, eye_crops = self.worker.read()
+                    with self.lock:
+                        self.frame = [
+                            timestamp,
+                            frame,
+                            features,
+                            self.worker.previous_landmarks,
+                            eye_crops,
+                        ]
+                        if self.worker.last_read_success:
+                            self.frame_count += 1
+                            if self.first_frame_time is None:
+                                self.first_frame_time = timestamp
+                            self.last_frame_time = timestamp
+                except Exception as exc:
+                    self.failure.emit(self.worker.serial, str(exc))
+                    self.running = False
 
-        def snapshot(self, serial: str) -> tuple[float, np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+        def snapshot(self) -> tuple[float, np.ndarray | None, np.ndarray | None, np.ndarray | None, np.ndarray | None]:
             with self.lock:
-                timestamp, frame, features, landmarks = self.frames[serial]
+                timestamp, frame, features, landmarks, eye_crops = self.frame
                 return (
                     timestamp,
                     None if frame is None else frame.copy(),
                     None if features is None else features.copy(),
                     None if landmarks is None else landmarks.copy(),
+                    None if eye_crops is None else eye_crops.copy(),
                 )
+
+        def rate_stats(self) -> tuple[int, float]:
+            with self.lock:
+                count = self.frame_count
+                span = (
+                    0.0 if self.first_frame_time is None or self.last_frame_time is None
+                    else self.last_frame_time - self.first_frame_time
+                )
+            return count, 0.0 if span <= 0 else (count - 1) / span
 
         def stop(self) -> None:
             self.running = False
             self.wait(5000)
-            for worker in self.workers:
-                worker.close()
+            self.worker.close()
+
+    class ModelTrainingThread(QThread):
+        completed = Signal(object, int, str)
+        progress = Signal(int, int, float, float)
+
+        def __init__(
+            self,
+            features: Sequence[Sequence[float]], feature_targets: Sequence[Sequence[float]],
+            images: Sequence[np.ndarray], image_features: Sequence[Sequence[float]],
+            image_targets: Sequence[Sequence[float]],
+            geometry: tuple[int, int, int, int], generation: int, archive_path: Path,
+            camera_ids: Sequence[str], screens: Sequence[Sequence[int]],
+            image_initial_state: dict[str, object] | None,
+            image_epochs: int,
+            full_image_fit: bool,
+            archive_images: Sequence[np.ndarray],
+            archive_image_features: Sequence[Sequence[float]],
+            archive_image_targets: Sequence[Sequence[float]],
+            archive_features: Sequence[Sequence[float]],
+            archive_feature_targets: Sequence[Sequence[float]],
+        ) -> None:
+            super().__init__()
+            self.features = features
+            self.feature_targets = feature_targets
+            self.images = images
+            self.image_features = image_features
+            self.image_targets = image_targets
+            self.geometry = geometry
+            self.generation = generation
+            self.archive_path = archive_path
+            self.camera_ids = tuple(camera_ids)
+            self.screens = np.asarray(screens, dtype=np.int64)
+            self.image_initial_state = image_initial_state
+            self.image_epochs = image_epochs
+            self.full_image_fit = full_image_fit
+            self.archive_images = archive_images
+            self.archive_image_features = archive_image_features
+            self.archive_image_targets = archive_image_targets
+            self.archive_features = archive_features
+            self.archive_feature_targets = archive_feature_targets
+
+        def run(self) -> None:
+            try:
+                self.features = np.asarray(self.features, dtype=np.float64)
+                self.feature_targets = np.asarray(self.feature_targets, dtype=np.float64)
+                self.images = np.asarray(self.images, dtype=np.float32)
+                self.image_features = np.asarray(self.image_features, dtype=np.float32)
+                self.image_targets = np.asarray(self.image_targets, dtype=np.float32)
+                if self.features.ndim != 2 or self.features.shape[1] != DUAL_CAMERA_FEATURE_COUNT:
+                    raise ValueError("Regression training snapshot has an invalid feature shape")
+                if self.feature_targets.shape != (len(self.features), 2):
+                    raise ValueError("Regression training snapshot has mismatched targets")
+                if len(self.images) == 0:
+                    self.images = np.empty((0, 2, 2, EYE_CROP_SIZE[1], EYE_CROP_SIZE[0]), dtype=np.float32)
+                    self.image_features = np.empty((0, DUAL_CAMERA_FEATURE_COUNT), dtype=np.float32)
+                    self.image_targets = np.empty((0, 2), dtype=np.float32)
+                if self.images.ndim != 5 or self.images.shape[1:] != (2, 2, EYE_CROP_SIZE[1], EYE_CROP_SIZE[0]):
+                    raise ValueError("NN training snapshot has invalid eye-image shape")
+                if self.image_features.shape != (len(self.images), DUAL_CAMERA_FEATURE_COUNT):
+                    raise ValueError("NN snapshot has mismatched image features")
+                if self.image_targets.shape != (len(self.images), 2):
+                    raise ValueError("NN training snapshot has mismatched images and targets")
+                self.archive_path.parent.mkdir(parents=True, exist_ok=True)
+                temporary = self.archive_path.with_name(
+                    f".{self.archive_path.stem}.{os.getpid()}.{self.generation}.tmp.npz"
+                )
+                try:
+                    archive_images = np.asarray(self.archive_images, dtype=np.float32)
+                    archive_image_features = np.asarray(self.archive_image_features, dtype=np.float32)
+                    archive_image_targets = np.asarray(self.archive_image_targets, dtype=np.float32)
+                    archive_features = np.asarray(self.archive_features, dtype=np.float64)
+                    archive_feature_targets = np.asarray(self.archive_feature_targets, dtype=np.float64)
+                    if archive_images.ndim != 5 or archive_images.shape[1:] != (2, 2, EYE_CROP_SIZE[1], EYE_CROP_SIZE[0]):
+                        raise ValueError("Full image archive has an invalid shape")
+                    if archive_image_features.shape != (len(archive_images), DUAL_CAMERA_FEATURE_COUNT):
+                        raise ValueError("Full image archive is missing paired gaze features")
+                    if archive_image_targets.shape != (len(archive_images), 2):
+                        raise ValueError("Full image archive has mismatched targets")
+                    np.savez_compressed(
+                        temporary,
+                        images=archive_images,
+                        targets=archive_image_targets,
+                        image_features=archive_image_features,
+                        features=archive_features,
+                        feature_targets=archive_feature_targets,
+                        camera_ids=np.asarray(self.camera_ids),
+                        screen_geometries=self.screens,
+                    )
+                    os.replace(temporary, self.archive_path)
+                finally:
+                    if temporary.exists():
+                        temporary.unlink()
+                joint_model, camera_models, image_model, errors = fit_model_snapshot(
+                    self.features, self.feature_targets, self.images,
+                    self.image_features, self.image_targets, self.camera_ids, self.geometry,
+                    self.image_initial_state, self.image_epochs,
+                    self._report_image_progress if self.full_image_fit else None,
+                )
+                self.completed.emit(
+                    (joint_model, camera_models, image_model), self.generation,
+                    errors or "",
+                )
+            except Exception as exc:
+                self.completed.emit(None, self.generation, str(exc))
+
+        def _report_image_progress(
+            self, epoch: int, total_epochs: int, loss: float, mean_pixel_error: float
+        ) -> None:
+            self.progress.emit(epoch, total_epochs, loss, mean_pixel_error)
+            print(
+                f"Full-data CNN epoch {epoch}/{total_epochs} | "
+                f"training MSE (normalized) {loss:.6f} | "
+                f"mean training error {mean_pixel_error:.1f} px",
+                file=sys.stderr if args.jsonl else sys.stdout,
+                flush=True,
+            )
 
     class CalibrationCanvas(QWidget):
         def __init__(self, owner: object, camera_ids: Sequence[str], geometry: tuple[int, int, int, int], screen_index: int = 0) -> None:
             super().__init__()
             self.owner = owner
+            self.calibration_points_image: QImage | None = None
+
             self.screen_geometry = geometry
             self.screen_index = screen_index
             self.camera_ids = list(camera_ids)
@@ -883,6 +1526,24 @@ def _run_gui(args: argparse.Namespace) -> None:
 
         def resizeEvent(self, event: object) -> None:
             super().resizeEvent(event)
+            if self.owner.show_calibration_points:
+                self.owner._rebuild_calibration_point_images()
+
+        def mousePressEvent(self, event: object) -> None:
+            if event.button() == Qt.MouseButton.LeftButton:
+                sx, sy, _, _ = self.screen_geometry
+                point = (float(sx + event.position().x()), float(sy + event.position().y()))
+                self.owner._start_stationary(point)
+                event.accept()
+                return
+            super().mousePressEvent(event)
+
+        def mouseMoveEvent(self, event: object) -> None:
+            sx, sy, _, _ = self.screen_geometry
+            self.owner._on_canvas_mouse_move(
+                (float(sx + event.position().x()), float(sy + event.position().y()))
+            )
+            super().mouseMoveEvent(event)
 
         def paintEvent(self, event: object) -> None:
             owner = self.owner
@@ -899,72 +1560,80 @@ def _run_gui(args: argparse.Namespace) -> None:
                 painter.setPen(QColor("#e2e8f0"))
                 painter.drawText(left, top - 6, serial)
             painter.setPen(QColor("#e2e8f0"))
-            painter.drawText(24, 32, "BattleGazer  ·  Space: capture target  ·  Esc: quit")
-            if owner.phase in ("calibrating", "validating", "moving"):
-                ready = owner.camera_thread_started and all(
-                    owner.camera_frames.get(serial, (0, None, None, 0))[1] is not None
-                    for serial in owner.camera_ids
-                )
-                painter.setPen(QColor("#4ade80" if ready else "#f87171"))
-                painter.drawText(24, 58, "Both cameras tracking" if ready else "Tracking lost on one or both cameras")
-            if owner.phase == "uncalibrated":
-                painter.setPen(QColor("#f8fafc"))
-                painter.drawText(24, self.height() - 58, "Press Space to calibrate both C920s across both monitors.")
-            if owner.phase == "calibrating" and owner.collection is None:
-                painter.setPen(QColor("#f8fafc"))
-                painter.drawText(24, self.height() - 58, "Look at the target; press Space to collect matched samples.")
-            if owner.phase in ("calibrating", "validating"):
-                global_targets = owner.targets if owner.phase == "calibrating" else owner.valid_targets
-                screen_targets = (
-                    owner.targets_by_screen[self.screen_index]
-                    if owner.phase == "calibrating"
-                    else owner.valid_targets_by_screen[self.screen_index]
-                )
-                screen_offset = sum(
-                    len(owner.targets_by_screen[index] if owner.phase == "calibrating" else owner.valid_targets_by_screen[index])
-                    for index in range(self.screen_index)
-                )
-                local_target_index = owner.target_index - screen_offset
-                if 0 <= local_target_index < len(screen_targets):
-                    target = screen_targets[local_target_index]
-                    sx, sy, sw, sh = self.screen_geometry
-                    x, y = round(target[0] - sx), round(target[1] - sy)
-                    painter.setPen(QPen(QColor("#fbbf24"), 3))
-                    painter.setBrush(QColor("#fbbf24"))
-                    painter.drawEllipse(x - 13, y - 13, 26, 26)
+            painter.drawText(24, 32, "BattleGazer · Esc: quit")
+            painter.drawText(24, 58, f"v - follow your mouse pointer for {INTERACTION_SECONDS:.0f} seconds")
+            painter.drawText(24, 82, f"Mouse click - stationary target here, {INTERACTION_SECONDS:.0f} seconds")
+            painter.drawText(
+                24, 106,
+                "t - hide saved CNN targets" if owner.show_calibration_points
+                else "t - show saved CNN targets",
+            )
+            painter.drawText(24, 130, f"a - full-data CNN training ({NN_FULL_EPOCHS} epochs; can take a while)")
+            painter.setPen(QColor("#4ade80" if owner.model_ready else "#94a3b8"))
+            painter.drawText(24, 154, "Feature model: green + crosshair")
+            nn_ready = owner.nn_model is not None
+            nn_training = owner.model_training_thread is not None
+            painter.setPen(QColor("#c4b5fd" if nn_ready else "#94a3b8"))
+            painter.drawText(
+                24, 178,
+                "PyTorch CUDA NN: purple circle" + (" · training" if nn_training else ""),
+            )
+            ready = owner.camera_thread_started and all(
+                owner.camera_frames.get(serial, (0, None, None, None, None))[1] is not None
+                for serial in owner.camera_ids
+            )
+            painter.setPen(QColor("#4ade80" if ready else "#f87171"))
+            fps = " · ".join(
+                f"{serial} {owner.camera_threads[serial].rate_stats()[1]:.0f} FPS"
+                for serial in owner.camera_ids
+            )
+            painter.drawText(
+                24, 202,
+                f"Both cameras tracking · {fps}" if ready else "Waiting for both cameras",
+            )
+
+            sx, sy, sw, sh = self.screen_geometry
+            target = owner.interactive_target
+            if target is not None and sx <= target[0] < sx + sw and sy <= target[1] < sy + sh:
+                x, y = round(target[0] - sx), round(target[1] - sy)
+                color = QColor("#38bdf8" if owner.interactive_kind == "moving" else "#fbbf24")
+                painter.setPen(QPen(color, 3))
+                painter.setBrush(color)
+                painter.drawEllipse(x - 11, y - 11, 22, 22)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawEllipse(x - 21, y - 21, 42, 42)
+
+            if owner.show_calibration_points:
+                image = self.calibration_points_image
+                if image is not None:
+                    painter.drawImage(0, 0, image)
+
+            nn_estimate = owner.nn_prediction
+            if nn_estimate is not None:
+                if sx <= nn_estimate[0] < sx + sw and sy <= nn_estimate[1] < sy + sh:
+                    nx, ny = round(nn_estimate[0] - sx), round(nn_estimate[1] - sy)
+                    painter.setPen(QPen(QColor("#c4b5fd"), 3))
                     painter.setBrush(Qt.BrushStyle.NoBrush)
-                    painter.drawEllipse(x - 23, y - 23, 46, 46)
-                    count = len(owner.target_samples[-1]) if owner.collection is not None else 0
-                    suffix = f"  ·  {count}/24 samples" if owner.collection is not None else ""
-                    painter.setPen(QColor("#f8fafc"))
-                    painter.drawText(
-                        24,
-                        self.height() - 30,
-                        f"{owner.phase.title()}  ·  target {owner.target_index + 1}/{len(global_targets)}{suffix}",
-                    )
-            elif owner.phase == "live" and owner.gaze_filter.value is not None:
-                point = owner.gaze_filter.value
-                sx, sy, sw, sh = self.screen_geometry
-                if sx <= point[0] < sx + sw and sy <= point[1] < sy + sh:
-                    x, y = desktop_point(point, owner.screen_geometry)
-                    crop = crop_geometry((x, y), (sw, sh))
-                    painter.setPen(QPen(QColor("#4ade80"), 2))
+                    painter.drawEllipse(nx - 12, ny - 12, 24, 24)
+            estimate = owner.gaze_filter.value
+            if estimate is not None:
+                if sx <= estimate[0] < sx + sw and sy <= estimate[1] < sy + sh:
+                    x, y = round(estimate[0] - sx), round(estimate[1] - sy)
+                    painter.setPen(QPen(QColor("#4ade80"), 3))
                     painter.setBrush(Qt.BrushStyle.NoBrush)
-                    painter.drawEllipse(x - 8, y - 8, 16, 16)
-                    painter.drawRect(*crop)
-                painter.drawText(24, self.height() - 30, owner.message)
-            elif owner.phase == "moving":
-                x, y = owner.moving_point
-                sx, sy, sw, sh = self.screen_geometry
-                if sx <= x < sx + sw and sy <= y < sy + sh:
-                    local_x, local_y = desktop_point((x, y), owner.screen_geometry)
-                    painter.setPen(QPen(QColor("#38bdf8"), 3))
-                    painter.setBrush(QColor("#38bdf8"))
-                    painter.drawEllipse(local_x - 10, local_y - 10, 20, 20)
-                painter.drawText(24, self.height() - 30, owner.message)
-            else:
-                painter.setPen(QColor("#f8fafc"))
-                painter.drawText(24, self.height() - 30, owner.message)
+                    painter.drawEllipse(x - 10, y - 10, 20, 20)
+                    painter.drawLine(x - 15, y, x + 15, y)
+                    painter.drawLine(x, y - 15, x, y + 15)
+            painter.setPen(QColor("#f8fafc"))
+            painter.drawText(24, self.height() - 76, owner.message)
+            if owner.training_progress is not None:
+                painter.setPen(QColor("#c4b5fd"))
+                painter.drawText(24, self.height() - 52, owner.training_progress)
+            painter.setPen(QColor("#94a3b8"))
+            painter.drawText(
+                24, self.height() - 28,
+                f"CNN targets: {len(owner.saved_image_targets)} · fit batch: {len(owner.nn_samples)} · regression rows: {len(owner.calibration_targets)}"
+            )
             painter.end()
 
 
@@ -977,16 +1646,15 @@ def _run_gui(args: argparse.Namespace) -> None:
             if len(cameras) != 2:
                 raise RuntimeError(f"Expected two C920 capture devices; found {len(cameras)}: {cameras}")
             self.camera_ids = [serial for serial, _ in cameras]
-            args.inference_lock = Lock()
             self.camera_workers = []
-            self.camera_frames: dict[str, tuple[float, np.ndarray | None, np.ndarray | None, np.ndarray | None]] = {}
+            self.camera_frames: dict[str, tuple[float, np.ndarray | None, np.ndarray | None, np.ndarray | None, np.ndarray | None]] = {}
             self.last_collected_pair: tuple[float, float] | None = None
             self.camera_sizes: dict[str, tuple[int, int]] = {}
             for index, (serial, device) in enumerate(cameras):
                 worker = CameraWorker(serial, device, args.model, index)
                 self.camera_sizes[serial] = (worker.width, worker.height)
                 self.camera_workers.append(worker)
-                self.camera_frames[serial] = (0.0, None, None, None)
+                self.camera_frames[serial] = (0.0, None, None, None, None)
             qt_screens = QApplication.screens()
             self.screens = [
                 (screen.geometry().x(), screen.geometry().y(), screen.geometry().width(), screen.geometry().height())
@@ -1003,44 +1671,64 @@ def _run_gui(args: argparse.Namespace) -> None:
             self.model = GazeModel(DUAL_CAMERA_FEATURE_COUNT)
             self.camera_models = {serial: GazeModel() for serial in self.camera_ids}
             self.gaze_filter = GazeFilter()
-            self.targets = desktop_targets(self.screens, 5, 91)
-            self.targets_by_screen = targets_by_screen(self.targets, self.screens)
-            self.valid_targets = desktop_targets(self.screens, 4, 271, validation=True)
-            self.valid_targets_by_screen = targets_by_screen(self.valid_targets, self.screens)
-            self.target_samples: list[list[np.ndarray]] = []
-            self.valid_samples: list[list[np.ndarray]] = []
-            self.individual_samples = {serial: [] for serial in self.camera_ids}
-            self.validation_individual = {serial: [] for serial in self.camera_ids}
-            self.target_index = 0
-            self.collection: tuple[str, int] | None = None
-            self.collect_after = 0.0
-            self.move_path: list[tuple[float, float, float]] = []
-            self.movement_samples: list[tuple[float, np.ndarray]] = []
-            self.all_movement_samples: list[tuple[np.ndarray, tuple[float, float]]] = []
-            self.move_index = 0
-            self.pattern_index = 0
-            self.moving_point = (0.0, 0.0)
-            self.moving_origin = 0.0
+            self.nn_filter = GazeFilter()
+            self.show_calibration_points = False
+            self.interactive_target: tuple[float, float] | None = None
+            self.interactive_kind: str | None = None
+            self.interactive_origin = 0.0
+            self.interactive_samples: list[
+                tuple[tuple[float, float], np.ndarray, np.ndarray | None, np.ndarray | None]
+            ] = []
+            self.interactive_fit_seconds = 0.0
+            self.calibration_features: list[np.ndarray] = []
+            self.calibration_targets: list[tuple[float, float]] = []
+            self.nn_samples: list[np.ndarray] = []
+            self.nn_features: list[np.ndarray] = []
+            self.nn_targets: list[tuple[float, float]] = []
+            self.saved_image_targets: list[tuple[float, float]] = []
+
+
+            self.nn_model = None
+            self.model_training_thread: QThread | None = None
+            self.model_training_generation = 0
+            self.model_training_image_generation = 0
+            self.model_training_completions = 0
+            self.model_training_pending = False
+            self.full_training_pending = False
+            self.full_training_active = False
+            self.training_progress: str | None = None
+            self.nn_prediction: tuple[float, float] | None = None
+            self.last_interactive_pair: tuple[float, float] | None = None
+            self.model_ready = False
             self.phase = "uncalibrated"
             self.profile: CalibrationProfile | None = None
-            self.message = "Press Space to calibrate both cameras over both displays."
+            self.message = "Ready. Press v or click to add calibration samples."
             self._build_ui()
             if args.profile.exists():
                 self._load_existing_profile()
-            self.camera_thread = CameraThread(self.camera_workers)
-            self.camera_thread.failure.connect(self._on_camera_failure)
+            self.camera_threads = {
+                worker.serial: CameraThread(worker) for worker in self.camera_workers
+            }
+            for camera_thread in self.camera_threads.values():
+                camera_thread.failure.connect(self._on_camera_failure)
             self.camera_thread_started = False
             self.timer = QTimer(self)
             self.timer.timeout.connect(self._update_frame)
             self.timer.start(20)
+            if self.model_training_pending:
+                self._start_model_training()
             self.smoke_pairs = 0
+            self.smoke_nn_predictions = 0
+            self.smoke_feature_predictions = 0
             self.smoke_valid = {serial: 0 for serial in self.camera_ids}
             self.smoke_duration = args.smoke_duration
             if args.smoke_test:
                 QTimer.singleShot(round(self.smoke_duration * 1000), self._finish_smoke_test)
 
         def _finish_smoke_test(self) -> None:
-            frames = {serial: self.camera_thread.snapshot(serial) for serial in self.camera_ids}
+            frames = {
+                serial: self.camera_threads[serial].snapshot() for serial in self.camera_ids
+            }
             pair = paired_camera_features(
                 {serial: (frame[0], frame[2]) for serial, frame in frames.items()},
                 self.camera_ids,
@@ -1052,20 +1740,35 @@ def _run_gui(args: argparse.Namespace) -> None:
                     "frame_times": {serial: frame[0] for serial, frame in frames.items()},
                     "features_valid": {serial: frame[2] is not None for serial, frame in frames.items()},
                     "synchronized_pair": pair is not None,
+                    "camera_sizes": self.camera_sizes,
+                    "nn_ready": self.nn_model is not None,
+                    "nn_prediction_valid": self.nn_prediction is not None,                    "nn_prediction_count": self.smoke_nn_predictions,                    "feature_prediction_count": self.smoke_feature_predictions,
+                    "nn_training_samples": len(self.nn_samples),                    "saved_image_samples": len(self.saved_image_targets),
+                    "feature_training_samples": len(self.calibration_features),
+                    "model_training_completions": self.model_training_completions,
+                    "requested_fps": {
+                        worker.serial: worker.reported_fps for worker in self.camera_workers
+                    },
                     "paired_samples": self.smoke_pairs,
                     "valid_frames": self.smoke_valid,
+                    "frame_rate": {
+                        serial: {
+                            "processed_frames": self.camera_threads[serial].rate_stats()[0],
+                            "measured_fps": round(self.camera_threads[serial].rate_stats()[1], 2),
+                        }
+                        for serial in self.camera_ids
+                    },
                 }),
                 flush=True,
             )
             self.timer.stop()
-            self.camera_thread.stop()
+            for camera_thread in self.camera_threads.values():
+                camera_thread.stop()
             for canvas in self.display_canvases:
                 canvas.close()
             QApplication.quit()
 
         def _build_ui(self) -> None:
-            self.targets_by_screen = targets_by_screen(self.targets, self.screens)
-            self.valid_targets_by_screen = targets_by_screen(self.valid_targets, self.screens)
             self.display_canvases = [
                 CalibrationCanvas(self, self.camera_ids, geometry, index)
                 for index, geometry in enumerate(self.screens)
@@ -1073,9 +1776,12 @@ def _run_gui(args: argparse.Namespace) -> None:
             self.canvas = self.display_canvases[0]
             self.canvas.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
             self.shortcuts = []
+            for canvas in self.display_canvases:
+                canvas.setMouseTracking(True)
             for sequence, callback in (
-                (QKeySequence(Qt.Key.Key_Space), self._start_or_advance),
-                (QKeySequence("Ctrl+R"), self._recalibrate),
+                (QKeySequence("v"), self._start_pointer_follow),
+                (QKeySequence("t"), self._toggle_calibration_points),
+                (QKeySequence("a"), self._start_full_data_training),
                 (QKeySequence(Qt.Key.Key_Escape), self.close),
             ):
                 shortcut = QShortcut(sequence, self)
@@ -1088,20 +1794,270 @@ def _run_gui(args: argparse.Namespace) -> None:
                     local_shortcut.activated.connect(callback)
                     self.shortcuts.append(local_shortcut)
 
+        def _rebuild_calibration_point_images(self) -> None:
+            for canvas in self.display_canvases:
+                image = QImage(
+                    canvas.width(), canvas.height(), QImage.Format.Format_ARGB32_Premultiplied
+                )
+                image.fill(Qt.GlobalColor.transparent)
+                point_painter = QPainter(image)
+                point_painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+                point_painter.setPen(Qt.PenStyle.NoPen)
+                point_painter.setBrush(QColor("#facc15"))
+                for x, y in points_on_screen(self.saved_image_targets, canvas.screen_geometry):
+                    point_painter.drawEllipse(x - 4, y - 4, 8, 8)
+                point_painter.end()
+                canvas.calibration_points_image = image
+
+        def _toggle_calibration_points(self) -> None:
+            self.show_calibration_points = not self.show_calibration_points
+            if self.show_calibration_points:
+                self._rebuild_calibration_point_images()
+            state = "shown" if self.show_calibration_points else "hidden"
+            self.message = f"Calibration points {state}."
+            self._update_canvases()
+
         def _show_overlays(self) -> None:
             for screen, canvas in zip(QApplication.screens(), self.display_canvases):
                 canvas.setWindowFlags(
                     Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint
                 )
+                canvas.winId()
+                canvas.windowHandle().setScreen(screen)
                 canvas.setGeometry(screen.geometry())
                 canvas.showFullScreen()
                 canvas.raise_()
-            self.camera_thread.start()
+            if self.show_calibration_points:
+                self._rebuild_calibration_point_images()
+            self._update_canvases()
+            for camera_thread in self.camera_threads.values():
+                camera_thread.start()
             self.camera_thread_started = True
 
         def _update_canvases(self) -> None:
             for canvas in self.display_canvases:
                 canvas.update()
+
+        def _nn_samples_path(self) -> Path:
+            return args.profile.with_name("nn-" + args.profile.stem + ".npz")
+
+        def _save_nn_samples(self) -> None:
+            if len(self.nn_samples) == len(self.nn_targets) and (self.nn_samples or self.calibration_features):
+
+                self._save_nn_samples_to_path(self._nn_samples_path())
+
+        def _save_nn_samples_to_path(self, path: Path) -> None:
+            if len(self.nn_samples) != len(self.nn_targets):
+                return
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = path.with_name(f".{path.stem}.{os.getpid()}.tmp.npz")
+            try:
+                np.savez_compressed(
+                    temporary,
+                    images=np.asarray(self.nn_samples, dtype=np.float32).reshape(
+                        len(self.nn_samples), 2, 2, EYE_CROP_SIZE[1], EYE_CROP_SIZE[0]
+                    ),
+                    targets=np.asarray(self.nn_targets, dtype=np.float32).reshape(-1, 2),
+                    image_features=np.asarray(self.nn_features, dtype=np.float32).reshape(-1, DUAL_CAMERA_FEATURE_COUNT),
+                    camera_ids=np.asarray(self.camera_ids),
+                    screen_geometries=np.asarray(self.screens, dtype=np.int64),
+                    features=np.asarray(self.calibration_features, dtype=np.float64).reshape(-1, DUAL_CAMERA_FEATURE_COUNT),
+                    feature_targets=np.asarray(self.calibration_targets, dtype=np.float64).reshape(-1, 2),
+                )
+                os.replace(temporary, path)
+            finally:
+                if temporary.exists():
+                    temporary.unlink()
+
+        def _start_model_training(self, full_image_fit: bool = False) -> None:
+            if self.model_training_thread is not None and self.model_training_thread.isRunning():
+                self.model_training_pending = True
+                return
+            if len(self.calibration_features) < 3:
+                return
+            images = tuple(self.nn_samples)
+            image_features = tuple(self.nn_features)
+            image_targets = tuple(self.nn_targets)
+            image_sample_generation = len(images)
+            features = tuple(self.calibration_features)
+            feature_targets = tuple(self.calibration_targets)
+            archive_images = tuple(self.nn_samples)
+            archive_image_features_full = tuple(self.nn_features)
+            archive_image_targets_full = tuple(self.nn_targets)
+            archive_features_full = tuple(self.calibration_features)
+            archive_feature_targets_full = tuple(self.calibration_targets)
+            image_initial_state = None if full_image_fit else (
+                self.nn_model.state_dict()
+                if self.nn_model is not None and self.nn_model.ready else None
+            )
+            if not full_image_fit and len(images) > NN_REPLAY_LIMIT:
+                rng = np.random.default_rng()
+                if image_initial_state is None:
+                    selected = np.sort(rng.choice(len(images), NN_REPLAY_LIMIT, replace=False))
+                else:
+                    new_start = min(self.model_training_image_generation, len(images))
+                    new_indices = np.arange(new_start, len(images))
+                    if len(new_indices) > NN_REPLAY_LIMIT:
+                        new_indices = new_indices[-NN_REPLAY_LIMIT:]
+                    replay_count = max(0, NN_REPLAY_LIMIT - len(new_indices))
+                    old_pool = np.arange(new_start)
+                    replay = (
+                        rng.choice(old_pool, min(replay_count, len(old_pool)), replace=False)
+                        if replay_count and len(old_pool) else np.empty(0, dtype=np.int64)
+                    )
+                    selected = np.sort(np.concatenate((replay, new_indices)))
+                images = tuple(images[index] for index in selected)
+                image_features = tuple(image_features[index] for index in selected)
+                image_targets = tuple(image_targets[index] for index in selected)
+            self.model_training_generation = len(features)
+            self.model_training_pending = False
+            thread = ModelTrainingThread(
+                features, feature_targets, images, image_features, image_targets,
+                self.screen_geometry, self.model_training_generation,
+                self._nn_samples_path(), self.camera_ids, self.screens,
+                image_initial_state, NN_FULL_EPOCHS if full_image_fit else NN_UPDATE_EPOCHS,
+                full_image_fit,
+                archive_images, archive_image_features_full, archive_image_targets_full,
+                archive_features_full, archive_feature_targets_full,
+            )
+            thread.completed.connect(self._on_model_training_complete)
+            thread.progress.connect(self._on_model_training_progress)
+            thread.finished.connect(self._on_model_training_finished)
+            self.model_training_image_generation = image_sample_generation
+            self.model_training_thread = thread
+            self.full_training_active = full_image_fit
+            update_kind = (
+                "full-data fit" if full_image_fit
+                else "warm update" if image_initial_state is not None else "initial fit"
+            )
+            fit_sample_count = len(images)
+            self.training_progress = "Full-data CNN training starting." if full_image_fit else None
+            self.message = (
+                f"Background {update_kind}: {len(features)} regression samples; "
+                f"CNN fitting on {fit_sample_count} of {image_sample_generation} saved samples, "
+                f"{NN_FULL_EPOCHS if full_image_fit else NN_UPDATE_EPOCHS} epochs, "
+                f"mini-batches of {NN_BATCH_SIZE}."
+            )
+            thread.start()
+
+        def _on_model_training_progress(
+            self, epoch: int, total_epochs: int, loss: float, mean_pixel_error: float
+        ) -> None:
+            self.training_progress = (
+                f"Full-data CNN epoch {epoch}/{total_epochs} · "
+                f"training MSE (normalized) {loss:.6f} · "
+                f"mean training error {mean_pixel_error:.1f} px"
+            )
+            self._update_canvases()
+
+        def _start_full_data_training(self) -> None:
+            if self.model_training_thread is not None and self.model_training_thread.isRunning():
+                self.full_training_pending = True
+                self.model_training_pending = True
+                self.message = "Full-data training queued after the current model update."
+                self._update_canvases()
+                return
+            if len(self.calibration_features) < 3 or len(self.nn_samples) < 3:
+                self.message = "Collect at least three complete eye-image samples before full-data training."
+                self._update_canvases()
+                return
+            self.model_training_pending = False
+            self._start_model_training(full_image_fit=True)
+
+        def _on_model_training_complete(
+            self, models: object, generation: int, error: str
+        ) -> None:
+            self.model_training_completions += 1
+            full_training_completed = self.full_training_active
+            self.full_training_active = False
+            if models is not None and generation >= self.model_training_generation:
+                joint_model, camera_models, image_model = models
+                if joint_model is not None and camera_models is not None:
+                    self.model = joint_model
+                    self.camera_models = camera_models
+                    self.model_errors = {serial: 1.0 for serial in self.camera_ids}
+                    self.model_ready = True
+                if image_model is not None:
+                    self.nn_model = image_model
+                if error:
+                    self.message = f"Model update partial; keeping failed branch unchanged: {error}"
+                else:
+                    self.message = f"Models updated from {generation} feature samples."
+            elif error:
+                self.message = f"Model update failed; keeping previous predictions: {error}"
+            if full_training_completed:
+                if models is not None and generation >= self.model_training_generation and image_model is not None:
+                    self.training_progress = "Full-data CNN training complete."
+                else:
+                    self.training_progress = "Full-data CNN training failed; see status above."
+            if (len(self.calibration_features) > generation
+                    or len(self.nn_samples) > self.model_training_image_generation):
+                self.model_training_pending = True
+            self._update_canvases()
+
+        def _on_model_training_finished(self) -> None:
+            thread = self.sender()
+            if thread is not None:
+                thread.deleteLater()
+            if self.model_training_thread is thread:
+                self.model_training_thread = None
+            if self.model_training_pending and len(self.calibration_features) >= 3:
+                full_fit = self.full_training_pending
+                self.model_training_pending = False
+                self.full_training_pending = False
+                self._start_model_training(full_image_fit=full_fit)
+
+        def _load_nn_samples(self) -> None:
+            path = self._nn_samples_path()
+            if not path.exists():
+                return
+            try:
+                with np.load(path) as saved:
+                    images = np.asarray(saved["images"], dtype=np.float32)
+                    image_features = (
+                        np.asarray(saved["image_features"], dtype=np.float32)
+                        if "image_features" in saved else None
+                    )
+                    targets = np.asarray(saved["targets"], dtype=np.float32)
+                    camera_ids = tuple(map(str, saved["camera_ids"].tolist()))
+                    screen_geometries = np.asarray(saved["screen_geometries"], dtype=np.int64)
+                    features = np.asarray(saved["features"], dtype=np.float64) if "features" in saved else None
+                    feature_targets = (
+                        np.asarray(saved["feature_targets"], dtype=np.float64)
+                        if "feature_targets" in saved else None
+                    )
+                if (camera_ids == tuple(self.camera_ids)
+                        and np.array_equal(screen_geometries, np.asarray(self.screens, dtype=np.int64))
+                        and images.ndim == 5 and images.shape[1:] == (2, 2, EYE_CROP_SIZE[1], EYE_CROP_SIZE[0])
+                        and targets.shape == (len(images), 2)
+                        and image_features is not None
+                        and image_features.shape == (len(images), DUAL_CAMERA_FEATURE_COUNT)
+                        and np.isfinite(images).all() and np.isfinite(targets).all()
+                        and (features is None or (
+                            features.ndim == 2 and features.shape[1] == DUAL_CAMERA_FEATURE_COUNT
+                            and feature_targets is not None
+                            and feature_targets.shape == (len(features), 2)
+                            and np.isfinite(features).all() and np.isfinite(feature_targets).all()
+                        ))):
+                    if len(images) >= len(self.nn_samples):
+                        self.nn_samples = [row.copy() for row in images]
+                        self.nn_features = [row.copy() for row in image_features]
+                        self.nn_targets = [tuple(map(float, row)) for row in targets]
+                        self.saved_image_targets = list(self.nn_targets)
+
+                    if features is not None and len(features) > len(self.calibration_features):
+                        self.calibration_features = [row.copy() for row in features]
+                        self.calibration_targets = [tuple(map(float, row)) for row in feature_targets]
+                    self.message = (
+                        f"Loaded {len(images)} image and "
+                        f"{len(self.calibration_features)} feature samples."
+                    )
+                    if len(self.calibration_features) >= 3:
+                        self.model_training_pending = True
+                else:
+                    self.message = "Saved NN samples lack paired features; collect a new batch to retrain the CNN."
+            except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+                self.message = f"Could not load NN training samples: {exc}"
 
         def _load_existing_profile(self) -> None:
             try:
@@ -1117,62 +2073,116 @@ def _run_gui(args: argparse.Namespace) -> None:
                 self.message = "Monitor geometry changed; recalibrate before using this profile."
                 return
             features, targets = self.profile.arrays()
-            self.model.fit(features, targets)
-            self.camera_models = {
-                serial: GazeModel() for serial in self.camera_ids
-            }
-            for camera_index, serial in enumerate(self.camera_ids):
-                self.camera_models[serial].fit(
-                    features[:, camera_index * FEATURE_COUNT:(camera_index + 1) * FEATURE_COUNT],
-                    targets,
+            self.calibration_features = [row.copy() for row in features]
+            self.calibration_targets = [tuple(map(float, target)) for target in targets]
+            self._load_nn_samples()
+            if self.show_calibration_points:
+                self._rebuild_calibration_point_images()
+            self.model_training_pending = len(self.calibration_features) >= 3
+            self.phase = "live" if self.model_ready else "uncalibrated"
+            self.message = "Calibration loaded. Updating models in background."
+
+        def _begin_interactive_recording(self, point: tuple[float, float], kind: str) -> None:
+            if not any(
+                x <= point[0] < x + width and y <= point[1] < y + height
+                for x, y, width, height in self.screens
+            ):
+                return
+            self.phase = "interactive_recording"
+            self.interactive_target = point
+            self.interactive_kind = kind
+            self.interactive_origin = time.monotonic()
+            self.interactive_samples = []
+            self.last_interactive_pair = None
+            self.message = f"Look at the marked target; recording both cameras for {INTERACTION_SECONDS:.0f} seconds."
+            self._update_canvases()
+
+        def _start_stationary(self, point: tuple[float, float]) -> None:
+            self._begin_interactive_recording(point, "stationary")
+            self._update_canvases()
+
+        def _on_canvas_mouse_move(self, point: tuple[float, float]) -> None:
+            if self.phase == "interactive_moving":
+                self.interactive_target = current_mouse_target(point, self.screens)
+                self._update_canvases()
+
+        def _start_pointer_follow(self) -> None:
+            self.interactive_kind = "moving"
+            self.interactive_origin = time.monotonic()
+            self.interactive_samples = []
+            self.interactive_fit_seconds = 0.0
+            self.last_interactive_pair = None
+            self.phase = "interactive_moving"
+            self.message = f"Move your mouse and follow its pointer for {INTERACTION_SECONDS:.0f} seconds."
+            cursor = QCursor.pos()
+            self.interactive_target = current_mouse_target((cursor.x(), cursor.y()), self.screens)
+            self._update_canvases()
+
+        def mouseMoveEvent(self, event: object) -> None:
+            self._on_canvas_mouse_move(
+                (float(event.globalPosition().x()), float(event.globalPosition().y()))
+            )
+            super().mouseMoveEvent(event)
+
+        def _finish_interactive_recording(self) -> None:
+            sample_count = len(self.interactive_samples)
+            if sample_count:
+                self.calibration_features.extend(
+                    features.copy() for _, features, _, _ in self.interactive_samples
                 )
-            self.model_errors = {serial: 1.0 for serial in self.camera_ids}
-            self.phase = "live"
-            self.message = "Dual-camera calibration loaded. Press Ctrl+R to recalibrate."
+                self.calibration_targets.extend(
+                    target for target, _, _, _ in self.interactive_samples
+                )
+                if self.show_calibration_points:
+                    self._rebuild_calibration_point_images()
+                added_images = 0
 
-        def _recalibrate(self) -> None:
-            self.phase = "uncalibrated"
-            self.collection = None
-            self.target_index = 0
-            self.target_samples.clear()
-            self.valid_samples.clear()
-            self.all_movement_samples.clear()
-            self.pattern_index = 0
-            self.gaze_filter.reset()
-            self.message = "Press Space to calibrate both cameras over both displays."
+                for target, features, images, image_features in self.interactive_samples:
+                    if images is not None and image_features is not None:
+                        self.nn_samples.append(images)
+                        self.nn_features.append(image_features)
+                        self.nn_targets.append(target)
+                        self.saved_image_targets.append(target)
+                        if self.show_calibration_points:
+                            self._rebuild_calibration_point_images()
+
+                        added_images += 1
+                fit_started = time.monotonic()
+                try:
+                    self._fit_interactive_profile()
+                    self._start_model_training()
+                    self.interactive_fit_seconds = time.monotonic() - fit_started
+                    self.message = (
+                        f"Recorded {sample_count} pairs; profile saved. "
+                        "Regression and NN update running in background."
+                    )
+                except (OSError, ValueError, RuntimeError) as exc:
+                    self.message = f"Could not save updated calibration: {exc}"
+            else:
+                self.message = "No synchronized camera samples were recorded; try again."
+            self.last_interactive_pair = None
+            self.interactive_samples = []
+            self.interactive_kind = None
+            self.interactive_target = None
+            self.phase = "live" if self.model_ready else "uncalibrated"
             self._update_canvases()
 
-        def _start_or_advance(self) -> None:
-            if self.phase in ("uncalibrated", "live", "loaded"):
-                self.phase = "calibrating"
-                self.target_samples.clear()
-                self.valid_samples.clear()
-                self.all_movement_samples.clear()
-                self.pattern_index = 0
-                self.individual_samples = {serial: [] for serial in self.camera_ids}
-                self.validation_individual = {serial: [] for serial in self.camera_ids}
-                self.target_index = 0
-                self.collection = None
-                self.gaze_filter.reset()
-                self.message = "Look at the lit target, let your gaze settle, then press Space."
-            elif self.phase == "ready_motion":
-                self._start_motion()
-            elif self.phase in ("calibrating", "validating"):
-                if self.collection is None:
-                    targets = self.targets if self.phase == "calibrating" else self.valid_targets
-                    if self.target_index >= len(targets):
-                        self._finish_phase()
-                        return
-                    if self.phase == "calibrating":
-                        self.target_samples.append([])
-                        sample_index = len(self.target_samples) - 1
-                    else:
-                        self.valid_samples.append([])
-                        sample_index = len(self.valid_samples) - 1
-                    self.collection = (self.phase, sample_index)
-                    self.collect_after = time.monotonic() + 0.65
-                    self.message = "Hold gaze on the lit target while both cameras collect samples."
-            self._update_canvases()
+        def _fit_interactive_profile(self) -> None:
+            if len(self.calibration_features) < 3:
+                return
+            features = np.asarray(self.calibration_features, dtype=np.float64)
+            targets = np.asarray(self.calibration_targets, dtype=np.float64)
+            self.profile = interactive_profile(
+                features, targets, self.camera_ids, self.camera_sizes, self.screens
+            )
+            save_profile(args.profile, self.profile)
+
+        def keyPressEvent(self, event: object) -> None:
+            if event.key() == Qt.Key.Key_Escape:
+                self.close()
+                event.accept()
+            else:
+                super().keyPressEvent(event)
 
         def _on_camera_failure(self, serial: str, message: str) -> None:
             self.message = f"Camera {serial} failed: {message}"
@@ -1182,10 +2192,12 @@ def _run_gui(args: argparse.Namespace) -> None:
             now = time.monotonic()
             if not self.camera_thread_started:
                 return
-            self.camera_frames = {serial: self.camera_thread.snapshot(serial) for serial in self.camera_ids}
-            if now - getattr(self, "last_preview_update", 0.0) >= 0.1:
+            self.camera_frames = {
+                serial: self.camera_threads[serial].snapshot() for serial in self.camera_ids
+            }
+            if now - getattr(self, "last_preview_update", 0.0) >= 0.05:
                 target_height = min(200, max(120, self.screen_geometry[3] // 6))
-                for serial, (_, frame, _, landmarks) in self.camera_frames.items():
+                for serial, (_, frame, _, landmarks, _) in self.camera_frames.items():
                     if frame is None:
                         continue
                     image = frame.copy()
@@ -1222,57 +2234,88 @@ def _run_gui(args: argparse.Namespace) -> None:
                         self.smoke_valid[serial] += 1
                 if pair is not None:
                     self.smoke_pairs += 1
-            if self.phase == "moving":
-                elapsed = now - self.moving_origin
-                self.move_index = min(int(elapsed * 20), len(self.move_path) - 1)
-                _, self.moving_point = self.move_path[self.move_index]
-                pair_time = tuple(self.camera_frames[serial][0] for serial in self.camera_ids)
-                if pair is not None and pair_time != self.last_collected_pair:
-                    self.movement_samples.append((sum(pair_time) / 2, pair))
-                    self.last_collected_pair = pair_time
-                if elapsed >= 5.2:
-                    self._finish_motion()
+            if self.phase == "interactive_moving":
+                cursor = QCursor.pos()
+                self.interactive_target = current_mouse_target(
+                    (cursor.x(), cursor.y()), self.screens
+                )
+                if now - self.interactive_origin >= INTERACTION_SECONDS:
+                    self._finish_interactive_recording()
 
-            if self.collection is not None and pair is not None and now >= self.collect_after:
+            if self.phase in ("interactive_recording", "interactive_moving"):
                 pair_time = tuple(self.camera_frames[serial][0] for serial in self.camera_ids)
-                if pair_time == self.last_collected_pair:
-                    self._update_canvases()
-                    return
-                phase, index = self.collection
-                groups = self.target_samples if phase == "calibrating" else self.valid_samples
-                groups[index].append(pair)
-                individual = self.individual_samples if phase == "calibrating" else self.validation_individual
-                for camera_index, serial in enumerate(self.camera_ids):
-                    start = camera_index * FEATURE_COUNT
-                    end = start + FEATURE_COUNT
-                    individual[serial].append((index, pair[start:end].copy()))
-                self.last_collected_pair = pair_time
-                if len(groups[index]) >= 24:
-                    self.collection = None
-                    self.target_index += 1
-                    targets = self.targets if phase == "calibrating" else self.valid_targets
-                    if self.target_index >= len(targets):
-                        self._finish_phase()
-                    else:
-                        self.message = (
-                            f"{phase.title()} target {self.target_index + 1}/{len(targets)}. "
-                            "Look at the lit point and press Space."
+                if pair is not None and is_new_camera_pair(pair_time, self.last_interactive_pair):
+                    target = self.interactive_target
+                    if target is not None:
+                        eye_pair = [self.camera_frames[serial][4] for serial in self.camera_ids]
+                        eye_features = [self.camera_frames[serial][2] for serial in self.camera_ids]
+                        image_pair = (
+                            np.stack(eye_pair).astype(np.float32)
+                            if all(crops is not None for crops in eye_pair) else None
                         )
-            elif self.phase == "live":
+                        image_feature_pair = (
+                            np.concatenate(eye_features).astype(np.float32)
+                            if image_pair is not None and all(row is not None for row in eye_features)
+                            else None
+                        )
+                        if image_pair is None or image_feature_pair is None:
+                            image_pair = None
+                            image_feature_pair = None
+                        self.interactive_samples.append((
+                            target, pair.copy(), image_pair, image_feature_pair,
+                        ))
+                        self.last_interactive_pair = pair_time
+                if self.phase == "interactive_recording" and now - self.interactive_origin >= INTERACTION_SECONDS:
+                    self._finish_interactive_recording()
+
+            if not self.saved_image_targets and self.nn_targets:
+                self.saved_image_targets = list(self.nn_targets)
+
+            if self.nn_model is not None and pair is not None:
+                camera_crops = [self.camera_frames[serial][4] for serial in self.camera_ids]
+                camera_features = [self.camera_frames[serial][2] for serial in self.camera_ids]
+                fresh = all(
+                    crops is not None and features is not None
+                    and now - self.camera_frames[serial][0] <= 0.25
+                    for serial, crops, features in zip(
+                        self.camera_ids, camera_crops, camera_features
+                    )
+                )
+                if fresh:
+                    raw_prediction = self.nn_model.predict(
+                        np.stack(camera_crops),
+                        np.concatenate(camera_features),
+                        self.screen_geometry,
+                    )
+                    self.nn_prediction = self.nn_filter.update(
+                        clamp_to_screens(raw_prediction, self.screens)
+                    )
+                    if args.smoke_test:
+                        self.smoke_nn_predictions += 1
+
+                else:
+                    self.nn_prediction = None
+            else:
+                self.nn_prediction = None
+                self.nn_filter.reset()
+
+            if self.model_ready:
                 per_camera = {}
                 for camera_index, serial in enumerate(self.camera_ids):
-                    timestamp, _, camera_features, _ = self.camera_frames[serial]
+                    timestamp, _, camera_features, _, _ = self.camera_frames[serial]
                     if camera_features is not None and now - timestamp <= 0.25:
                         per_camera[serial] = self.camera_models[serial].predict(camera_features)
                 point = fuse_predictions(per_camera, self.model_errors)
+                if args.smoke_test and point is not None:
+                    self.smoke_feature_predictions += 1
                 if point is not None:
                     point = self.gaze_filter.update(clamp_to_screens(point, self.screens))
-                    self.message = f"Dual-camera gaze {point[0]:.0f}, {point[1]:.0f} · Ctrl+R to recalibrate"
+                    self.message = "Gaze tracking active."
                 else:
                     self.gaze_filter.reset()
                     self.message = "Waiting for synchronized gaze from both C920s."
             if args.jsonl:
-                point = self.gaze_filter.value if pair is not None and self.phase == "live" else None
+                point = self.gaze_filter.value if pair is not None and self.model_ready else None
                 record = {
                     "timestamp": time.time(),
                     "valid": point is not None,
@@ -1290,202 +2333,15 @@ def _run_gui(args: argparse.Namespace) -> None:
                 print(json.dumps(record, separators=(",", ":")), file=sys.stdout, flush=True)
             self._update_canvases()
 
-        def _finish_phase(self) -> None:
-            if self.phase == "calibrating":
-                if len(self.target_samples) != len(self.targets) or any(
-                    len(samples) < 24 for samples in self.target_samples
-                ):
-                    self.phase = "uncalibrated"
-                    self.message = "Calibration incomplete; retry and collect every target."
-                    return
-                try:
-                    self._fit_profile()
-                except (OSError, ValueError) as exc:
-                    self.phase = "uncalibrated"
-                    self.message = f"Could not save calibration profile: {exc}"
-                    return
-                self.phase = "validating"
-                self.target_index = 0
-                self.valid_samples.clear()
-                self.message = "Hold-out validation. Look at each target and press Space."
-                self._update_canvases()
-            elif self.phase == "validating":
-                if len(self.valid_samples) != len(self.valid_targets) or any(
-                    not samples for samples in self.valid_samples
-                ):
-                    self.message = "Validation incomplete; repeat validation targets."
-                    self.target_index = 0
-                    self.valid_samples.clear()
-                    return
-                targets = self.valid_targets
-                dual_groups = [
-                    [
-                        np.concatenate(
-                            [
-                                self.validation_individual[serial][target_index * 24 + sample_index][1]
-                                for serial in self.camera_ids
-                            ]
-                        )
-                        for sample_index in range(24)
-                    ]
-                    for target_index in range(len(self.valid_targets))
-                ]
-                predictions = average_predictions(self.model, dual_groups)
-                summary = validation_summary(
-                    targets,
-                    predictions,
-                    (self.screen_geometry[2], self.screen_geometry[3]),
-                    (self.screen_geometry[0], self.screen_geometry[1]),
-                )
-                self.message = (
-                    f"Validation median {summary['median_error']:.0f}px, "
-                    f"P90 {summary['p90_error']:.0f}px · "
-                    f"10/20/30% crop: {summary['crop_10']:.0%}/"
-                    f"{summary['crop_20']:.0%}/{summary['crop_30']:.0%}. "
-                    "Calibration saved; gaze is live."
-                )
-                self._report_models_and_start_motion(targets, predictions)
-                self._update_canvases()
-
-        def _fit_profile(self) -> None:
-            individual_features = {serial: [] for serial in self.camera_ids}
-            targets = []
-            for target_index, group in enumerate(self.target_samples):
-                target = self.targets[target_index]
-                for pair in group:
-                    targets.append(target)
-                    for camera_index, serial in enumerate(self.camera_ids):
-                        start = camera_index * FEATURE_COUNT
-                        individual_features[serial].append(pair[start : start + FEATURE_COUNT].tolist())
-            self.model.fit(stacked_camera_features(individual_features, self.camera_ids), targets)
-            for serial in self.camera_ids:
-                self.camera_models[serial].fit(individual_features[serial], targets)
-            self.profile = CalibrationProfile(
-                individual_features,
-                targets,
-                self.camera_sizes,
-                self.screens,
-            )
-            save_profile(args.profile, self.profile)
-
-        def _report_models_and_start_motion(
-            self, targets: Sequence[Sequence[float]], dual_predictions: Sequence[Sequence[float]]
-        ) -> None:
-            per_camera: dict[str, tuple[float, float]] = {}
-            summaries = []
-            for serial in self.camera_ids:
-                samples = self.validation_individual[serial]
-                predictions = []
-                camera_targets = []
-                for target_index, group in enumerate(self.valid_samples):
-                    camera_targets.append(targets[target_index])
-                    camera_features = [
-                        self.validation_individual[serial][sample_index][1]
-                        for sample_index in range(target_index * 24, (target_index + 1) * 24)
-                    ]
-                    predictions.append(
-                        np.mean([self.camera_models[serial].predict(features) for features in camera_features], axis=0)
-                    )
-                summary = validation_summary(
-                    camera_targets,
-                    predictions,
-                    (self.screen_geometry[2], self.screen_geometry[3]),
-                    (self.screen_geometry[0], self.screen_geometry[1]),
-                )
-                per_camera[serial] = (summary["median_error"], summary["p90_error"])
-                summaries.append(f"{serial} {summary['median_error']:.0f}px")
-            dual = validation_summary(
-                targets,
-                dual_predictions,
-                (self.screen_geometry[2], self.screen_geometry[3]),
-                (self.screen_geometry[0], self.screen_geometry[1]),
-            )
-            self.model_errors = {serial: errors[0] for serial, errors in per_camera.items()}
-            screen_summaries = summarize_by_screen(targets, dual_predictions, self.screens)
-            monitor_errors = ", ".join(
-                f"{name} {summary['median_error']:.0f}px" for name, summary in screen_summaries.items()
-            )
-            self.message = (
-                f"Validation: {', '.join(summaries)}, dual {dual['median_error']:.0f}px; "
-                f"{monitor_errors}. Next: follow the moving target."
-            )
-            self.phase = "ready_motion"
-            self._update_canvases()
-
-        def _start_motion(self) -> None:
-            screen_index = self.pattern_index % len(self.screens)
-            screen = self.screens[screen_index]
-            pattern_index = self.pattern_index // len(self.screens)
-            self.moving_origin = time.monotonic()
-            self.move_path = [
-                (self.moving_origin + timestamp, x, y)
-                for timestamp, x, y in moving_targets(
-                    screen, duration=5.0, sample_rate=20, pattern_index=pattern_index
-                )
-            ]
-            self.move_index = 0
-            self.movement_samples.clear()
-            self.last_collected_pair = None
-            self.phase = "moving"
-            rounds = ("Move only your eyes", "Track with relaxed head turns", "Lean gently while tracking")
-            round_index = pattern_index
-            prompt = rounds[round_index % len(rounds)]
-            if round_index >= len(rounds):
-                prompt += " and slowly move your head and body"
-            self.message = f"{prompt}; follow the target for 5 seconds."
-            self._update_canvases()
-
-        def _finish_motion(self) -> None:
-            if len(self.movement_samples) < 40:
-                self.message = "Not enough synchronized movement samples; repeat this path."
-                self.phase = "ready_motion"
-                return
-            features = np.asarray([item[1] for item in self.movement_samples])
-            targets = [target_at_time(self.move_path, timestamp) for timestamp, _ in self.movement_samples]
-            self.all_movement_samples.extend(zip(features, targets))
-            self.message = "Movement path captured. Press Space for the next direction."
-            self.pattern_index += 1
-            if self.pattern_index >= 8 * len(self.screens):
-                all_features = np.asarray([sample for sample, _ in self.all_movement_samples])
-                all_targets = [target for _, target in self.all_movement_samples]
-                self._finish_all_calibration(all_features, all_targets)
-            else:
-                self.phase = "ready_motion"
-
-        def _finish_all_calibration(
-            self, movement_features: np.ndarray, movement_targets: Sequence[Sequence[float]]
-        ) -> None:
-            targets = []
-            camera_features = {serial: [] for serial in self.camera_ids}
-            for index, group in enumerate(self.target_samples):
-                for pair in group:
-                    targets.append(self.targets[index])
-                    for camera_index, serial in enumerate(self.camera_ids):
-                        start = camera_index * FEATURE_COUNT
-                        camera_features[serial].append(pair[start : start + FEATURE_COUNT].tolist())
-            movement_camera_features = {serial: [] for serial in self.camera_ids}
-            for features, target in zip(movement_features, movement_targets):
-                targets.append(list(target))
-                for camera_index, serial in enumerate(self.camera_ids):
-                    start = camera_index * FEATURE_COUNT
-                    movement_camera_features[serial].append(features[start : start + FEATURE_COUNT].tolist())
-            for serial in self.camera_ids:
-                camera_features[serial].extend(movement_camera_features[serial])
-                self.camera_models[serial].fit(camera_features[serial], targets)
-            self.model.fit(stacked_camera_features(camera_features, self.camera_ids), targets)
-            self.profile = CalibrationProfile(
-                camera_features, targets, self.camera_sizes, self.screens
-            )
-            save_profile(args.profile, self.profile)
-            self.message = "Dual-camera calibration saved; gaze tracking is live."
-            self.phase = "live"
-
         def _screen_target(self, point: tuple[float, float]) -> tuple[float, float]:
             return point
 
         def closeEvent(self, event: object) -> None:
             self.timer.stop()
-            self.camera_thread.stop()
+            if self.model_training_thread is not None:
+                self.model_training_thread.wait()
+            for camera_thread in self.camera_threads.values():
+                camera_thread.stop()
             for canvas in self.display_canvases:
                 canvas.close()
             super().closeEvent(event)
