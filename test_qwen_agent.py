@@ -79,6 +79,31 @@ class QwenAgentTests(unittest.TestCase):
         self.assertFalse(any(message.get("tool_calls") == candidate["tool_calls"]
                              for message in history))
 
+    def test_reconsideration_logs_when_speech_arrives_but_tool_is_kept(self) -> None:
+        voice = FakeVoice()
+        candidate = {"tool_calls": [{"id": "save", "function": {
+            "name": "click", "arguments": '{"button":"left"}'}}]}
+        responses = iter((candidate, candidate, {"content": "Saved."}))
+        actions = []
+        output = StringIO()
+
+        def ask(messages, tools):
+            if len([request for request in getattr(ask, "requests", [])]) == 0:
+                voice.add("great job")
+            ask.requests = getattr(ask, "requests", []) + [messages]
+            return next(responses)
+
+        with redirect_stdout(output):
+            run_turn([], ask, lambda name, args: (actions.append(name), {"ok": True})[1], voice=voice)
+
+        log = output.getvalue()
+        self.assertEqual(actions, ["click"])
+        self.assertIn("[voice] FINAL", log)
+        self.assertIn("[reconsider] PAUSING", log)
+        self.assertIn("LLM decision: kept the same pending calls", log)
+        self.assertIn("ABOUT TO EXECUTE", log)
+        self.assertIn("(this call was returned by reconsideration)", log)
+
     def test_speech_between_calls_reconsiders_only_remaining_work(self) -> None:
         voice = FakeVoice()
         requests = []
@@ -238,7 +263,8 @@ class QwenAgentTests(unittest.TestCase):
             )
 
         self.assertEqual(answer, "Finished.")
-        self.assertEqual(output.getvalue().splitlines(), [
+        self.assertEqual([line for line in output.getvalue().splitlines()
+                          if line.startswith("Tool ")], [
             "Tool desktop_state: OK — gaze at (10, 20), pointer at (30, 40)",
             "Tool click: OK — left click at (30, 40)",
             "Tool type_text: OK — text: 'hello'",

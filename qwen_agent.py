@@ -387,6 +387,28 @@ RECONSIDERATION_INSTRUCTION = (
 )
 
 
+def tool_call_signature(call: dict[str, object]) -> tuple[str, str]:
+    function = call.get("function", {})
+    name = str(function.get("name", ""))
+    raw_arguments = function.get("arguments") or "{}"
+    try:
+        arguments = json.dumps(json.loads(raw_arguments), ensure_ascii=False, sort_keys=True)
+    except (TypeError, json.JSONDecodeError):
+        arguments = str(raw_arguments)
+    return name, arguments
+
+
+def describe_tool_calls(calls: list[dict[str, object]]) -> str:
+    if not calls:
+        return "(none)"
+    descriptions = []
+    for call in calls:
+        name, arguments = tool_call_signature(call)
+        call_id = call.get("id")
+        descriptions.append(f"{name}({arguments})" + (f" [id={call_id}]" if call_id else ""))
+    return "; ".join(descriptions)
+
+
 def append_speech_events(messages: list[dict[str, object]], events: list[SpeechEvent]) -> None:
     for event in events:
         metadata = []
@@ -414,6 +436,8 @@ def run_turn(messages: list[dict[str, object]],
     pending_calls: list[dict[str, object]] = []
     pending_response: dict[str, object] | None = None
     pending_screenshots: list[dict[str, object]] = []
+    last_reconsideration: str | None = None
+    last_reconsideration_calls: list[tuple[str, str]] = []
 
     if speech_cursor is None:
         speech_cursor = [0]
@@ -431,6 +455,14 @@ def run_turn(messages: list[dict[str, object]],
             return False
         append_speech_events(messages, events)
         speech_cursor[0] = events[-1].revision
+        for event in events:
+            metadata = []
+            if event.gaze is not None:
+                metadata.append(f"gaze={event.gaze}")
+            if event.pointer is not None:
+                metadata.append(f"pointer={event.pointer}")
+            details = " " + " ".join(metadata) if metadata else ""
+            print(f"[voice] FINAL rev={event.revision}: {event.text!r}{details}", flush=True)
         debug_voice(
             f"delivered finalized speech revision {events[0].revision}..{events[-1].revision} "
             f"({len(events)} utterance(s)) to the agent conversation"
@@ -443,6 +475,7 @@ def run_turn(messages: list[dict[str, object]],
             pending_screenshots.clear()
 
     def reconsider(candidate: dict[str, object], unexecuted: list[dict[str, object]]) -> dict[str, object]:
+        nonlocal last_reconsideration, last_reconsideration_calls
         flush_screenshots()
         if before_ask is not None:
             before_ask(messages)
@@ -450,6 +483,10 @@ def run_turn(messages: list[dict[str, object]],
         candidate_copy = dict(candidate)
         if unexecuted:
             candidate_copy["tool_calls"] = unexecuted
+        print("[reconsider] PAUSING before executing pending work", flush=True)
+        print(f"[reconsider] candidate calls: {describe_tool_calls(unexecuted)}", flush=True)
+        if not unexecuted and candidate.get("content"):
+            print(f"[reconsider] previous candidate answer: {str(candidate['content'])[:300]!r}", flush=True)
         reconsideration = {
             "role": "user",
             "content": (
@@ -458,7 +495,24 @@ def run_turn(messages: list[dict[str, object]],
                 + json.dumps(candidate_copy, ensure_ascii=False, separators=(",", ":"))
             ),
         }
+        print("[reconsider] sending conversation + live speech + candidate to LLM", flush=True)
         response = ask([*messages, reconsideration], TOOLS)
+        returned_calls = list(response.get("tool_calls") or [])
+        before_signature = [tool_call_signature(call) for call in unexecuted]
+        after_signature = [tool_call_signature(call) for call in returned_calls]
+        last_reconsideration_calls = after_signature
+        if before_signature == after_signature and unexecuted:
+            last_reconsideration = "kept the same pending calls"
+        elif not returned_calls and unexecuted:
+            last_reconsideration = "returned no tool calls; pending tool work was cancelled or deferred"
+        elif not returned_calls:
+            last_reconsideration = "returned a normal answer; no pending tool calls"
+        else:
+            last_reconsideration = "changed or extended the pending calls"
+        print(f"[reconsider] LLM decision: {last_reconsideration}", flush=True)
+        print(f"[reconsider] returned calls: {describe_tool_calls(returned_calls)}", flush=True)
+        if response.get("content"):
+            print(f"[reconsider] returned text: {str(response['content'])[:300]!r}", flush=True)
         debug_voice("sent a speech reconsideration request to the LLM")
         return response
 
@@ -512,6 +566,18 @@ def run_turn(messages: list[dict[str, object]],
             pending_response = reconsider(pending_response, [call, *pending_calls])
             pending_calls = list(pending_response.get("tool_calls") or [])
             continue
+        signature = tool_call_signature(call)
+        if signature in last_reconsideration_calls:
+            gate_result = "this call was returned by reconsideration"
+        elif last_reconsideration_calls:
+            gate_result = "this call was not in the reconsideration response"
+        else:
+            gate_result = "no new finalized speech observed at the execution gate"
+        print(f"[tool] ABOUT TO EXECUTE {describe_tool_calls([call])} ({gate_result})", flush=True)
+        if last_reconsideration_calls:
+            last_reconsideration_calls.remove(signature)
+        if not last_reconsideration_calls:
+            last_reconsideration = None
         messages.append({"role": "assistant", "tool_calls": [call]})
         if arguments_valid:
             if name == "thinking_about":
@@ -694,7 +760,6 @@ def main() -> None:
                 speech = voice.events_since(speech_cursor[0])
                 if not speech:
                     continue
-                print("Voice> " + " ".join(event.text for event in speech), flush=True)
                 show_status(user=" ".join(event.text for event in speech), agent="thinking", action="")
             try:
                 answer = run_turn(
