@@ -367,6 +367,70 @@ class QwenAgentTests(unittest.TestCase):
         self.assertEqual(deepseek_request.get_header("Authorization"), "Bearer test-token")
         self.assertEqual(json.loads(deepseek_request.data)["model"], "deepseek-flash")
 
+    def test_codex_converts_tool_conversation_to_responses_items(self) -> None:
+        converted = qwen_agent.codex_input([
+            {"role": "user", "content": "Move the pointer."},
+            {"role": "assistant", "tool_calls": [{
+                "id": "move-1", "function": {"name": "move_pointer", "arguments": '{"x":12}'},
+            }]},
+            {"role": "tool", "tool_call_id": "move-1", "name": "move_pointer",
+             "content": '{"ok":true}'},
+        ])
+        self.assertEqual(converted[0]["role"], "user")
+        self.assertEqual([item.get("type") for item in converted[1:]], ["function_call", "function_call_output"])
+        self.assertEqual(converted[1]["call_id"], converted[2]["call_id"])
+        self.assertEqual(converted[2]["output"], '{"ok":true}')
+
+    def test_codex_stream_becomes_battle_gazer_assistant_message(self) -> None:
+        events = [
+            'data: {"type":"response.output_text.delta","delta":"Checking."}',
+            'data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"screen-1","name":"screenshot_gaze","arguments":""}}',
+            'data: {"type":"response.function_call_arguments.delta","output_index":0,"delta":"{}"}',
+            'data: {"type":"response.function_call_arguments.done","output_index":0,"arguments":"{}"}',
+            'data: {"type":"response.completed","response":{"output":[{"type":"function_call","call_id":"screen-1","name":"screenshot_gaze","arguments":"{}"}]}}',
+        ]
+        response = qwen_agent.parse_codex_events(events)
+        self.assertEqual(response["content"], "Checking.")
+        self.assertEqual(response["tool_calls"], [{
+            "id": "screen-1", "type": "function",
+            "function": {"name": "screenshot_gaze", "arguments": "{}"},
+        }])
+
+    def test_codex_screenshot_stays_in_function_call_output(self) -> None:
+        converted = qwen_agent.codex_input([{
+            "role": "tool", "tool_call_id": "screen-1", "name": "screenshot_gaze",
+            "content": [
+                {"type": "text", "text": '{"ok":true}'},
+                {"type": "text", "text": "Screenshot captured."},
+                {"type": "image_url", "image_url": {
+                    "url": "data:image/png;base64,c2NyZWVu"}},
+            ],
+        }])
+        self.assertEqual(converted[0]["type"], "function_call_output")
+        self.assertEqual(converted[0]["output"][-1], {
+            "type": "input_image", "image_url": "data:image/png;base64,c2NyZWVu",
+        })
+
+    def test_codex_refresh_persists_open_code_credentials(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "auth.json"
+            path.write_text(json.dumps({"other": {"keep": True}, "openai": {
+                "type": "oauth", "access": "old", "refresh": "refresh-old",
+                "expires": 0, "accountId": "acct-1",
+            }}))
+            reply = unittest.mock.MagicMock()
+            reply.__enter__.return_value.read.return_value = json.dumps({
+                "access_token": "fresh", "refresh_token": "refresh-new", "expires_in": 3600,
+            }).encode()
+            with patch.object(qwen_agent.urllib.request, "urlopen", return_value=reply), \
+                    patch.object(qwen_agent.time, "time", return_value=1000):
+                auth = qwen_agent.codex_auth(path)
+            saved = json.loads(path.read_text())
+        self.assertEqual(auth["access"], "fresh")
+        self.assertEqual(saved["openai"]["refresh"], "refresh-new")
+        self.assertEqual(saved["openai"]["expires"], 4_600_000)
+        self.assertTrue(saved["other"]["keep"])
+
     def test_authinfo_password_is_read_from_decrypted_stdout(self) -> None:
         with patch.object(qwen_agent.subprocess, "run") as run:
             run.return_value.stdout = (
