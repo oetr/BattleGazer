@@ -248,7 +248,8 @@ def codex_auth(auth_path: str | Path | None = None) -> dict[str, object]:
 def chat(messages: list[dict[str, object]], tools: list[dict[str, object]],
          server_url: str = SERVER_URL, api_key: str | None = None,
          model: str | None = None,
-         extra_fields: dict[str, object] | None = None) -> dict[str, object]:
+         extra_fields: dict[str, object] | None = None,
+         on_usage: Callable[[dict[str, object]], None] | None = None) -> dict[str, object]:
     request_body: dict[str, object] = {
         "messages": messages,
         "tools": tools,
@@ -269,6 +270,8 @@ def chat(messages: list[dict[str, object]], tools: list[dict[str, object]],
     )
     with urllib.request.urlopen(request, timeout=180) as response:
         payload = json.loads(response.read())
+    if on_usage is not None and isinstance(payload.get("usage"), dict):
+        on_usage(payload["usage"])
     return payload["choices"][0]["message"]
 
 
@@ -332,9 +335,13 @@ def codex_tools(tools: list[dict[str, object]]) -> list[dict[str, object]]:
     return converted
 
 
-def parse_codex_events(lines: object) -> dict[str, object]:
+def parse_codex_events(
+        lines: object,
+        on_usage: Callable[[dict[str, object]], None] | None = None,
+) -> dict[str, object]:
     content = ""
     calls: dict[object, dict[str, object]] = {}
+    usage = None
 
     def record_call(index: object, item: dict[str, object]) -> None:
         if item.get("type") != "function_call":
@@ -370,6 +377,8 @@ def parse_codex_events(lines: object) -> dict[str, object]:
                 call["arguments"] = event.get("arguments", call.get("arguments", "{}"))
         elif event_type in ("response.completed", "response.done"):
             response = event.get("response", {})
+            if isinstance(response.get("usage"), dict):
+                usage = response["usage"]
             for index, item in enumerate(response.get("output", [])):
                 if item.get("type") == "message" and not content:
                     content = "".join(part.get("text", "") for part in item.get("content", [])
@@ -383,11 +392,14 @@ def parse_codex_events(lines: object) -> dict[str, object]:
     result: dict[str, object] = {"role": "assistant", "content": content}
     if tool_calls:
         result["tool_calls"] = tool_calls
+    if usage is not None and on_usage is not None:
+        on_usage(usage)
     return result
 
 
 def codex_chat(messages: list[dict[str, object]], tools: list[dict[str, object]],
-               model: str = CODEX_MODEL) -> dict[str, object]:
+               model: str = CODEX_MODEL,
+               on_usage: Callable[[dict[str, object]], None] | None = None) -> dict[str, object]:
     auth = codex_auth()
     body = {
         "model": model, "input": codex_input(messages), "tools": codex_tools(tools),
@@ -406,7 +418,7 @@ def codex_chat(messages: list[dict[str, object]], tools: list[dict[str, object]]
     try:
         with urllib.request.urlopen(request, timeout=180) as response:
             try:
-                return parse_codex_events(response)
+                return parse_codex_events(response, on_usage)
             except RuntimeError as exc:
                 raise urllib.error.URLError(str(exc)) from exc
     except urllib.error.HTTPError as exc:
@@ -414,6 +426,35 @@ def codex_chat(messages: list[dict[str, object]], tools: list[dict[str, object]]
         raise urllib.error.URLError(
             f"Codex request failed (HTTP {exc.code}): {detail or exc.reason}"
         ) from exc
+
+
+def update_token_usage(total: dict[str, int], usage: dict[str, object]) -> None:
+    input_tokens = usage.get("input_tokens", usage.get("prompt_tokens", 0))
+    output_tokens = usage.get("output_tokens", usage.get("completion_tokens", 0))
+    details = usage.get("input_tokens_details", usage.get("prompt_tokens_details", {}))
+    cached_tokens = usage.get(
+        "cached_input_tokens", usage.get("prompt_cache_hit_tokens",
+        details.get("cached_tokens", 0) if isinstance(details, dict) else 0),
+    )
+    for key, value in (("context", input_tokens), ("input", input_tokens),
+                       ("cached", cached_tokens), ("output", output_tokens)):
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            if key == "context":
+                total[key] = value
+            else:
+                total[key] = total.get(key, 0) + value
+
+
+def token_usage_text(total: dict[str, int]) -> str:
+    def compact(value: int) -> str:
+        if value < 1000:
+            return str(value)
+        return f"{value / 1000:.1f}".rstrip("0").rstrip(".") + "k"
+
+    return (f"Ctx {compact(total.get('context', 0))} "
+            f"In {compact(total.get('input', 0))} "
+            f"Cached {compact(total.get('cached', 0))} "
+            f"Out {compact(total.get('output', 0))}")
 
 
 def estimate_tokens(messages: list[dict[str, object]], server_url: str = SERVER_URL,
@@ -494,12 +535,14 @@ def compact_history(messages: list[dict[str, object]], ask: Callable[..., dict[s
 
 def maybe_compact(messages: list[dict[str, object]], server_url: str,
                   compact_when: int, api_key: str | None = None,
-                  model: str | None = None) -> bool:
+                  model: str | None = None,
+                  on_usage: Callable[[dict[str, object]], None] | None = None) -> bool:
     return compact_history(
         messages,
         lambda prompt, tools: chat(
             prompt, tools, server_url, api_key, model,
             {"thinking": {"type": "disabled"}} if api_key is not None else None,
+            on_usage,
         ),
         lambda current: estimate_tokens(current, server_url, api_key),
         compact_when,
@@ -507,7 +550,8 @@ def maybe_compact(messages: list[dict[str, object]], server_url: str,
 
 
 def maybe_compact_codex(messages: list[dict[str, object]], compact_when: int,
-                       model: str) -> bool:
+                       model: str,
+                       on_usage: Callable[[dict[str, object]], None] | None = None) -> bool:
     def token_count(current: list[dict[str, object]]) -> int:
         normalized = []
         images = 0
@@ -522,7 +566,7 @@ def maybe_compact_codex(messages: list[dict[str, object]], compact_when: int,
         return max(1, len(text) // 4) + images * 2048
 
     return compact_history(
-        messages, lambda prompt, tools: codex_chat(prompt, tools, model),
+        messages, lambda prompt, tools: codex_chat(prompt, tools, model, on_usage),
         token_count, compact_when,
     )
 
@@ -919,6 +963,10 @@ def main() -> None:
     history: list[dict[str, object]] = [{"role": "system", "content": SYSTEM_PROMPT}]
     send = lambda request: send_command(request, args.socket)
     status = {"user": "", "agent": "ready", "action": ""}
+    token_totals = {"context": 0, "input": 0, "cached": 0, "output": 0}
+
+    def record_usage(usage: dict[str, object]) -> None:
+        update_token_usage(token_totals, usage)
 
     def show_status(user: str | None = None, agent: str | None = None,
                     action: str | None = None) -> None:
@@ -928,7 +976,11 @@ def main() -> None:
             status["agent"] = agent
         if action is not None:
             status["action"] = action
-        update_status(status["user"], status["agent"], status["action"], send)
+        action_text = status["action"]
+        if token_totals["input"]:
+            usage_text = token_usage_text(token_totals)
+            action_text = f"{usage_text} | {action_text}" if action_text else usage_text
+        update_status(status["user"], status["agent"], action_text, send)
 
     def desktop(name: str, arguments: dict[str, object]) -> dict[str, object]:
         action = short_action(name, arguments)
@@ -976,21 +1028,26 @@ def main() -> None:
                 speech = voice.events_since(speech_cursor[0])
                 if not speech:
                     continue
-                show_status(user=" ".join(event.text for event in speech), agent="thinking", action="")
+                user = " ".join(event.text for event in speech)
+            token_totals.update(context=0, input=0, cached=0, output=0)
+            show_status(user=user, agent="thinking", action="")
             try:
                 answer = run_turn(
                     history,
-                    ask=(lambda messages, tools: codex_chat(messages, tools, model))
+                    ask=(lambda messages, tools: codex_chat(
+                        messages, tools, model, record_usage,
+                    ))
                     if codex_backend else
                     (lambda messages, tools: chat(
                         messages, tools, server_url, api_key, model,
                         {"thinking": {"type": "disabled"}} if deepseek_screenshots else None,
+                        record_usage,
                     )),
                     desktop=desktop,
                     before_ask=(lambda current: maybe_compact_codex(
-                        current, args.compact_when, model,
+                        current, args.compact_when, model, record_usage,
                     )) if codex_backend else (lambda current: maybe_compact(
-                        current, server_url, args.compact_when, api_key, model,
+                        current, server_url, args.compact_when, api_key, model, record_usage,
                     )),
                     on_thinking=lambda message: show_status(agent="thinking", action=message),
                     deepseek_screenshots=deepseek_screenshots,

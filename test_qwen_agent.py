@@ -449,6 +449,19 @@ class QwenAgentTests(unittest.TestCase):
         self.assertEqual(saved["openai"]["expires"], 4_600_000)
         self.assertTrue(saved["other"]["keep"])
 
+    def test_usage_summary_aggregates_interaction_tokens_and_cache(self) -> None:
+        totals = {"context": 0, "input": 0, "cached": 0, "output": 0}
+        qwen_agent.update_token_usage(totals, {
+            "input_tokens": 1200, "output_tokens": 80,
+            "input_tokens_details": {"cached_tokens": 900},
+        })
+        qwen_agent.update_token_usage(totals, {
+            "prompt_tokens": 1600, "completion_tokens": 100,
+            "prompt_cache_hit_tokens": 1100,
+        })
+        self.assertEqual(totals, {"context": 1600, "input": 2800, "cached": 2000, "output": 180})
+        self.assertEqual(qwen_agent.token_usage_text(totals), "Ctx 1.6k In 2.8k Cached 2k Out 180")
+
     def test_authinfo_password_is_read_from_decrypted_stdout(self) -> None:
         with patch.object(qwen_agent.subprocess, "run") as run:
             run.return_value.stdout = (
