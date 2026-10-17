@@ -28,10 +28,11 @@ SYSTEM_PROMPT = (
     "what I'm looking at, or under the mouse normally call for the matching screenshot instead of guessing. "
     "Gaze screenshots show what the user is looking at; pointer screenshots show what is near the mouse; "
     "monitor screenshots provide broader desktop context. GUI tasks should normally follow observe → act → observe. "
-    "You have a persistent transparent annotation layer: draw text and simple shapes incrementally, erase rectangular regions, or clear all annotations. "
-    "Annotations remain until erased or cleared. Drawing uses the same virtual-desktop coordinates as other desktop tools. "
-    "Screenshots can show the desktop alone (desktop), your annotations alone (overlays), or both (combined); "
-    "use annotation-only screenshots to check what you have drawn. "
+    "You can draw persistent text and geometric shapes over the desktop. For a multi-part drawing, "
+    "put all immediately-known elements in one draw_overlay call; you can add more later, erase regions "
+    "to correct mistakes, or clear everything. Drawing uses full virtual-desktop coordinates. "
+    "Use desktop screenshots for normal perception and combined screenshots to inspect drawings in desktop context; "
+    "use overlays-only mainly to inspect exactly what you drew. "
     "Do not say you cannot see something before checking the screenshot tools. By checking what the user is "
     "currently gazing at, you know which monitor they are looking at and can always get more information "
     "by looking at its screenshot. Be smart about which monitor to screenshot; you can ask for desktop_state. "
@@ -78,22 +79,39 @@ TOOLS = [
         "keys": {"type": "array", "items": {"type": "string"}, "minItems": 1}}, ["keys"]),
     tool("type_text", "Type literal text into the focused application.", {
         "text": {"type": "string"}}, ["text"]),
-    tool("screenshot_gaze", "Capture the gaze region: desktop=screen only, overlays=your annotations only, combined=screen with annotations.", {
+    tool("screenshot_gaze", "Capture the gaze region. desktop (default): real screen only. combined: desktop + drawings, for inspecting marks in context. overlays: transparent drawing layer only; mainly inspect your own marks.", {
         "mode": {"type": "string", "enum": ["desktop", "overlays", "combined"]}}),
-    tool("screenshot_pointer", "Capture the pointer region: desktop=screen only, overlays=your annotations only, combined=screen with annotations.", {
+    tool("screenshot_pointer", "Capture the pointer region. desktop (default): real screen only. combined: desktop + drawings, for inspecting marks in context. overlays: transparent drawing layer only; mainly inspect your own marks.", {
         "mode": {"type": "string", "enum": ["desktop", "overlays", "combined"]}}),
-    tool("screenshot_monitor", "Capture a monitor: desktop=screen only, overlays=your annotations only, combined=screen with annotations.", {
+    tool("screenshot_monitor", "Capture a monitor. desktop (default): real screen only. combined: desktop + drawings, for inspecting marks in context. overlays: transparent drawing layer only; mainly inspect your own marks.", {
         "monitor": {"type": "integer", "minimum": 0},
         "mode": {"type": "string", "enum": ["desktop", "overlays", "combined"]}}, ["monitor"]),
-    tool("draw_overlay", "Incrementally draw text, an outline rectangle/ellipse, a line, or erase a rectangular region.", {
-        "operation": {"type": "string", "enum": ["text", "rect", "ellipse", "line", "erase"]},
-        "x": {"type": "number"}, "y": {"type": "number"},
-        "width": {"type": "integer", "minimum": 1}, "height": {"type": "integer", "minimum": 1},
-        "x1": {"type": "number"}, "y1": {"type": "number"},
-        "x2": {"type": "number"}, "y2": {"type": "number"},
-        "text": {"type": "string"}, "size": {"type": "integer", "minimum": 1, "maximum": 512},
-        "color": {"type": "string"},
-        "stroke_width": {"type": "integer", "minimum": 1, "maximum": 512}}, ["operation"]),
+    tool("draw_overlay", "Draw onto a persistent transparent desktop layer. Send many elements in one call; they draw in list order and remain until erased or cleared. Coordinates use full virtual-desktop coordinates. Use erase to repair a region or clear_overlays to remove everything.", {
+        "elements": {"type": "array", "minItems": 1, "maxItems": 100, "items": {"anyOf": [
+            {"type": "object", "properties": {
+                "type": {"type": "string", "enum": ["text"]}, "x": {"type": "number"}, "y": {"type": "number"},
+                "text": {"type": "string"}, "size": {"type": "integer", "minimum": 1, "maximum": 512},
+                "color": {"type": "string"}}, "required": ["type", "x", "y", "text"], "additionalProperties": False},
+            {"type": "object", "properties": {
+                "type": {"type": "string", "enum": ["rect"]}, "x": {"type": "number"}, "y": {"type": "number"},
+                "width": {"type": "integer", "minimum": 1}, "height": {"type": "integer", "minimum": 1},
+                "color": {"type": "string"}, "stroke_width": {"type": "integer", "minimum": 1, "maximum": 512}},
+                "required": ["type", "x", "y", "width", "height"], "additionalProperties": False},
+            {"type": "object", "properties": {
+                "type": {"type": "string", "enum": ["ellipse"]}, "x": {"type": "number"}, "y": {"type": "number"},
+                "width": {"type": "integer", "minimum": 1}, "height": {"type": "integer", "minimum": 1},
+                "color": {"type": "string"}, "stroke_width": {"type": "integer", "minimum": 1, "maximum": 512}},
+                "required": ["type", "x", "y", "width", "height"], "additionalProperties": False},
+            {"type": "object", "properties": {
+                "type": {"type": "string", "enum": ["line"]}, "x1": {"type": "number"}, "y1": {"type": "number"},
+                "x2": {"type": "number"}, "y2": {"type": "number"}, "color": {"type": "string"},
+                "stroke_width": {"type": "integer", "minimum": 1, "maximum": 512}},
+                "required": ["type", "x1", "y1", "x2", "y2"], "additionalProperties": False},
+            {"type": "object", "properties": {
+                "type": {"type": "string", "enum": ["erase"]}, "x": {"type": "number"}, "y": {"type": "number"},
+                "width": {"type": "integer", "minimum": 1}, "height": {"type": "integer", "minimum": 1}},
+                "required": ["type", "x", "y", "width", "height"], "additionalProperties": False}
+        ]}}}, ["elements"]),
     tool("clear_overlays", "Clear all persistent desktop annotations."),
     tool("set_status", "Update short user, agent, and action lines in the overlay.", {
         "user": {"type": "string"}, "agent": {"type": "string"},
@@ -138,6 +156,11 @@ def image_message(data: str, mime: str, text: str) -> dict[str, object]:
             {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{data}"}},
         ],
     }
+
+
+def overlay_element_count(arguments: dict[str, object]) -> int:
+    elements = arguments.get("elements")
+    return len(elements) if isinstance(elements, list) else 0
 
 
 def chat(messages: list[dict[str, object]], tools: list[dict[str, object]],
@@ -274,11 +297,13 @@ def tool_details(name: str, arguments: dict[str, object], result: dict[str, obje
         center_name = "gaze" if name == "screenshot_gaze" else "pointer"
         gaze = point(result.get("gaze")) or "unavailable"
         pointer = point(result.get("pointer")) or "unavailable"
-        return f"{center_name} screenshot; gaze at {gaze}, pointer at {pointer}, {monitor(result.get('monitor'))}"
+        return (f"screenshot {result.get('mode', arguments.get('mode', 'desktop'))} — {center_name}; "
+                f"gaze at {gaze}, pointer at {pointer}, {monitor(result.get('monitor'))}")
     if name == "screenshot_monitor":
         gaze = point(result.get("gaze")) or "unavailable"
         pointer = point(result.get("pointer")) or "unavailable"
-        return (f"{monitor(result.get('monitor', arguments.get('monitor')))}; "
+        return (f"screenshot {result.get('mode', arguments.get('mode', 'desktop'))} — "
+                f"{monitor(result.get('monitor', arguments.get('monitor')))}; "
                 f"gaze at {gaze}, pointer at {pointer}")
     if name == "desktop_state":
         gaze = point(result.get("gaze")) or "unavailable"
@@ -287,9 +312,10 @@ def tool_details(name: str, arguments: dict[str, object], result: dict[str, obje
     if name == "thinking_about":
         return str(arguments.get("message", ""))
     if name == "draw_overlay":
-        operation = arguments.get("operation")
-        return {"text": "draw text", "rect": "draw rectangle", "ellipse": "draw ellipse",
-                "line": "draw line", "erase": "erase overlay"}.get(operation, "draw overlay")
+        count = result.get("elements")
+        if isinstance(count, bool) or not isinstance(count, int):
+            count = overlay_element_count(arguments)
+        return f"draw {count} overlay element" + ("s" if count != 1 else "")
     if name == "clear_overlays":
         return "clear overlays"
     return ""
@@ -361,7 +387,8 @@ def run_turn(messages: list[dict[str, object]],
             try:
                 tool_message = image_message(
                     str(result["image"]), str(result.get("mime_type", "image/png")),
-                    f"Screenshot captured by {name} ({result.get('width')}x{result.get('height')}).",
+                    f"Screenshot captured by {name}, mode={result.get('mode', arguments.get('mode', 'desktop'))} "
+                    f"({result.get('width')}x{result.get('height')}).",
                 )
                 tool_message["tool_call_id"] = call_id
                 tool_message["name"] = name
@@ -402,11 +429,14 @@ def short_action(name: str, arguments: dict[str, object]) -> str:
         duration = arguments.get("duration", 0)
         return f"scroll {direction} {amount}" + (f" for {duration:g}s" if duration else "")
     if name.startswith("screenshot_"):
-        return f"screenshot {arguments.get('mode', 'desktop')}"
+        mode = arguments.get("mode", "desktop")
+        if name == "screenshot_monitor":
+            monitor = arguments.get("monitor")
+            return f"screenshot {mode} — monitor {monitor + 1}" if isinstance(monitor, int) else f"screenshot {mode} — monitor"
+        return f"screenshot {mode} — {name.removeprefix('screenshot_')}"
     if name == "draw_overlay":
-        return {"text": "draw text", "rect": "draw rectangle", "ellipse": "draw ellipse",
-                "line": "draw line", "erase": "erase overlay"}.get(
-                    arguments.get("operation"), "draw overlay")
+        count = overlay_element_count(arguments)
+        return f"draw {count} overlay element" + ("s" if count != 1 else "")
     if name == "clear_overlays":
         return "clear overlays"
     return name.replace("_", " ")

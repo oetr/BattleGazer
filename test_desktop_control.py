@@ -22,24 +22,49 @@ class DesktopControlTests(unittest.TestCase):
         canvas.fill(Qt.GlobalColor.transparent)
         bounds = (-40, 10, 80, 60)
 
-        paint_annotation(canvas, bounds, {
-            "operation": "rect", "x": -30, "y": 20, "width": 24, "height": 20,
-        })
+        paint_annotation(canvas, bounds, {"elements": [
+            {"type": "rect", "x": -30, "y": 20, "width": 24, "height": 20},
+            {"type": "text", "x": -25, "y": 35, "text": "1"},
+            {"type": "line", "x1": -20, "y1": 40, "x2": 10, "y2": 45},
+        ]})
         self.assertFalse(canvas.isNull())
         self.assertGreater(sum(canvas.pixelColor(x, y).alpha() > 0
                                for y in range(canvas.height()) for x in range(canvas.width())), 0)
 
-        paint_annotation(canvas, bounds, {
-            "operation": "erase", "x": -32, "y": 18, "width": 28, "height": 24,
-        })
-        self.assertFalse(any(canvas.pixelColor(x, y).alpha()
-                             for y in range(18, 42) for x in range(8, 36)))
+        paint_annotation(canvas, bounds, {"elements": [
+            {"type": "ellipse", "x": 35, "y": 20, "width": 20, "height": 20},
+            {"type": "rect", "x": 36, "y": 21, "width": 18, "height": 18},
+        ]})
+        self.assertTrue(any(canvas.pixelColor(x, y).alpha()
+                            for y in range(10, 30) for x in range(10, 34)))
 
-        paint_annotation(canvas, bounds, {"operation": "text", "x": -20, "y": 35, "text": "2"})
+        paint_annotation(canvas, bounds, {"elements": [
+            {"type": "erase", "x": -32, "y": 18, "width": 28, "height": 24},
+        ]})
+        self.assertFalse(any(canvas.pixelColor(x, y).alpha()
+                             for y in range(8, 32) for x in range(8, 36)))
+
+        paint_annotation(canvas, bounds, {"elements": [
+            {"type": "text", "x": -20, "y": 35, "text": "2"},
+        ]})
         class OverlayHarness:
             overlay = types.SimpleNamespace(annotation_canvas=canvas, update=lambda: None)
 
         OverlayApplication.clear_overlays(OverlayHarness())
+        self.assertFalse(any(canvas.pixelColor(x, y).alpha()
+                             for y in range(canvas.height()) for x in range(canvas.width())))
+
+    def test_invalid_drawing_batch_does_not_partially_paint(self) -> None:
+        from PySide6.QtCore import Qt
+        from PySide6.QtGui import QImage
+
+        canvas = QImage(40, 40, QImage.Format.Format_ARGB32_Premultiplied)
+        canvas.fill(Qt.GlobalColor.transparent)
+        with self.assertRaisesRegex(ValueError, "element 2"):
+            paint_annotation(canvas, (0, 0, 40, 40), {"elements": [
+                {"type": "rect", "x": 2, "y": 2, "width": 20, "height": 20},
+                {"type": "line", "x1": 0, "y1": 0, "x2": 10},
+            ]})
         self.assertFalse(any(canvas.pixelColor(x, y).alpha()
                              for y in range(canvas.height()) for x in range(canvas.width())))
 
@@ -166,7 +191,10 @@ class DesktopControlTests(unittest.TestCase):
         result = Harness()._encode_pixmap(pixmap, (1920, 0, 1920, 1080))
         self.assertEqual(events, ["encode", "flash"])
         self.assertEqual(result["image"], "cG5nLWRhdGE=")
+        self.assertEqual(result["mode"], "desktop")
         self.assertEqual(flashed, [(1920, 0, 1920, 1080)])
+        result = Harness()._encode_pixmap(pixmap, (1920, 0, 1920, 1080), "combined")
+        self.assertEqual(result["mode"], "combined")
         self.assertEqual(overlay_local_rect((1920, 0, 1920, 1080), (0, 0, 3840, 1080)),
                          (1920, 0, 1920, 1080))
 
@@ -191,11 +219,14 @@ class DesktopControlTests(unittest.TestCase):
         desktop.filtered_point = (120.4, 80.6)
         desktop.screen_geometries = [(0, 0, 1920, 1080), (1920, 0, 1920, 1080)]
         desktop._capture_clean_region = lambda *bounds: bounds
-        desktop._encode_pixmap = lambda image, bounds: {"image": "clean", "bounds": bounds}
+        desktop._encode_pixmap = lambda image, bounds, mode="desktop": {
+            "image": "clean", "bounds": bounds, "mode": mode,
+        }
         with patch("gaze_overlay.QCursor.pos", return_value=CursorPosition()):
             result = desktop.capture_crop("pointer")
 
         self.assertEqual(result["image"], "clean")
+        self.assertEqual(result["mode"], "desktop")
         self.assertEqual(result["gaze"], [120, 81])
         self.assertEqual(result["pointer"], [2050, 300])
         self.assertEqual(result["monitor"], 1)

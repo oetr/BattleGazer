@@ -70,7 +70,7 @@ class QwenAgentTests(unittest.TestCase):
                 {"id": "keys-1", "function": {"name": "press_keys", "arguments": '{"keys":["ctrl","c"]}'}},
                 {"id": "pointer-1", "function": {"name": "screenshot_pointer", "arguments": "{}"}},
                 {"id": "gaze-1", "function": {"name": "screenshot_gaze", "arguments": "{}"}},
-                {"id": "monitor-1", "function": {"name": "screenshot_monitor", "arguments": '{"monitor":2}'}},
+                {"id": "monitor-1", "function": {"name": "screenshot_monitor", "arguments": '{"monitor":2,"mode":"combined"}'}},
             ]},
             {"content": "Finished."},
         ))
@@ -88,7 +88,7 @@ class QwenAgentTests(unittest.TestCase):
                 return {"ok": True, "gaze": [10, 20], "pointer": [30, 40], "monitor": 1,
                         "image": "image", "width": 10, "height": 10}
             if name == "screenshot_monitor":
-                return {"ok": True, "monitor": arguments["monitor"],
+                return {"ok": True, "monitor": arguments["monitor"], "mode": arguments.get("mode", "desktop"),
                         "gaze": [10, 20], "pointer": [30, 40],
                         "image": "image", "width": 10, "height": 10}
             return {"ok": name != "press_keys"}
@@ -106,9 +106,9 @@ class QwenAgentTests(unittest.TestCase):
             "Tool click: OK — left click at (30, 40)",
             "Tool type_text: OK — text: 'hello'",
             "Tool press_keys: FAILED — keys: ctrl+c",
-            "Tool screenshot_pointer: OK — pointer screenshot; gaze at (10, 20), pointer at (30, 40), monitor 1 (index 0)",
-            "Tool screenshot_gaze: OK — gaze screenshot; gaze at (10, 20), pointer at (30, 40), monitor 2 (index 1)",
-            "Tool screenshot_monitor: OK — monitor 3 (index 2); gaze at (10, 20), pointer at (30, 40)",
+            "Tool screenshot_pointer: OK — screenshot desktop — pointer; gaze at (10, 20), pointer at (30, 40), monitor 1 (index 0)",
+            "Tool screenshot_gaze: OK — screenshot desktop — gaze; gaze at (10, 20), pointer at (30, 40), monitor 2 (index 1)",
+            "Tool screenshot_monitor: OK — screenshot combined — monitor 3 (index 2); gaze at (10, 20), pointer at (30, 40)",
         ])
 
     def test_progress_update_reaches_user_before_desktop_action(self) -> None:
@@ -196,12 +196,13 @@ class QwenAgentTests(unittest.TestCase):
             answer = run_turn(
                 history,
                 lambda messages, tools: (requests.append(list(messages)), next(responses))[1],
-                lambda name, args: {"ok": True, "image": "c21hbGwgdGVzdCBpbWFnZQ==", "mime_type": "image/png", "width": 480, "height": 320},
+                lambda name, args: {"ok": True, "image": "c21hbGwgdGVzdCBpbWFnZQ==", "mime_type": "image/png", "width": 480, "height": 320, "mode": "overlays"},
             )
         self.assertEqual(answer, "A desktop view.")
         tool_result = requests[1][-1]
         self.assertEqual(tool_result["role"], "tool")
         self.assertTrue(any(part["type"] == "image_url" for part in tool_result["content"]))
+        self.assertIn('"mode": "overlays"', tool_result["content"][0]["text"])
 
 
 if __name__ == "__main__":

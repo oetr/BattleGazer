@@ -85,77 +85,88 @@ def overlay_local_rect(rect: Sequence[int], desktop_bounds: Sequence[int]) -> tu
 def paint_annotation(canvas: QImage, desktop_bounds: Sequence[int], request: object) -> None:
     if not isinstance(request, dict):
         raise ValueError("Drawing request must be an object")
-    operation = request.get("operation")
-    if operation not in ("text", "rect", "ellipse", "line", "erase"):
-        raise ValueError("operation must be text, rect, ellipse, line, or erase")
+    elements = request.get("elements")
+    if not isinstance(elements, list) or not elements:
+        raise ValueError("elements must be a non-empty list")
+    if len(elements) > 100:
+        raise ValueError("A drawing batch cannot contain more than 100 elements")
     origin_x, origin_y = map(int, desktop_bounds[:2])
 
-    def coordinate(name: str) -> int:
-        value = request.get(name)
+    def coordinate(element: dict[str, object], name: str) -> int:
+        value = element.get(name)
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not np.isfinite(value):
             raise ValueError(f"{name} must be a finite number")
-        result = round(value)
+        result = round(value) - (origin_x if name in ("x", "x1", "x2") else origin_y)
         if not -(2**31) <= result < 2**31:
             raise ValueError(f"{name} is outside the supported coordinate range")
         return result
 
-    def positive_integer(name: str, default: int | None = None, maximum: int = 512) -> int:
-        value = request.get(name, default)
+    def positive_integer(element: dict[str, object], name: str,
+                         default: int | None = None, maximum: int = 512) -> int:
+        value = element.get(name, default)
         if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= maximum:
             raise ValueError(f"{name} must be an integer from 1 to {maximum}")
         return value
 
-    x = coordinate("x") - origin_x if operation != "line" else None
-    y = coordinate("y") - origin_y if operation != "line" else None
-    if operation == "text":
-        text = request.get("text")
-        if not isinstance(text, str) or not text:
-            raise ValueError("text must be a non-empty string")
-        size = positive_integer("size", 24)
-        color = QColor(request.get("color", "#ff0000"))
-        if not color.isValid():
-            raise ValueError("color must be a valid Qt color")
-        painter = QPainter(canvas)
-        font = painter.font()
-        font.setPixelSize(size)
-        painter.setFont(font)
-        painter.setPen(color)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.drawText(x, y, text)
-        painter.end()
-        return
+    validated = []
+    for index, element in enumerate(elements, 1):
+        try:
+            if not isinstance(element, dict):
+                raise ValueError("each element must be an object")
+            kind = element.get("type")
+            if kind not in ("text", "rect", "ellipse", "line", "erase"):
+                raise ValueError("type must be text, rect, ellipse, line, or erase")
+            item: dict[str, object] = {"type": kind}
+            coordinate_names = ("x1", "y1", "x2", "y2") if kind == "line" else ("x", "y")
+            item.update((name, coordinate(element, name)) for name in coordinate_names)
+            if kind in ("rect", "ellipse", "erase"):
+                item["width"] = positive_integer(element, "width", maximum=32768)
+                item["height"] = positive_integer(element, "height", maximum=32768)
+            if kind == "text":
+                text = element.get("text")
+                if not isinstance(text, str) or not text:
+                    raise ValueError("text must be a non-empty string")
+                item["text"] = text
+                item["size"] = positive_integer(element, "size", 24)
+            if kind != "erase":
+                color_value = element.get("color", "#ff0000")
+                color = QColor(color_value) if isinstance(color_value, str) else QColor()
+                if not color.isValid():
+                    raise ValueError("color must be a valid Qt color string")
+                item["color"] = color
+                if kind != "text":
+                    item["stroke_width"] = positive_integer(element, "stroke_width", 3)
+            validated.append(item)
+        except ValueError as exc:
+            raise ValueError(f"element {index}: {exc}") from exc
 
-    if operation == "line":
-        x1, y1 = coordinate("x1") - origin_x, coordinate("y1") - origin_y
-        x2, y2 = coordinate("x2") - origin_x, coordinate("y2") - origin_y
-        dimensions = (x1, y1, x2, y2)
-    else:
-        width = positive_integer("width", maximum=32768)
-        height = positive_integer("height", maximum=32768)
-        dimensions = (x, y, width, height)
-
-    if operation == "erase":
-        painter = QPainter(canvas)
-        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Clear)
-        painter.fillRect(*dimensions, Qt.GlobalColor.transparent)
-        painter.end()
-        return
-
-    color = QColor(request.get("color", "#ff0000"))
-    if not color.isValid():
-        raise ValueError("color must be a valid Qt color")
-    stroke_width = positive_integer("stroke_width", 3)
     painter = QPainter(canvas)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-    painter.setPen(QPen(color, stroke_width))
-    painter.setBrush(Qt.BrushStyle.NoBrush)
-    if operation == "rect":
-        painter.drawRect(*dimensions)
-    elif operation == "ellipse":
-        painter.drawEllipse(*dimensions)
-    else:
-        painter.drawLine(*dimensions)
-    painter.end()
+    try:
+        for element in validated:
+            kind = element["type"]
+            if kind == "erase":
+                painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Clear)
+                painter.fillRect(element["x"], element["y"], element["width"], element["height"],
+                                 Qt.GlobalColor.transparent)
+                painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+            elif kind == "text":
+                font = painter.font()
+                font.setPixelSize(element["size"])
+                painter.setFont(font)
+                painter.setPen(element["color"])
+                painter.drawText(element["x"], element["y"], element["text"])
+            else:
+                painter.setPen(QPen(element["color"], element["stroke_width"]))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                if kind == "rect":
+                    painter.drawRect(element["x"], element["y"], element["width"], element["height"])
+                elif kind == "ellipse":
+                    painter.drawEllipse(element["x"], element["y"], element["width"], element["height"])
+                else:
+                    painter.drawLine(element["x1"], element["y1"], element["x2"], element["y2"])
+    finally:
+        painter.end()
 
 
 def screenshot_image(mode: str, desktop_image: object, annotation_canvas: QImage | None,
@@ -934,14 +945,15 @@ class OverlayApplication:
     def draw_overlay(self, request: dict[str, object]) -> dict[str, object]:
         paint_annotation(self.overlay.annotation_canvas, self.geometry, request)
         self.overlay.update()
-        return {"operation": request.get("operation")}
+        return {"elements": len(request["elements"])}
 
     def clear_overlays(self) -> dict[str, object]:
         self.overlay.annotation_canvas.fill(Qt.GlobalColor.transparent)
         self.overlay.update()
         return {"cleared": True}
 
-    def _encode_pixmap(self, pixmap: QImage | QPixmap, flash_rect: tuple[int, int, int, int]) -> dict[str, object]:
+    def _encode_pixmap(self, pixmap: QImage | QPixmap,
+                       flash_rect: tuple[int, int, int, int], mode: str = "desktop") -> dict[str, object]:
         if pixmap.isNull():
             raise RuntimeError("Screenshot capture failed")
         buffer = QBuffer()
@@ -951,7 +963,10 @@ class OverlayApplication:
         image = base64.b64encode(bytes(buffer.data())).decode("ascii")
         buffer.close()
         self.overlay.flash_region(flash_rect)
-        return {"image": image, "mime_type": "image/png", "width": pixmap.width(), "height": pixmap.height()}
+        return {
+            "image": image, "mime_type": "image/png", "width": pixmap.width(),
+            "height": pixmap.height(), "mode": mode,
+        }
 
     def _capture_region(self, left: int, top: int, width: int, height: int) -> QPixmap:
         image = QPixmap(width, height)
@@ -1005,7 +1020,7 @@ class OverlayApplication:
         image = desktop_image if mode == "desktop" else screenshot_image(
             mode, desktop_image, self.overlay.annotation_canvas, rect, self.geometry,
         )
-        result = self._encode_pixmap(image, rect)
+        result = self._encode_pixmap(image, rect, mode)
         result["gaze"] = gaze_position
         result["pointer"] = pointer_position
         result["monitor"] = monitor
@@ -1026,7 +1041,7 @@ class OverlayApplication:
         image = desktop_image if mode == "desktop" else screenshot_image(
             mode, desktop_image, self.overlay.annotation_canvas, bounds, self.geometry,
         )
-        result = self._encode_pixmap(image, bounds)
+        result = self._encode_pixmap(image, bounds, mode)
         result["gaze"] = gaze_position
         result["pointer"] = [mouse_position.x(), mouse_position.y()]
         result["monitor"] = monitor
