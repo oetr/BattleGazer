@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -9,6 +10,23 @@ from unittest.mock import patch
 
 import qwen_agent
 from qwen_agent import compact_history, run_turn
+from voice_input import SpeechEvent
+from voice_input import VoiceInput
+
+
+class FakeVoice:
+    def __init__(self) -> None:
+        self.events = []
+
+    @property
+    def revision(self) -> int:
+        return self.events[-1].revision if self.events else 0
+
+    def events_since(self, revision: int) -> list[SpeechEvent]:
+        return [event for event in self.events if event.revision > revision]
+
+    def add(self, text: str) -> None:
+        self.events.append(SpeechEvent(len(self.events) + 1, text, [10, 20], [30, 40]))
 
 
 class QwenAgentTests(unittest.TestCase):
@@ -35,6 +53,125 @@ class QwenAgentTests(unittest.TestCase):
         self.assertEqual(actions, [("move_pointer", {"x": 12, "y": 34})])
         self.assertEqual(requests[1][-1]["role"], "tool")
         self.assertIn('"mouse":[12,34]', requests[1][-1]["content"])
+
+    def test_speech_during_inference_reconsiders_before_candidate_action(self) -> None:
+        voice = FakeVoice()
+        requests = []
+        actions = []
+        candidate = {"tool_calls": [{"id": "save", "function": {
+            "name": "click", "arguments": '{"button":"left"}'}}]}
+
+        def ask(messages, tools):
+            requests.append(list(messages))
+            if len(requests) == 1:
+                voice.add("wait, don't save yet")
+                return candidate
+            return {"content": "I cancelled the save."}
+
+        history = [{"role": "user", "content": "Save it."}]
+        run_turn(history, ask, lambda name, args: actions.append(name), voice=voice)
+
+        self.assertEqual(actions, [])
+        self.assertEqual(len(requests), 2)
+        self.assertTrue(any("LIVE USER SPEECH" in message.get("content", "")
+                            for message in requests[1] if message["role"] == "user"))
+        self.assertIn("UNEXECUTED CANDIDATE RESPONSE JSON", requests[1][-1]["content"])
+        self.assertFalse(any(message.get("tool_calls") == candidate["tool_calls"]
+                             for message in history))
+
+    def test_speech_between_calls_reconsiders_only_remaining_work(self) -> None:
+        voice = FakeVoice()
+        requests = []
+        actions = []
+        responses = iter((
+            {"tool_calls": [
+                {"id": "move", "function": {"name": "move_pointer", "arguments": '{"x":1,"y":2}'}},
+                {"id": "click", "function": {"name": "click", "arguments": '{"button":"left"}'}},
+            ]},
+            {"tool_calls": [{"id": "type", "function": {
+                "name": "type_text", "arguments": '{"text":"confirmed"}'}}]},
+            {"content": "Done."},
+        ))
+
+        def ask(messages, tools):
+            requests.append(list(messages))
+            return next(responses)
+
+        def desktop(name, arguments):
+            actions.append(name)
+            if name == "move_pointer":
+                voice.add("actually, type confirmed instead")
+            return {"ok": True, "mouse": [1, 2]}
+
+        history = [{"role": "user", "content": "Move then click."}]
+        run_turn(history, ask, desktop, voice=voice)
+
+        self.assertEqual(actions, ["move_pointer", "type_text"])
+        reconsideration_request = requests[1]
+        self.assertTrue(any(message.get("tool_call_id") == "move" for message in reconsideration_request))
+        self.assertTrue(any('"id":"click"' in message.get("content", "")
+                            for message in reconsideration_request if message["role"] == "user"))
+        self.assertFalse(any('"id":"move"' in message.get("content", "")
+                             for message in reconsideration_request if message["role"] == "user"))
+
+    def test_speech_arriving_together_is_batched_into_one_reconsideration(self) -> None:
+        voice = FakeVoice()
+        requests = []
+
+        def ask(messages, tools):
+            requests.append(list(messages))
+            if len(requests) == 1:
+                voice.add("great job")
+                voice.add("open Firefox next")
+                return {"tool_calls": [{"id": "save", "function": {
+                    "name": "click", "arguments": '{"button":"left"}'}}]}
+            return {"content": "Understood."}
+
+        run_turn([], ask, lambda name, args: {"ok": True}, voice=voice)
+        live_speech = [message for message in requests[1]
+                       if message["role"] == "user"
+                       and message.get("content", "").startswith("LIVE USER SPEECH:")]
+        self.assertEqual(len(live_speech), 2)
+        self.assertEqual(len(requests), 2)
+
+    def test_no_new_speech_leaves_candidate_execution_unchanged(self) -> None:
+        voice = FakeVoice()
+        actions = []
+        responses = iter((
+            {"tool_calls": [{"id": "move", "function": {
+                "name": "move_pointer", "arguments": '{"x":12,"y":34}'}}]},
+            {"content": "Done."},
+        ))
+        run_turn([], lambda messages, tools: next(responses),
+                 lambda name, args: (actions.append(name), {"ok": True})[1], voice=voice)
+        self.assertEqual(actions, ["move_pointer"])
+
+    def test_finalized_voice_event_increments_revision_and_is_retrievable(self) -> None:
+        voice = VoiceInput()
+        with patch.object(voice, "_snapshot", return_value=([1, 2], [3, 4])):
+            voice._finalize("  open that one  ")
+            voice._finalize("   ")
+        self.assertEqual(voice.revision, 1)
+        events = voice.events_since(0)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0].text, "open that one")
+        self.assertEqual(events[0].gaze, [1, 2])
+        self.assertEqual(voice.events_since(1), [])
+
+    def test_idle_finalized_speech_is_included_in_first_llm_request(self) -> None:
+        voice = FakeVoice()
+        voice.add("open the calculator")
+        requests = []
+
+        def ask(messages, tools):
+            requests.append(list(messages))
+            return {"content": "Opening it now."}
+
+        run_turn([], ask, lambda name, args: {"ok": True}, voice=voice, speech_cursor=[0])
+        self.assertTrue(any(
+            message["role"] == "user" and "open the calculator" in message.get("content", "")
+            for message in requests[0]
+        ))
 
     def test_timed_scroll_finishes_before_the_next_model_step(self) -> None:
         events = []
@@ -183,6 +320,94 @@ class QwenAgentTests(unittest.TestCase):
         self.assertIn("Alex", messages[1]["content"])
         self.assertEqual(messages[-1]["content"], "Now click it.")
         self.assertTrue(any(message.get("tool_call_id") == "m1" for message in messages))
+
+    def test_chat_supports_local_and_authenticated_model_requests(self) -> None:
+        response = {"choices": [{"message": {"content": "ok"}}]}
+        with patch.object(qwen_agent.urllib.request, "urlopen") as urlopen:
+            urlopen.return_value.__enter__.return_value.read.return_value = json.dumps(response).encode()
+
+            local = qwen_agent.chat([], [], "http://localhost/chat")
+            deepseek = qwen_agent.chat(
+                [], [], "https://api.deepseek.com/chat/completions",
+                api_key="test-token", model="deepseek-flash",
+                extra_fields={"thinking": {"type": "disabled"}},
+            )
+
+        self.assertEqual(local, {"content": "ok"})
+        self.assertEqual(deepseek, {"content": "ok"})
+        local_request = urlopen.call_args_list[0].args[0]
+        deepseek_request = urlopen.call_args_list[1].args[0]
+        self.assertIsNone(local_request.get_header("Authorization"))
+        self.assertEqual(deepseek_request.get_header("Authorization"), "Bearer test-token")
+        self.assertEqual(json.loads(deepseek_request.data)["model"], "deepseek-flash")
+
+    def test_authinfo_password_is_read_from_decrypted_stdout(self) -> None:
+        with patch.object(qwen_agent.subprocess, "run") as run:
+            run.return_value.stdout = (
+                "machine unrelated login user password ignored\n"
+                "machine api.deepseek.com login apikey password sk-test-value\n"
+            )
+            self.assertEqual(qwen_agent.deepseek_api_key(), "sk-test-value")
+        self.assertEqual(run.call_args.args[0][:4], ["gpg", "--quiet", "--batch", "--decrypt"])
+        self.assertTrue(run.call_args.kwargs["capture_output"])
+
+    def test_deepseek_screenshot_keeps_tool_result_and_adds_user_image(self) -> None:
+        requests = []
+        responses = iter((
+            {"tool_calls": [{"id": "screen-1", "function": {
+                "name": "screenshot_gaze", "arguments": "{}"}}]},
+            {"content": "I can see it."},
+        ))
+        history = []
+        answer = run_turn(
+            history,
+            lambda messages, tools: (requests.append(list(messages)), next(responses))[1],
+            lambda name, args: {
+                "ok": True, "image": "c21hbGwgdGVzdCBpbWFnZQ==", "mime_type": "image/png",
+                "width": 480, "height": 320, "mode": "desktop",
+            },
+            deepseek_screenshots=True,
+        )
+        self.assertEqual(answer, "I can see it.")
+        tool_result, screenshot = requests[1][-2:]
+        self.assertEqual(tool_result["role"], "tool")
+        self.assertEqual(tool_result["tool_call_id"], "screen-1")
+        self.assertIn('"ok":true', tool_result["content"])
+        self.assertEqual(screenshot["role"], "user")
+        self.assertEqual(screenshot["content"][0]["text"], "Screenshot returned by screenshot_gaze.")
+        self.assertEqual(screenshot["content"][1]["image_url"]["url"],
+                         "data:image/png;base64,c21hbGwgdGVzdCBpbWFnZQ==")
+
+    def test_deepseek_screenshot_waits_until_all_tool_results_are_appended(self) -> None:
+        requests = []
+        responses = iter((
+            {"role": "assistant", "tool_calls": [
+                {"id": "screen-1", "function": {
+                    "name": "screenshot_pointer", "arguments": "{}"}},
+                {"id": "state-1", "function": {
+                    "name": "desktop_state", "arguments": "{}"}},
+            ]},
+            {"content": "I see the board."},
+        ))
+        run_turn(
+            [],
+            lambda messages, tools: (requests.append(list(messages)), next(responses))[1],
+            lambda name, args: {
+                "ok": True,
+                **({"image": "c21hbGwgdGVzdCBpbWFnZQ==", "mime_type": "image/png"}
+                   if name.startswith("screenshot_") else {}),
+            },
+            deepseek_screenshots=True,
+        )
+        turn = requests[1]
+        self.assertEqual(
+            [message["role"] for message in turn[-5:]],
+            ["assistant", "tool", "assistant", "tool", "user"],
+        )
+        self.assertEqual(
+            [message.get("tool_call_id") for message in turn[-5:-1] if message["role"] == "tool"],
+            ["screen-1", "state-1"],
+        )
 
     def test_screenshot_result_attaches_image_to_tool_feedback(self) -> None:
         requests = []

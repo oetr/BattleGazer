@@ -7,6 +7,9 @@ import argparse
 import base64
 import json
 import os
+import select
+import shlex
+import subprocess
 import sys
 import time
 import urllib.error
@@ -15,6 +18,7 @@ from pathlib import Path
 from typing import Callable
 
 from desktop_control import send_command, socket_path
+from voice_input import SpeechEvent, VoiceInput
 
 SYSTEM_PROMPT = (
     "You are a desktop assistant sharing the user's desktop. Tools let you see what the user sees: "
@@ -36,11 +40,15 @@ SYSTEM_PROMPT = (
     "Do not say you cannot see something before checking the screenshot tools. By checking what the user is "
     "currently gazing at, you know which monitor they are looking at and can always get more information "
     "by looking at its screenshot. Be smart about which monitor to screenshot; you can ask for desktop_state. "
+    "For live speech, use gaze and pointer coordinates attached to that specific utterance when resolving "
+    "references such as this, that, there, or the one I'm looking at; do not substitute the later gaze. "
     "Coordinates use the full virtual desktop. Use press_keys for chords such as Ctrl+C. "
     "Do not claim success unless tool results support it. Keep replies concise."
 )
-MAX_TOOL_CALLS = 20
+MAX_TOOL_CALLS = 100
 SERVER_URL = "http://127.0.0.1:9931/v1/chat/completions"
+DEEPSEEK_SERVER_URL = "https://api.deepseek.com/chat/completions"
+DEEPSEEK_MODEL = "deepseek-flash"
 DEFAULT_COMPACT_WHEN = 42000
 
 
@@ -163,25 +171,61 @@ def overlay_element_count(arguments: dict[str, object]) -> int:
     return len(elements) if isinstance(elements, list) else 0
 
 
+def deepseek_api_key() -> str:
+    authinfo_path = Path.home() / ".authinfo.gpg"
+    try:
+        decrypted = subprocess.run(
+            ["gpg", "--quiet", "--batch", "--decrypt", str(authinfo_path)],
+            check=True, capture_output=True, text=True,
+        ).stdout
+    except (OSError, subprocess.CalledProcessError):
+        raise RuntimeError("Could not decrypt ~/.authinfo.gpg") from None
+
+    try:
+        fields = shlex.split(decrypted, comments=True)
+    except ValueError:
+        fields = []
+    for index, field in enumerate(fields):
+        if field == "machine" and index + 1 < len(fields) and fields[index + 1] == "api.deepseek.com":
+            end = next((position for position in range(index + 2, len(fields))
+                        if fields[position] in ("machine", "default")), len(fields))
+            entry = fields[index + 2:end]
+            for key, value in zip(entry, entry[1:]):
+                if key == "password":
+                    return value
+            break
+    raise RuntimeError("No password for machine api.deepseek.com in ~/.authinfo.gpg")
+
+
 def chat(messages: list[dict[str, object]], tools: list[dict[str, object]],
-         server_url: str = SERVER_URL) -> dict[str, object]:
-    body = json.dumps({
+         server_url: str = SERVER_URL, api_key: str | None = None,
+         model: str | None = None,
+         extra_fields: dict[str, object] | None = None) -> dict[str, object]:
+    request_body: dict[str, object] = {
         "messages": messages,
         "tools": tools,
         "tool_choice": "auto",
         "parallel_tool_calls": False,
         "stream": False,
         "temperature": 0.2,
-    }).encode()
+    }
+    if model is not None:
+        request_body["model"] = model
+    if extra_fields:
+        request_body.update(extra_fields)
+    headers = {"Content-Type": "application/json"}
+    if api_key is not None:
+        headers["Authorization"] = f"Bearer {api_key}"
     request = urllib.request.Request(
-        server_url, data=body, headers={"Content-Type": "application/json"}, method="POST"
+        server_url, data=json.dumps(request_body).encode(), headers=headers, method="POST"
     )
     with urllib.request.urlopen(request, timeout=180) as response:
         payload = json.loads(response.read())
     return payload["choices"][0]["message"]
 
 
-def estimate_tokens(messages: list[dict[str, object]], server_url: str = SERVER_URL) -> int:
+def estimate_tokens(messages: list[dict[str, object]], server_url: str = SERVER_URL,
+                    api_key: str | None = None) -> int:
     def for_count(message: dict[str, object]) -> dict[str, object]:
         content = message.get("content")
         if isinstance(content, list):
@@ -189,13 +233,16 @@ def estimate_tokens(messages: list[dict[str, object]], server_url: str = SERVER_
         return {key: value for key, value in message.items() if key != "content"} | {"content": content}
 
     text = json.dumps([for_count(message) for message in messages], ensure_ascii=False, separators=(",", ":"))
-    request = urllib.request.Request(
-        server_url.removesuffix("/v1/chat/completions") + "/tokenize",
-        data=json.dumps({"content": text}).encode(),
-        headers={"Content-Type": "application/json"}, method="POST",
-    )
-    with urllib.request.urlopen(request, timeout=30) as response:
-        token_count = len(json.loads(response.read())["tokens"])
+    if api_key is not None:
+        token_count = max(1, len(text) // 4)
+    else:
+        request = urllib.request.Request(
+            server_url.removesuffix("/v1/chat/completions") + "/tokenize",
+            data=json.dumps({"content": text}).encode(),
+            headers={"Content-Type": "application/json"}, method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=30) as response:
+            token_count = len(json.loads(response.read())["tokens"])
     image_count = sum(
         1 for message in messages if isinstance(message.get("content"), list)
         for part in message["content"] if part.get("type") == "image_url"
@@ -254,11 +301,15 @@ def compact_history(messages: list[dict[str, object]], ask: Callable[..., dict[s
 
 
 def maybe_compact(messages: list[dict[str, object]], server_url: str,
-                  compact_when: int) -> bool:
+                  compact_when: int, api_key: str | None = None,
+                  model: str | None = None) -> bool:
     return compact_history(
         messages,
-        lambda prompt, tools: chat(prompt, tools, server_url),
-        lambda current: estimate_tokens(current, server_url),
+        lambda prompt, tools: chat(
+            prompt, tools, server_url, api_key, model,
+            {"thinking": {"type": "disabled"}} if api_key is not None else None,
+        ),
+        lambda current: estimate_tokens(current, server_url, api_key),
         compact_when,
     )
 
@@ -321,30 +372,129 @@ def tool_details(name: str, arguments: dict[str, object], result: dict[str, obje
     return ""
 
 
+RECONSIDERATION_INSTRUCTION = (
+    "Reconsider the unexecuted candidate in light of the new LIVE USER SPEECH in the conversation. "
+    "Concurrent speech does not itself cancel work: keep the previous candidate unless the speech "
+    "materially changes it. Praise, commentary, thinking aloud, and unrelated remarks normally leave "
+    "the candidate unchanged. Corrections, constraints, cancellation, changed referents, or additional "
+    "instructions should modify it appropriately. Repeating the exact same tool call is completely valid. "
+    "Speech recognition can be imperfect; do not turn ambiguous mumbling into consequential actions. "
+    "Return the reconsidered response normally, using tool calls for any remaining work. Examples: "
+    "candidate click Save + 'great job' -> keep it; candidate click Save + 'wait, don't save yet' -> "
+    "cancel or change it; candidate click Save + 'and then open Firefox' -> keep Save and incorporate "
+    "the additional instruction; candidate clicks a gaze target + 'no, the one on the left' -> reconsider "
+    "the target using the gaze attached to that utterance."
+)
+
+
+def append_speech_events(messages: list[dict[str, object]], events: list[SpeechEvent]) -> None:
+    for event in events:
+        metadata = []
+        if event.gaze is not None:
+            metadata.append(f"gaze_at_end: {json.dumps(event.gaze)}")
+        if event.pointer is not None:
+            metadata.append(f"pointer_at_end: {json.dumps(event.pointer)}")
+        suffix = "\n" + "\n".join(metadata) if metadata else ""
+        messages.append({
+            "role": "user",
+            "content": f'LIVE USER SPEECH:\n"{event.text}"{suffix}',
+        })
+
+
 def run_turn(messages: list[dict[str, object]],
              ask: Callable[[list[dict[str, object]], list[dict[str, object]]], dict[str, object]] = chat,
              desktop: Callable[[str, dict[str, object]], dict[str, object]] = call_desktop,
              max_calls: int = MAX_TOOL_CALLS,
              before_ask: Callable[[list[dict[str, object]]], None] | None = None,
-             on_thinking: Callable[[str], None] | None = None) -> str:
+             on_thinking: Callable[[str], None] | None = None,
+             deepseek_screenshots: bool = False,
+             voice: VoiceInput | None = None,
+             speech_cursor: list[int] | None = None) -> str:
     calls = 0
     pending_calls: list[dict[str, object]] = []
+    pending_response: dict[str, object] | None = None
+    pending_screenshots: list[dict[str, object]] = []
+
+    if speech_cursor is None:
+        speech_cursor = [0]
+
+    def debug_voice(message: str) -> None:
+        logger = getattr(voice, "debug_log", None) if voice is not None else None
+        if logger is not None:
+            logger(message)
+
+    def collect_speech() -> bool:
+        if voice is None:
+            return False
+        events = voice.events_since(speech_cursor[0])
+        if not events:
+            return False
+        append_speech_events(messages, events)
+        speech_cursor[0] = events[-1].revision
+        debug_voice(
+            f"delivered finalized speech revision {events[0].revision}..{events[-1].revision} "
+            f"({len(events)} utterance(s)) to the agent conversation"
+        )
+        return True
+
+    def flush_screenshots() -> None:
+        if pending_screenshots:
+            messages.extend(pending_screenshots)
+            pending_screenshots.clear()
+
+    def reconsider(candidate: dict[str, object], unexecuted: list[dict[str, object]]) -> dict[str, object]:
+        flush_screenshots()
+        if before_ask is not None:
+            before_ask(messages)
+        collect_speech()
+        candidate_copy = dict(candidate)
+        if unexecuted:
+            candidate_copy["tool_calls"] = unexecuted
+        reconsideration = {
+            "role": "user",
+            "content": (
+                RECONSIDERATION_INSTRUCTION
+                + "\n\nUNEXECUTED CANDIDATE RESPONSE JSON:\n"
+                + json.dumps(candidate_copy, ensure_ascii=False, separators=(",", ":"))
+            ),
+        }
+        response = ask([*messages, reconsideration], TOOLS)
+        debug_voice("sent a speech reconsideration request to the LLM")
+        return response
+
     while True:
-        response: dict[str, object] | None = None
-        if not pending_calls:
+        if pending_response is None:
+            flush_screenshots()
+            collect_speech()
             if before_ask is not None:
                 before_ask(messages)
-            response = ask(messages, TOOLS)
-            pending_calls = list(response.get("tool_calls") or [])
-            if not pending_calls:
-                answer = response.get("content") or ""
-                messages.append(response)
-                return str(answer)
+            collect_speech()
+            debug_voice(f"sending LLM request with {len(messages)} conversation messages")
+            pending_response = ask(messages, TOOLS)
+            pending_calls = list(pending_response.get("tool_calls") or [])
+
+        if collect_speech():
+            pending_response = reconsider(pending_response, pending_calls)
+            pending_calls = list(pending_response.get("tool_calls") or [])
+            continue
+
+        if not pending_calls:
+            if collect_speech():
+                pending_response = reconsider(pending_response, pending_calls)
+                pending_calls = list(pending_response.get("tool_calls") or [])
+                continue
+            answer = pending_response.get("content") or ""
+            messages.append(pending_response)
+            return str(answer)
+
+        if collect_speech():
+            pending_response = reconsider(pending_response, pending_calls)
+            pending_calls = list(pending_response.get("tool_calls") or [])
+            continue
+
         if calls + 1 > max_calls:
             raise RuntimeError(f"Maximum of {max_calls} desktop tool calls reached")
         call = pending_calls.pop(0)
-        if response is not None:
-            messages.append(response)
         function = call.get("function", {})
         name = function.get("name", "")
         call_id = call.get("id", "")
@@ -358,7 +508,12 @@ def run_turn(messages: list[dict[str, object]],
             arguments_valid = True
         except (TypeError, json.JSONDecodeError, ValueError) as exc:
             result = {"ok": False, "error": f"Malformed tool arguments: {exc}"}
-        else:
+        if arguments_valid and collect_speech():
+            pending_response = reconsider(pending_response, [call, *pending_calls])
+            pending_calls = list(pending_response.get("tool_calls") or [])
+            continue
+        messages.append({"role": "assistant", "tool_calls": [call]})
+        if arguments_valid:
             if name == "thinking_about":
                 message = arguments.get("message")
                 if not isinstance(message, str) or not message.strip():
@@ -385,20 +540,32 @@ def run_turn(messages: list[dict[str, object]],
         }
         if result.get("ok") and name.startswith("screenshot_"):
             try:
-                tool_message = image_message(
+                screenshot = image_message(
                     str(result["image"]), str(result.get("mime_type", "image/png")),
                     f"Screenshot captured by {name}, mode={result.get('mode', arguments.get('mode', 'desktop'))} "
                     f"({result.get('width')}x{result.get('height')}).",
                 )
-                tool_message["tool_call_id"] = call_id
-                tool_message["name"] = name
-                tool_message["content"].insert(0, {
-                    "type": "text",
-                    "text": json.dumps({key: value for key, value in result.items() if key != "image"}),
-                })
-            except (OSError, ValueError) as exc:
+                if deepseek_screenshots:
+                    tool_message["content"] = json.dumps(
+                        {key: value for key, value in result.items() if key != "image"},
+                        separators=(",", ":"),
+                    )
+                    screenshot["role"] = "user"
+                    screenshot["content"][0]["text"] = f"Screenshot returned by {name}."
+                    pending_screenshots.append(screenshot)
+                else:
+                    tool_message = screenshot
+                    tool_message["tool_call_id"] = call_id
+                    tool_message["name"] = name
+                    tool_message["content"].insert(0, {
+                        "type": "text",
+                        "text": json.dumps({key: value for key, value in result.items() if key != "image"}),
+                    })
+            except (KeyError, OSError, ValueError) as exc:
                 tool_message["content"] = json.dumps({"ok": False, "error": f"Could not load screenshot: {exc}"})
         messages.append(tool_message)
+        if not pending_calls:
+            pending_response = None
 
 
 def update_status(user: str, agent: str, action: str,
@@ -444,13 +611,29 @@ def short_action(name: str, arguments: dict[str, object]) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--server", default=os.environ.get("LLAMA_SERVER_URL", SERVER_URL))
+    parser.add_argument("--backend", choices=("qwen", "deepseek"), default="qwen")
+    parser.add_argument("--server", default=None, help="override the selected backend's chat-completions URL")
+    parser.add_argument("--model", default=None, help="override the backend's model")
+    parser.add_argument("--voice-debug", action="store_true",
+                        help="show detailed Nemotron, microphone, and transcript diagnostics")
     parser.add_argument("--socket", type=Path, default=socket_path())
     parser.add_argument("--compact-when", type=int, default=DEFAULT_COMPACT_WHEN,
                         help="compact conversation history before this many tokens (default: 42000)")
     args = parser.parse_args()
     if args.compact_when < 1:
         parser.error("--compact-when must be a positive token count")
+    deepseek_screenshots = args.backend == "deepseek"
+    server_url = args.server or (
+        DEEPSEEK_SERVER_URL if deepseek_screenshots
+        else os.environ.get("LLAMA_SERVER_URL", SERVER_URL)
+    )
+    model = args.model or (DEEPSEEK_MODEL if deepseek_screenshots else None)
+    api_key = None
+    if deepseek_screenshots:
+        try:
+            api_key = deepseek_api_key()
+        except RuntimeError as exc:
+            parser.error(str(exc))
     history: list[dict[str, object]] = [{"role": "system", "content": SYSTEM_PROMPT}]
     send = lambda request: send_command(request, args.socket)
     status = {"user": "", "agent": "ready", "action": ""}
@@ -475,34 +658,73 @@ def main() -> None:
             show_status(agent="tool error", action=str(result.get("error", "failed"))[:64])
         return result
 
-    while True:
-        try:
-            user = input("You> ").strip()
-        except EOFError:
-            print()
-            break
-        if not user:
-            continue
-        history.append({"role": "user", "content": user})
-        show_status(user=user, agent="thinking", action="")
-        try:
-            answer = run_turn(
-                history,
-                ask=lambda messages, tools: chat(messages, tools, args.server),
-                desktop=desktop,
-                before_ask=lambda current: maybe_compact(current, args.server, args.compact_when),
-                on_thinking=lambda message: show_status(agent="thinking", action=message),
-            )
-        except RuntimeError as exc:
-            print(f"AI> I stopped this request: {exc}")
-            show_status(agent="stopped", action="tool-call limit")
-            continue
-        except (OSError, urllib.error.URLError, TimeoutError, RuntimeError, ValueError, KeyError) as exc:
-            print(f"AI error: {exc}", file=sys.stderr)
-            show_status(agent="error", action=str(exc)[:72])
-            continue
-        print(f"AI> {answer}")
-        show_status(agent="done", action="")
+    voice = VoiceInput(args.socket, debug=args.voice_debug)
+    speech_cursor = [voice.revision]
+    try:
+        voice.start()
+        print("Nemotron voice listener starting.", file=sys.stderr, flush=True)
+    except RuntimeError as exc:
+        print(f"Voice input unavailable: {exc}", file=sys.stderr)
+        voice = None
+
+    try:
+        while True:
+            print("You> ", end="", flush=True)
+            try:
+                while True:
+                    readable, _, _ = select.select([sys.stdin], [], [], 0.5)
+                    if readable:
+                        line = sys.stdin.readline()
+                        if not line:
+                            print()
+                            return
+                        user = line.strip()
+                        break
+                    if voice is not None and voice.events_since(speech_cursor[0]):
+                        user = ""
+                        break
+            except (EOFError, KeyboardInterrupt):
+                print()
+                return
+            if user:
+                history.append({"role": "user", "content": user})
+            elif voice is None:
+                continue
+            else:
+                speech = voice.events_since(speech_cursor[0])
+                if not speech:
+                    continue
+                print("Voice> " + " ".join(event.text for event in speech), flush=True)
+                show_status(user=" ".join(event.text for event in speech), agent="thinking", action="")
+            try:
+                answer = run_turn(
+                    history,
+                    ask=lambda messages, tools: chat(
+                        messages, tools, server_url, api_key, model,
+                        {"thinking": {"type": "disabled"}} if deepseek_screenshots else None,
+                    ),
+                    desktop=desktop,
+                    before_ask=lambda current: maybe_compact(
+                        current, server_url, args.compact_when, api_key, model,
+                    ),
+                    on_thinking=lambda message: show_status(agent="thinking", action=message),
+                    deepseek_screenshots=deepseek_screenshots,
+                    voice=voice,
+                    speech_cursor=speech_cursor,
+                )
+            except RuntimeError as exc:
+                print(f"AI> I stopped this request: {exc}")
+                show_status(agent="stopped", action="tool-call limit")
+                continue
+            except (OSError, urllib.error.URLError, TimeoutError, RuntimeError, ValueError, KeyError) as exc:
+                print(f"AI error: {exc}", file=sys.stderr)
+                show_status(agent="error", action=str(exc)[:72])
+                continue
+            print(f"AI> {answer}")
+            show_status(agent="done", action="")
+    finally:
+        if voice is not None:
+            voice.stop()
 
 
 if __name__ == "__main__":
