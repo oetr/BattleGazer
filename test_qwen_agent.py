@@ -370,6 +370,7 @@ class QwenAgentTests(unittest.TestCase):
     def test_codex_converts_tool_conversation_to_responses_items(self) -> None:
         converted = qwen_agent.codex_input([
             {"role": "user", "content": "Move the pointer."},
+            {"role": "assistant", "content": "I can help."},
             {"role": "assistant", "tool_calls": [{
                 "id": "move-1", "function": {"name": "move_pointer", "arguments": '{"x":12}'},
             }]},
@@ -377,9 +378,12 @@ class QwenAgentTests(unittest.TestCase):
              "content": '{"ok":true}'},
         ])
         self.assertEqual(converted[0]["role"], "user")
-        self.assertEqual([item.get("type") for item in converted[1:]], ["function_call", "function_call_output"])
-        self.assertEqual(converted[1]["call_id"], converted[2]["call_id"])
-        self.assertEqual(converted[2]["output"], '{"ok":true}')
+        self.assertEqual(converted[1], {
+            "role": "assistant", "content": [{"type": "output_text", "text": "I can help."}],
+        })
+        self.assertEqual([item.get("type") for item in converted[2:]], ["function_call", "function_call_output"])
+        self.assertEqual(converted[2]["call_id"], converted[3]["call_id"])
+        self.assertEqual(converted[3]["output"], '{"ok":true}')
 
     def test_codex_stream_becomes_battle_gazer_assistant_message(self) -> None:
         events = [
@@ -390,11 +394,25 @@ class QwenAgentTests(unittest.TestCase):
             'data: {"type":"response.completed","response":{"output":[{"type":"function_call","call_id":"screen-1","name":"screenshot_gaze","arguments":"{}"}]}}',
         ]
         response = qwen_agent.parse_codex_events(events)
+        self.assertEqual(response["role"], "assistant")
         self.assertEqual(response["content"], "Checking.")
         self.assertEqual(response["tool_calls"], [{
             "id": "screen-1", "type": "function",
             "function": {"name": "screenshot_gaze", "arguments": "{}"},
         }])
+
+    def test_codex_text_reply_can_be_replayed_as_a_later_turn(self) -> None:
+        first = qwen_agent.parse_codex_events([
+            'data: {"type":"response.output_text.delta","delta":"Hello."}',
+            'data: {"type":"response.done","response":{}}',
+        ])
+        replayed = qwen_agent.codex_input([
+            {"role": "user", "content": "Hi."}, first,
+            {"role": "user", "content": "What did you say?"},
+        ])
+        self.assertEqual(replayed[1], {
+            "role": "assistant", "content": [{"type": "output_text", "text": "Hello."}],
+        })
 
     def test_codex_screenshot_stays_in_function_call_output(self) -> None:
         converted = qwen_agent.codex_input([{

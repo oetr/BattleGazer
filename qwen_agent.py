@@ -380,7 +380,7 @@ def parse_codex_events(lines: object) -> dict[str, object]:
         "id": call["call_id"], "type": "function",
         "function": {"name": call["name"], "arguments": call.get("arguments") or "{}"},
     } for call in calls.values() if call.get("call_id") and call.get("name")]
-    result: dict[str, object] = {"content": content}
+    result: dict[str, object] = {"role": "assistant", "content": content}
     if tool_calls:
         result["tool_calls"] = tool_calls
     return result
@@ -403,8 +403,17 @@ def codex_chat(messages: list[dict[str, object]], tools: list[dict[str, object]]
     request = urllib.request.Request(
         CODEX_SERVER_URL, data=json.dumps(body).encode(), headers=headers, method="POST",
     )
-    with urllib.request.urlopen(request, timeout=180) as response:
-        return parse_codex_events(response)
+    try:
+        with urllib.request.urlopen(request, timeout=180) as response:
+            try:
+                return parse_codex_events(response)
+            except RuntimeError as exc:
+                raise urllib.error.URLError(str(exc)) from exc
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace").strip()
+        raise urllib.error.URLError(
+            f"Codex request failed (HTTP {exc.code}): {detail or exc.reason}"
+        ) from exc
 
 
 def estimate_tokens(messages: list[dict[str, object]], server_url: str = SERVER_URL,
