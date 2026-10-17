@@ -11,6 +11,7 @@ import sys
 import threading
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlencode, urlsplit, urlunsplit
 
 from desktop_control import send_command
 
@@ -29,19 +30,27 @@ class VoiceInput:
     def __init__(self, socket: Path | None = None, url: str | None = None) -> None:
         self.socket = socket
         self.url = url or os.environ.get("BATTLEGAZER_NEMOTRON_URL", DEFAULT_ASR_URL)
+        api_key = os.environ.get("NEMO_SPEECH_API_KEY")
+        if api_key:
+            parts = urlsplit(self.url)
+            query = f"{parts.query}&{urlencode({'api_key': api_key})}" if parts.query else urlencode({"api_key": api_key})
+            self.url = urlunsplit((parts.scheme, parts.netloc, parts.path, query, parts.fragment))
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._events: list[SpeechEvent] = []
+        self._revision = 0
         self._thread: threading.Thread | None = None
 
     @property
     def revision(self) -> int:
         with self._lock:
-            return self._events[-1].revision if self._events else 0
+            return self._revision
 
     def events_since(self, revision: int) -> list[SpeechEvent]:
         with self._lock:
-            return [event for event in self._events if event.revision > revision]
+            events = [event for event in self._events if event.revision > revision]
+            self._events = events
+            return list(events)
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -79,7 +88,8 @@ class VoiceInput:
             return
         gaze, pointer = self._snapshot()
         with self._lock:
-            self._events.append(SpeechEvent(len(self._events) + 1, text.strip(), gaze, pointer))
+            self._revision += 1
+            self._events.append(SpeechEvent(self._revision, text.strip(), gaze, pointer))
 
     def _listen(self) -> None:
         import websocket
@@ -101,9 +111,9 @@ class VoiceInput:
                 event = json.loads(payload)
                 event_type = event.get("type")
                 if event_type == "session.created":
-                    connection.send(json.dumps({
-                        "type": "session.update", "session": {"sample_rate": 16000},
-                    }))
+                    connection.send(json.dumps({"type": "session.update", "session": {
+                        "sample_rate": 16000, "automatic_punctuation": True,
+                    }}))
                 elif event_type == "session.updated" and recorder is None:
                     command = ["parec", "--raw", "--format=s16le", "--channels=1", "--rate=16000"]
                     device = os.environ.get("BATTLEGAZER_AUDIO_DEVICE")
@@ -145,6 +155,10 @@ class VoiceInput:
             while not self._stop.is_set():
                 chunk = recorder.stdout.read(3200)
                 if not chunk:
+                    if not self._stop.is_set():
+                        code = recorder.poll()
+                        print(f"Voice microphone stopped (exit status {code}).", file=sys.stderr, flush=True)
+                        self._stop.set()
                     break
                 connection.send(chunk, opcode=websocket.ABNF.OPCODE_BINARY)
         except Exception as exc:
