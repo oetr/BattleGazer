@@ -500,12 +500,16 @@ def maybe_compact(messages: list[dict[str, object]], server_url: str,
 def maybe_compact_codex(messages: list[dict[str, object]], compact_when: int,
                        model: str) -> bool:
     def token_count(current: list[dict[str, object]]) -> int:
-        text = json.dumps(current, ensure_ascii=False, separators=(",", ":"))
-        images = sum(
-            part.get("type") == "image_url"
-            for message in current if isinstance(message.get("content"), list)
-            for part in message["content"]
-        )
+        normalized = []
+        images = 0
+        for message in current:
+            content = message.get("content")
+            if isinstance(content, list):
+                images += sum(part.get("type") == "image_url" for part in content)
+                content = " ".join(str(part.get("text", "[image]")) for part in content)
+            normalized.append({key: value for key, value in message.items() if key != "content"} |
+                              {"content": content})
+        text = json.dumps(normalized, ensure_ascii=False, separators=(",", ":"))
         return max(1, len(text) // 4) + images * 2048
 
     return compact_history(
