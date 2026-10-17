@@ -11,8 +11,10 @@ import select
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Callable
@@ -49,6 +51,10 @@ MAX_TOOL_CALLS = 100
 SERVER_URL = "http://127.0.0.1:9931/v1/chat/completions"
 DEEPSEEK_SERVER_URL = "https://api.deepseek.com/chat/completions"
 DEEPSEEK_MODEL = "deepseek-flash"
+CODEX_SERVER_URL = "https://chatgpt.com/backend-api/codex/responses"
+CODEX_REFRESH_URL = "https://auth.openai.com/oauth/token"
+CODEX_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
+CODEX_MODEL = "gpt-5.6-luna"
 DEFAULT_COMPACT_WHEN = 42000
 
 
@@ -197,6 +203,48 @@ def deepseek_api_key() -> str:
     raise RuntimeError("No password for machine api.deepseek.com in ~/.authinfo.gpg")
 
 
+def codex_auth(auth_path: str | Path | None = None) -> dict[str, object]:
+    path = Path(auth_path) if auth_path is not None else Path.home() / ".local/share/opencode/auth.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    entry = data.get("openai")
+    if (not isinstance(entry, dict) or entry.get("type") != "oauth"
+            or not isinstance(entry.get("access"), str)
+            or not isinstance(entry.get("refresh"), str)
+            or not isinstance(entry.get("expires"), (int, float))):
+        raise RuntimeError("OpenCode has no valid ChatGPT OAuth credentials for openai")
+    if entry["expires"] > time.time() * 1000 + 30_000:
+        return entry
+
+    body = urllib.parse.urlencode({
+        "grant_type": "refresh_token",
+        "refresh_token": entry["refresh"],
+        "client_id": CODEX_CLIENT_ID,
+    }).encode()
+    request = urllib.request.Request(
+        CODEX_REFRESH_URL, data=body,
+        headers={"Content-Type": "application/x-www-form-urlencoded"}, method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=30) as response:
+        refreshed = json.loads(response.read())
+    access, refresh, expires_in = (
+        refreshed.get("access_token"), refreshed.get("refresh_token"), refreshed.get("expires_in")
+    )
+    if not isinstance(access, str) or not isinstance(refresh, str) or not isinstance(expires_in, (int, float)):
+        raise RuntimeError("OpenAI token refresh response is incomplete")
+
+    entry.update(access=access, refresh=refresh,
+                 expires=time.time() * 1000 + expires_in * 1000)
+    if isinstance(refreshed.get("accountId"), str):
+        entry["accountId"] = refreshed["accountId"]
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as temporary:
+        json.dump(data, temporary, indent=2)
+        temporary.write("\n")
+        temporary_path = Path(temporary.name)
+    os.chmod(temporary_path, 0o600)
+    os.replace(temporary_path, path)
+    return entry
+
+
 def chat(messages: list[dict[str, object]], tools: list[dict[str, object]],
          server_url: str = SERVER_URL, api_key: str | None = None,
          model: str | None = None,
@@ -222,6 +270,141 @@ def chat(messages: list[dict[str, object]], tools: list[dict[str, object]],
     with urllib.request.urlopen(request, timeout=180) as response:
         payload = json.loads(response.read())
     return payload["choices"][0]["message"]
+
+
+def codex_input(messages: list[dict[str, object]]) -> list[dict[str, object]]:
+    items = []
+    for message in messages:
+        role = message.get("role")
+        if role == "tool":
+            content = message.get("content", "")
+            if isinstance(content, list):
+                output = []
+                for part in content:
+                    if part.get("type") == "image_url":
+                        output.append({"type": "input_image", "image_url": part["image_url"]["url"]})
+                    elif part.get("text"):
+                        output.append({"type": "input_text", "text": part["text"]})
+            else:
+                output = content
+            items.append({"type": "function_call_output", "call_id": message["tool_call_id"], "output": output})
+            continue
+
+        content = message.get("content")
+        calls = message.get("tool_calls") or []
+        if content:
+            if role == "system" and isinstance(content, str):
+                converted_content = content
+            elif isinstance(content, list):
+                converted_content = [
+                    ({"type": "input_image", "image_url": part["image_url"]["url"]}
+                     if part.get("type") == "image_url" else
+                     {"type": "output_text" if role == "assistant" else "input_text",
+                      "text": part.get("text", "")})
+                    for part in content
+                ]
+            else:
+                converted_content = [{
+                    "type": "output_text" if role == "assistant" else "input_text",
+                    "text": content,
+                }]
+            items.append({"role": role, "content": converted_content})
+        for call in calls:
+            function = call.get("function", {})
+            arguments = function.get("arguments") or "{}"
+            if not isinstance(arguments, str):
+                arguments = json.dumps(arguments, separators=(",", ":"))
+            items.append({
+                "type": "function_call", "call_id": call.get("id"),
+                "name": function.get("name"), "arguments": arguments,
+            })
+    return items
+
+
+def codex_tools(tools: list[dict[str, object]]) -> list[dict[str, object]]:
+    converted = []
+    for definition in tools:
+        function = definition.get("function", {})
+        converted.append({
+            "type": "function", "name": function["name"],
+            "description": function["description"], "parameters": function["parameters"],
+        })
+    return converted
+
+
+def parse_codex_events(lines: object) -> dict[str, object]:
+    content = ""
+    calls: dict[object, dict[str, object]] = {}
+
+    def record_call(index: object, item: dict[str, object]) -> None:
+        if item.get("type") != "function_call":
+            return
+        call = calls.setdefault(index, {})
+        for key in ("call_id", "name", "arguments"):
+            value = item.get(key)
+            if value is not None and (key != "arguments" or value or not call.get(key)):
+                call[key] = value
+
+    for raw_line in lines:
+        line = raw_line.decode("utf-8") if isinstance(raw_line, bytes) else raw_line
+        if not line.startswith("data:"):
+            continue
+        data = line[5:].strip()
+        if not data or data == "[DONE]":
+            continue
+        event = json.loads(data)
+        event_type = event.get("type")
+        if event_type in ("error", "response.failed"):
+            error = event.get("error") or event.get("response", {}).get("error") or {}
+            raise RuntimeError(str(error.get("message") or error.get("code") or "Codex request failed"))
+        if event_type == "response.output_text.delta":
+            content += event.get("delta", "")
+        elif event_type in ("response.output_item.added", "response.output_item.done"):
+            record_call(event.get("output_index", event.get("item", {}).get("call_id")), event.get("item", {}))
+        elif event_type in ("response.function_call_arguments.delta", "response.function_call_arguments.done"):
+            index = event.get("output_index", event.get("call_id"))
+            call = calls.setdefault(index, {})
+            if event_type.endswith(".delta"):
+                call["arguments"] = str(call.get("arguments", "")) + event.get("delta", "")
+            else:
+                call["arguments"] = event.get("arguments", call.get("arguments", "{}"))
+        elif event_type in ("response.completed", "response.done"):
+            response = event.get("response", {})
+            for index, item in enumerate(response.get("output", [])):
+                if item.get("type") == "message" and not content:
+                    content = "".join(part.get("text", "") for part in item.get("content", [])
+                                       if part.get("type") == "output_text")
+                record_call(index, item)
+
+    tool_calls = [{
+        "id": call["call_id"], "type": "function",
+        "function": {"name": call["name"], "arguments": call.get("arguments") or "{}"},
+    } for call in calls.values() if call.get("call_id") and call.get("name")]
+    result: dict[str, object] = {"content": content}
+    if tool_calls:
+        result["tool_calls"] = tool_calls
+    return result
+
+
+def codex_chat(messages: list[dict[str, object]], tools: list[dict[str, object]],
+               model: str = CODEX_MODEL) -> dict[str, object]:
+    auth = codex_auth()
+    body = {
+        "model": model, "input": codex_input(messages), "tools": codex_tools(tools),
+        "tool_choice": "auto", "stream": True, "store": False,
+    }
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {auth['access']}",
+        "originator": "opencode",
+    }
+    if auth.get("accountId"):
+        headers["ChatGPT-Account-Id"] = str(auth["accountId"])
+    request = urllib.request.Request(
+        CODEX_SERVER_URL, data=json.dumps(body).encode(), headers=headers, method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=180) as response:
+        return parse_codex_events(response)
 
 
 def estimate_tokens(messages: list[dict[str, object]], server_url: str = SERVER_URL,
@@ -311,6 +494,23 @@ def maybe_compact(messages: list[dict[str, object]], server_url: str,
         ),
         lambda current: estimate_tokens(current, server_url, api_key),
         compact_when,
+    )
+
+
+def maybe_compact_codex(messages: list[dict[str, object]], compact_when: int,
+                       model: str) -> bool:
+    def token_count(current: list[dict[str, object]]) -> int:
+        text = json.dumps(current, ensure_ascii=False, separators=(",", ":"))
+        images = sum(
+            part.get("type") == "image_url"
+            for message in current if isinstance(message.get("content"), list)
+            for part in message["content"]
+        )
+        return max(1, len(text) // 4) + images * 2048
+
+    return compact_history(
+        messages, lambda prompt, tools: codex_chat(prompt, tools, model),
+        token_count, compact_when,
     )
 
 
@@ -677,7 +877,7 @@ def short_action(name: str, arguments: dict[str, object]) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--backend", choices=("qwen", "deepseek"), default="qwen")
+    parser.add_argument("--backend", choices=("qwen", "deepseek", "codex"), default="qwen")
     parser.add_argument("--server", default=None, help="override the selected backend's chat-completions URL")
     parser.add_argument("--model", default=None, help="override the backend's model")
     parser.add_argument("--voice-debug", action="store_true",
@@ -689,11 +889,14 @@ def main() -> None:
     if args.compact_when < 1:
         parser.error("--compact-when must be a positive token count")
     deepseek_screenshots = args.backend == "deepseek"
+    codex_backend = args.backend == "codex"
     server_url = args.server or (
         DEEPSEEK_SERVER_URL if deepseek_screenshots
         else os.environ.get("LLAMA_SERVER_URL", SERVER_URL)
     )
-    model = args.model or (DEEPSEEK_MODEL if deepseek_screenshots else None)
+    model = args.model or (
+        DEEPSEEK_MODEL if deepseek_screenshots else CODEX_MODEL if codex_backend else None
+    )
     api_key = None
     if deepseek_screenshots:
         try:
@@ -764,14 +967,18 @@ def main() -> None:
             try:
                 answer = run_turn(
                     history,
-                    ask=lambda messages, tools: chat(
+                    ask=(lambda messages, tools: codex_chat(messages, tools, model))
+                    if codex_backend else
+                    (lambda messages, tools: chat(
                         messages, tools, server_url, api_key, model,
                         {"thinking": {"type": "disabled"}} if deepseek_screenshots else None,
-                    ),
+                    )),
                     desktop=desktop,
-                    before_ask=lambda current: maybe_compact(
+                    before_ask=(lambda current: maybe_compact_codex(
+                        current, args.compact_when, model,
+                    )) if codex_backend else (lambda current: maybe_compact(
                         current, server_url, args.compact_when, api_key, model,
-                    ),
+                    )),
                     on_thinking=lambda message: show_status(agent="thinking", action=message),
                     deepseek_screenshots=deepseek_screenshots,
                     voice=voice,
