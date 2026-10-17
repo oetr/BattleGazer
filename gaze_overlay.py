@@ -678,10 +678,10 @@ class GazeOverlay(QWidget):
                 center_x, center_y = round(gx - sx), round(gy - sy)
                 left = min(max(center_x - SCREENSHOT_WIDTH // 2, 0), sw - SCREENSHOT_WIDTH)
                 top = min(max(center_y - SCREENSHOT_HEIGHT // 2, 0), sh - SCREENSHOT_HEIGHT)
-                painter.setPen(QPen(QColor(96, 220, 255, 30), 2))
+                painter.setPen(QPen(QColor(96, 220, 255, 50), 2))
                 painter.setBrush(Qt.BrushStyle.NoBrush)
                 painter.drawRect(left, top, SCREENSHOT_WIDTH, SCREENSHOT_HEIGHT)
-                painter.setPen(QPen(QColor(96, 220, 255, 30), 1))
+                painter.setPen(QPen(QColor(96, 220, 255, 50), 1))
                 painter.drawRect(left, top, SCREENSHOT_WIDTH, SCREENSHOT_HEIGHT)
         if self.flash_rect is not None and time.monotonic() < self.flash_until:
             painter.setPen(Qt.PenStyle.NoPen)
@@ -790,6 +790,13 @@ class OverlayApplication:
         self.filtered_point: tuple[float, float] | None = None
         self.last_prediction_log = 0.0
         cameras = discover_cameras()
+        extra_cameras = sorted(set(cameras) - set(self.camera_ids))
+        if extra_cameras:
+            print(
+                f"Ignoring cameras not listed in checkpoint (they will not be opened): {extra_cameras}",
+                flush=True,
+            )
+        cameras = {serial: device for serial, device in cameras.items() if serial in self.camera_ids}
         if set(cameras) != set(self.camera_ids):
             raise RuntimeError(
                 f"C920 camera IDs do not match checkpoint. Expected {self.camera_ids}; "
