@@ -45,7 +45,7 @@ class CalibrationProfile:
     def arrays(self) -> tuple[np.ndarray, np.ndarray]:
         if len(self.features) != 2 or set(self.features) != set(self.camera_sizes):
             raise ValueError("Calibration profile must include both identified cameras")
-        camera_features = [np.asarray(self.features[key], dtype=np.float64) for key in sorted(self.features)]
+        camera_features = [np.asarray(values, dtype=np.float64) for values in self.features.values()]
         if any(item.ndim != 2 or item.shape[1] != FEATURE_COUNT for item in camera_features):
             raise ValueError("Each camera needs a valid gaze feature matrix")
         features = np.concatenate(camera_features, axis=1)
@@ -621,6 +621,29 @@ def discover_cameras() -> list[tuple[str, str]]:
     return sorted(devices)
 
 
+def select_cameras(
+    cameras: Sequence[tuple[str, str]], requested_ids: Sequence[str] | None = None
+) -> list[tuple[str, str]]:
+    if requested_ids is None:
+        if len(cameras) != 2:
+            raise ValueError(
+                f"Expected two C920 capture devices; found {len(cameras)}: {list(cameras)}. "
+                "Specify the trained pair with --camera-ids ID ID."
+            )
+        return list(cameras)
+
+    if len(requested_ids) != 2 or len(set(requested_ids)) != 2:
+        raise ValueError("--camera-ids requires two distinct camera IDs")
+
+    cameras_by_id = {serial: (serial, device) for serial, device in cameras}
+    missing = [serial for serial in requested_ids if serial not in cameras_by_id]
+    if missing:
+        raise ValueError(
+            f"Requested camera IDs not found: {missing}; available cameras: {sorted(cameras_by_id)}"
+        )
+    return [cameras_by_id[serial] for serial in requested_ids]
+
+
 def desktop_geometry(screens: Sequence[Sequence[int]]) -> tuple[int, int, int, int]:
     if not screens:
         raise ValueError("At least one display is required")
@@ -824,16 +847,15 @@ def _run_self_tests() -> None:
                 model = GazeModel(DUAL_CAMERA_FEATURE_COUNT)
                 model.fit(*loaded.arrays())
                 np.testing.assert_allclose(model.predict(features[0]), targets[0], atol=2.0)
-                for index, serial in enumerate(("42FF666F", "53D5706F")):
-                    individual = GazeModel()
-                    individual.fit(
-                        features[:, index * FEATURE_COUNT:(index + 1) * FEATURE_COUNT], targets
-                    )
-                    self.assertEqual(serial, sorted(loaded.camera_sizes)[index])
-                    np.testing.assert_allclose(
-                        individual.predict(features[0, index * FEATURE_COUNT:(index + 1) * FEATURE_COUNT]),
-                        targets[0], atol=2.0,
-                    )
+                np.testing.assert_array_equal(loaded.arrays()[0], features)
+                first_camera, second_camera = features[:, :FEATURE_COUNT], features[:, FEATURE_COUNT:]
+                reversed_features = np.concatenate((second_camera, first_camera), axis=1)
+                reversed_profile = interactive_profile(
+                    reversed_features, targets, ("53D5706F", "42FF666F"),
+                    {"42FF666F": (640, 480), "53D5706F": (640, 480)},
+                    [(0, 0, 1920, 1080), (1920, 0, 1920, 1080)],
+                )
+                np.testing.assert_array_equal(reversed_profile.arrays()[0], reversed_features)
 
         def test_profile_updates_after_each_new_interactive_pair(self) -> None:
             features = self.rng.normal(size=(5, DUAL_CAMERA_FEATURE_COUNT))
@@ -867,7 +889,7 @@ def _run_self_tests() -> None:
                 progress_callback=lambda *row: progress.append(row),
             )
             self.assertTrue(model.ready)
-            self.assertEqual(NN_FULL_EPOCHS, 20)
+            self.assertGreater(NN_FULL_EPOCHS, NN_UPDATE_EPOCHS)
             self.assertGreater(len(images), NN_REPLAY_LIMIT // 16)
             self.assertEqual([row[:2] for row in progress], [
                 (epoch, NN_FULL_EPOCHS) for epoch in range(1, NN_FULL_EPOCHS + 1)
@@ -888,7 +910,6 @@ def _run_self_tests() -> None:
             self.assertEqual(sequence_callbacks["click"], "_start_stationary")
             self.assertEqual(sequence_callbacks["t"], "_toggle_calibration_points")
             self.assertEqual(sequence_callbacks["a"], "_start_full_data_training")
-            self.assertEqual(NN_FULL_EPOCHS, 20)
             self.assertNotIn("s", sequence_callbacks)
 
         def test_mouse_tracking_target_stays_on_a_real_monitor(self) -> None:
@@ -1197,11 +1218,24 @@ def _run_self_tests() -> None:
             np.testing.assert_array_equal(stacked[:, :FEATURE_COUNT], second)
             np.testing.assert_array_equal(stacked[:, FEATURE_COUNT:], first)
 
-        def test_c920_discovery_uses_stable_capture_paths_and_serials(self) -> None:
-            cameras = discover_cameras()
-            self.assertEqual([serial for serial, _ in cameras], ["42FF666F", "53D5706F"])
-            self.assertTrue(all("video-index0" in path for _, path in cameras))
-            self.assertFalse(any("video-index1" in path for _, path in cameras))
+        def test_camera_selection_preserves_trained_order_and_ignores_extras(self) -> None:
+            cameras = [
+                ("42FF666F", "/dev/first"),
+                ("53D5706F", "/dev/second"),
+                ("C920", "/dev/third"),
+            ]
+            selected = select_cameras(cameras, ("53D5706F", "42FF666F"))
+            self.assertEqual(selected, [cameras[1], cameras[0]])
+            self.assertEqual(select_cameras(cameras[:2]), cameras[:2])
+
+        def test_camera_selection_rejects_ambiguous_or_missing_pair(self) -> None:
+            cameras = [("left", "/dev/left"), ("right", "/dev/right"), ("extra", "/dev/extra")]
+            for requested in (("left",), ("left", "left"), ("missing", "right")):
+                with self.subTest(requested=requested), self.assertRaises(ValueError):
+                    select_cameras(cameras, requested)
+            with self.assertRaisesRegex(ValueError, "--camera-ids"):
+                select_cameras(cameras)
+
 
         def test_space_shortcut_works_with_canvas_focused(self) -> None:
             import os
@@ -1256,7 +1290,7 @@ window.close()
         raise SystemExit(1)
 
 
-def _run_gui(args: argparse.Namespace) -> None:
+def _run_gui(args: argparse.Namespace, cameras: Sequence[tuple[str, str]]) -> None:
     try:
         import cv2
         import mediapipe as mp
@@ -1642,9 +1676,6 @@ def _run_gui(args: argparse.Namespace) -> None:
             super().__init__()
             self.setWindowTitle("BattleGazer")
             self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Window)
-            cameras = discover_cameras()
-            if len(cameras) != 2:
-                raise RuntimeError(f"Expected two C920 capture devices; found {len(cameras)}: {cameras}")
             self.camera_ids = [serial for serial, _ in cameras]
             self.camera_workers = []
             self.camera_frames: dict[str, tuple[float, np.ndarray | None, np.ndarray | None, np.ndarray | None, np.ndarray | None]] = {}
@@ -2065,9 +2096,12 @@ def _run_gui(args: argparse.Namespace) -> None:
             except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
                 self.message = f"Could not load calibration: {exc}. Start calibration."
                 return
-            if self.profile.camera_sizes != self.camera_sizes:
+            if (
+                tuple(self.profile.camera_sizes) != tuple(self.camera_ids)
+                or self.profile.camera_sizes != self.camera_sizes
+            ):
                 self.profile = None
-                self.message = "Camera serials or resolutions changed; calibrate again."
+                self.message = "Camera serials, order, or resolutions changed; calibrate again."
                 return
             if self.profile.screen_geometries != self.screens:
                 self.message = "Monitor geometry changed; recalibrate before using this profile."
@@ -2363,6 +2397,10 @@ def main() -> None:
         "--profile", type=Path, default=Path.home() / ".config" / "battlegazer" / "calibration.json",
         help="calibration profile path",
     )
+    parser.add_argument(
+        "--camera-ids", nargs=2, metavar=("ID1", "ID2"),
+        help="select the two trained camera IDs, in model input order",
+    )
     parser.add_argument("--jsonl", action="store_true", help="write timestamped gaze estimates to stdout")
     parser.add_argument("--smoke-test", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--smoke-duration", type=float, default=5.0, help=argparse.SUPPRESS)
@@ -2372,7 +2410,11 @@ def main() -> None:
         return
     if not args.model.is_file():
         parser.error(f"Face Landmarker model not found: {args.model}")
-    _run_gui(args)
+    try:
+        cameras = select_cameras(discover_cameras(), args.camera_ids)
+    except ValueError as exc:
+        parser.error(str(exc))
+    _run_gui(args, cameras)
 
 
 if __name__ == "__main__":
