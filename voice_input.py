@@ -26,8 +26,8 @@ VOICE_SILENCE_BYTES = 16000 * 2 * 12 // 10
 class SpeechEvent:
     revision: int
     text: str
-    gaze: list[float] | None = None
-    pointer: list[float] | None = None
+    gaze: dict[str, int] | None = None
+    pointer: dict[str, int] | None = None
 
 
 class VoiceInput:
@@ -108,16 +108,16 @@ class VoiceInput:
                 self._log("warning: worker thread did not exit within 5 seconds")
             self._thread = None
 
-    def _snapshot(self) -> tuple[list[float] | None, list[float] | None]:
+    def _snapshot(self) -> tuple[dict[str, int] | None, dict[str, int] | None]:
         try:
             state = send_command({"command": "state"}, self.socket)
         except (OSError, RuntimeError, ValueError) as exc:
             self._log(f"desktop state snapshot unavailable: {exc}", always=True)
             return None, None
         gaze = state.get("gaze")
-        pointer = state.get("mouse", state.get("pointer"))
-        gaze = gaze if isinstance(gaze, list) and len(gaze) == 2 else None
-        pointer = pointer if isinstance(pointer, list) and len(pointer) == 2 else None
+        pointer = state.get("mouse")
+        gaze = gaze if isinstance(gaze, dict) and {"monitor", "x", "y"} <= gaze.keys() else None
+        pointer = pointer if isinstance(pointer, dict) and {"monitor", "x", "y"} <= pointer.keys() else None
         self._log(f"utterance-end desktop snapshot: gaze={gaze}, pointer={pointer}")
         return gaze, pointer
 

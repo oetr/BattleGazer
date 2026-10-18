@@ -54,11 +54,16 @@ def main() -> None:
     pointer.add_argument("--mode", choices=("desktop", "overlays", "combined"), default="desktop")
     monitor = add_command("screenshot-monitor")
     monitor.add_argument("monitor", type=int)
+    monitor.add_argument("--x", type=int)
+    monitor.add_argument("--y", type=int)
+    monitor.add_argument("--width", type=int)
+    monitor.add_argument("--height", type=int)
     monitor.add_argument("--mode", choices=("desktop", "overlays", "combined"), default="desktop")
     move = add_command("move")
+    move.add_argument("monitor", type=int)
     move.add_argument("x", type=float)
     move.add_argument("y", type=float)
-    relative = add_command("move-relative")
+    relative = add_command("move-delta")
     relative.add_argument("dx", type=float)
     relative.add_argument("dy", type=float)
     click = add_command("click")
@@ -81,11 +86,15 @@ def main() -> None:
     request: dict[str, object] = {"command": args.command.replace("-", "_")}
     if args.command == "screenshot-monitor":
         request.update(monitor=args.monitor, mode=args.mode)
+        for name in ("x", "y", "width", "height"):
+            value = getattr(args, name)
+            if value is not None:
+                request[name] = value
     elif args.command in ("screenshot-gaze", "screenshot-pointer"):
         request["mode"] = args.mode
     elif args.command == "move":
-        request.update(x=args.x, y=args.y)
-    elif args.command == "move-relative":
+        request.update(monitor=args.monitor, x=args.x, y=args.y)
+    elif args.command == "move-delta":
         request.update(dx=args.dx, dy=args.dy)
     elif args.command == "click":
         request.update(button=args.button, count=args.count)

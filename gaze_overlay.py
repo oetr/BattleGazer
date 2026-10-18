@@ -76,13 +76,43 @@ def screenshot_crop(center: Sequence[float], bounds: Sequence[int]) -> tuple[int
     return left, top, SCREENSHOT_WIDTH, SCREENSHOT_HEIGHT
 
 
+def monitor_local_to_global(screen_geometries: Sequence[Sequence[int]], monitor: object,
+                            x: object, y: object, *, allow_outside: bool = False) -> tuple[int, int]:
+    if isinstance(monitor, bool) or not isinstance(monitor, int) or not 0 <= monitor < len(screen_geometries):
+        raise ValueError("monitor must be a valid zero-based index")
+    sx, sy, width, height = map(int, screen_geometries[monitor])
+    values = []
+    for value, name, limit in ((x, "x", width), (y, "y", height)):
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not np.isfinite(value):
+            raise ValueError(f"{name} must be a finite number")
+        if not allow_outside and not 0 <= value < limit:
+            raise ValueError(f"{name} coordinate {value} is outside monitor {monitor}")
+        values.append(round(value) if allow_outside else min(round(value), limit - 1))
+    local_x, local_y = values
+    return sx + local_x, sy + local_y
+
+
+def global_to_monitor_local(screen_geometries: Sequence[Sequence[int]], x: object,
+                            y: object) -> dict[str, int] | None:
+    if (isinstance(x, bool) or not isinstance(x, (int, float)) or not np.isfinite(x)
+            or isinstance(y, bool) or not isinstance(y, (int, float)) or not np.isfinite(y)):
+        return None
+    for monitor, (sx, sy, width, height) in enumerate(screen_geometries):
+        if sx <= x < sx + width and sy <= y < sy + height:
+            local_x = min(round(x - sx), width - 1)
+            local_y = min(round(y - sy), height - 1)
+            return {"monitor": monitor, "x": local_x, "y": local_y}
+    return None
+
+
 def overlay_local_rect(rect: Sequence[int], desktop_bounds: Sequence[int]) -> tuple[int, int, int, int]:
     x, y, width, height = map(int, rect)
     origin_x, origin_y = map(int, desktop_bounds[:2])
     return x - origin_x, y - origin_y, width, height
 
 
-def paint_annotation(canvas: QImage, desktop_bounds: Sequence[int], request: object) -> None:
+def paint_annotation(canvas: QImage, desktop_bounds: Sequence[int], request: object,
+                     clip_rect: Sequence[int] | None = None) -> None:
     if not isinstance(request, dict):
         raise ValueError("Drawing request must be an object")
     elements = request.get("elements")
@@ -142,6 +172,8 @@ def paint_annotation(canvas: QImage, desktop_bounds: Sequence[int], request: obj
 
     painter = QPainter(canvas)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    if clip_rect is not None:
+        painter.setClipRect(*map(int, clip_rect))
     try:
         for element in validated:
             kind = element["type"]
@@ -211,16 +243,18 @@ class DesktopController:
                 )}
             if command == "screenshot_monitor":
                 return {"ok": True, **self.desktop.capture_monitor(
-                    request.get("monitor"), request.get("mode", "desktop")
+                    request.get("monitor"), request.get("mode", "desktop"), request
                 )}
             if command == "draw_overlay":
                 return {"ok": True, **self.desktop.draw_overlay(request)}
             if command == "clear_overlays":
                 return {"ok": True, **self.desktop.clear_overlays()}
             if command == "move":
-                return {"ok": True, **self.desktop.move_pointer(request.get("x"), request.get("y"))}
-            if command == "move_relative":
-                return {"ok": True, **self.desktop.move_pointer_relative(request.get("dx"), request.get("dy"))}
+                return {"ok": True, **self.desktop.move_pointer(
+                    request.get("monitor"), request.get("x"), request.get("y")
+                )}
+            if command == "move_delta":
+                return {"ok": True, **self.desktop.move_pointer_delta(request.get("dx"), request.get("dy"))}
             if command == "click":
                 return {"ok": True, **self.desktop.click(request.get("button"), request.get("count", 1))}
             if command == "scroll":
@@ -842,12 +876,18 @@ class OverlayApplication:
             )
 
     def desktop_state(self) -> dict[str, object]:
-        point = self.filtered_point
+        gaze = None if self.filtered_point is None else global_to_monitor_local(
+            self.screen_geometries, *self.filtered_point
+        )
         position = QCursor.pos()
+        mouse = global_to_monitor_local(self.screen_geometries, position.x(), position.y())
         return {
-            "gaze": None if point is None else [round(point[0]), round(point[1])],
-            "mouse": [position.x(), position.y()],
-            "monitors": [list(map(int, geometry)) for geometry in self.screen_geometries],
+            "gaze": gaze,
+            "mouse": mouse,
+            "monitors": [
+                {"id": index, "width": int(geometry[2]), "height": int(geometry[3])}
+                for index, geometry in enumerate(self.screen_geometries)
+            ],
         }
 
     @staticmethod
@@ -856,20 +896,21 @@ class OverlayApplication:
             raise ValueError(f"{name} must be a finite number")
         return float(value)
 
-    def move_pointer(self, x: object, y: object) -> dict[str, object]:
-        x_value, y_value = self._number(x, "x"), self._number(y, "y")
-        if not any(
-            sx <= x_value < sx + width and sy <= y_value < sy + height
-            for sx, sy, width, height in self.screen_geometries
-        ):
-            raise ValueError("Pointer coordinates are outside all monitors")
+    def move_pointer(self, monitor: object, x: object, y: object) -> dict[str, object]:
+        global_x, global_y = monitor_local_to_global(self.screen_geometries, monitor, x, y)
         from pynput.mouse import Controller
-        Controller().position = (round(x_value), round(y_value))
-        return {"mouse": [round(x_value), round(y_value)]}
+        Controller().position = (global_x, global_y)
+        local_position = global_to_monitor_local(self.screen_geometries, global_x, global_y)
+        return {"monitor": monitor, "mouse": local_position}
 
-    def move_pointer_relative(self, dx: object, dy: object) -> dict[str, object]:
+    def move_pointer_delta(self, dx: object, dy: object) -> dict[str, object]:
         current = QCursor.pos()
-        return self.move_pointer(current.x() + self._number(dx, "dx"), current.y() + self._number(dy, "dy"))
+        target_x = round(current.x() + self._number(dx, "dx"))
+        target_y = round(current.y() + self._number(dy, "dy"))
+        target = global_to_monitor_local(self.screen_geometries, target_x, target_y)
+        if target is None:
+            raise ValueError("Pointer target is outside all monitors")
+        return self.move_pointer(target["monitor"], target["x"], target["y"])
 
     def click(self, button: object, count: object = 1) -> dict[str, object]:
         from pynput.mouse import Button, Controller
@@ -880,7 +921,9 @@ class OverlayApplication:
         mouse = Controller()
         position = mouse.position
         mouse.click(getattr(Button, button), count)
-        return {"button": button, "count": count, "mouse": list(position)}
+        mouse_local = global_to_monitor_local(self.screen_geometries, *position)
+        return {"button": button, "count": count, "monitor": None if mouse_local is None else mouse_local["monitor"],
+                "mouse": mouse_local}
 
     def _emit_scroll(self, dx: int, dy: int) -> None:
         from pynput.mouse import Controller
@@ -950,9 +993,35 @@ class OverlayApplication:
         return {"status": True}
 
     def draw_overlay(self, request: dict[str, object]) -> dict[str, object]:
-        paint_annotation(self.overlay.annotation_canvas, self.geometry, request)
+        monitor = request.get("monitor")
+        if isinstance(monitor, bool) or not isinstance(monitor, int) or not 0 <= monitor < len(self.screen_geometries):
+            raise ValueError("monitor must be a valid zero-based index")
+        sx, sy, width, height = self.screen_geometries[monitor]
+        elements = request.get("elements")
+        if not isinstance(elements, list):
+            raise ValueError("elements must be a non-empty list")
+        global_elements = []
+        for element in elements:
+            if not isinstance(element, dict):
+                global_elements.append(element)
+                continue
+            converted = dict(element)
+            point_names = (("x1", "y1"), ("x2", "y2")) if element.get("type") == "line" else (("x", "y"),)
+            for x_name, y_name in point_names:
+                if x_name in converted or y_name in converted:
+                    if x_name not in converted or y_name not in converted:
+                        raise ValueError(f"{x_name} and {y_name} must be provided together")
+                    converted[x_name], converted[y_name] = monitor_local_to_global(
+                        self.screen_geometries, monitor,
+                        self._number(converted[x_name], x_name), self._number(converted[y_name], y_name),
+                        allow_outside=True,
+                    )
+            global_elements.append(converted)
+        global_request = {"elements": global_elements}
+        clip = (sx - self.geometry[0], sy - self.geometry[1], width, height)
+        paint_annotation(self.overlay.annotation_canvas, self.geometry, global_request, clip)
         self.overlay.update()
-        return {"elements": len(request["elements"])}
+        return {"elements": len(elements)}
 
     def clear_overlays(self) -> dict[str, object]:
         self.overlay.annotation_canvas.fill(Qt.GlobalColor.transparent)
@@ -987,6 +1056,10 @@ class OverlayApplication:
             if x1 >= x2 or y1 >= y2:
                 continue
             capture = screen.grabWindow(0, x1 - sx, y1 - sy, x2 - x1, y2 - y1)
+            if capture.width() != x2 - x1 or capture.height() != y2 - y1:
+                raise RuntimeError(
+                    "Qt screenshot scaling does not match monitor geometry; refusing to return misleading coordinates"
+                )
             painter.drawPixmap(x1 - left, y1 - top, capture)
         painter.end()
         return image
@@ -1004,15 +1077,19 @@ class OverlayApplication:
     def capture_crop(self, center_name: str, mode: str = "desktop") -> dict[str, object]:
         if mode not in SCREENSHOT_MODES:
             raise ValueError(f"mode must be one of: {', '.join(SCREENSHOT_MODES)}")
-        gaze_position = None if self.filtered_point is None else [round(value) for value in self.filtered_point]
+        gaze_position = None if self.filtered_point is None else global_to_monitor_local(
+            self.screen_geometries, *self.filtered_point
+        )
         mouse_position = QCursor.pos()
-        pointer_position = [mouse_position.x(), mouse_position.y()]
+        pointer_position = global_to_monitor_local(self.screen_geometries, mouse_position.x(), mouse_position.y())
         if center_name == "gaze":
             if gaze_position is None:
                 raise RuntimeError("Gaze position is not available yet")
             center = self.filtered_point
         elif center_name == "pointer":
-            center = (pointer_position[0], pointer_position[1])
+            if pointer_position is None:
+                raise RuntimeError("Pointer is not on a monitor")
+            center = (mouse_position.x(), mouse_position.y())
         else:
             raise ValueError("Unknown screenshot crop")
         matching = next(((index, geometry) for index, geometry in enumerate(self.screen_geometries)
@@ -1031,27 +1108,54 @@ class OverlayApplication:
         result["gaze"] = gaze_position
         result["pointer"] = pointer_position
         result["monitor"] = monitor
+        result["region"] = {"x": left - geometry[0], "y": top - geometry[1],
+                            "width": width, "height": height}
         return result
 
-    def capture_monitor(self, monitor: object, mode: str = "desktop") -> dict[str, object]:
+    def capture_monitor(self, monitor: object, mode: str = "desktop",
+                        request: dict[str, object] | None = None) -> dict[str, object]:
         if mode not in SCREENSHOT_MODES:
             raise ValueError(f"mode must be one of: {', '.join(SCREENSHOT_MODES)}")
-        if isinstance(monitor, bool) or not isinstance(monitor, int) or not 0 <= monitor < len(self.application.screens()):
+        if isinstance(monitor, bool) or not isinstance(monitor, int) or not 0 <= monitor < len(self.screen_geometries):
             raise ValueError("monitor must be a valid zero-based index")
         screen = self.application.screens()[monitor]
-        gaze_position = None if self.filtered_point is None else [round(value) for value in self.filtered_point]
+        gaze_position = None if self.filtered_point is None else global_to_monitor_local(
+            self.screen_geometries, *self.filtered_point
+        )
         mouse_position = QCursor.pos()
         geometry = screen.geometry()
         left, top = geometry.x(), geometry.y()
-        bounds = (left, top, geometry.width(), geometry.height())
+        args = request or {}
+        rectangle_names = ("x", "y", "width", "height")
+        supplied = [name in args for name in rectangle_names]
+        if any(supplied) and not all(supplied):
+            raise ValueError("Specify all four rectangle arguments: x, y, width, and height")
+        if all(supplied):
+            values = []
+            for name in rectangle_names:
+                value = args[name]
+                if isinstance(value, bool) or not isinstance(value, int):
+                    raise ValueError(f"{name} must be an integer")
+                values.append(value)
+            local_x, local_y, width, height = values
+            if width <= 0 or height <= 0:
+                raise ValueError("width and height must be positive integers")
+            if local_x < 0 or local_y < 0 or local_x + width > geometry.width() or local_y + height > geometry.height():
+                raise ValueError("Screenshot rectangle is outside the selected monitor")
+        else:
+            local_x = local_y = 0
+            width, height = geometry.width(), geometry.height()
+        bounds = (left + local_x, top + local_y, width, height)
         desktop_image = None if mode == "overlays" else self._capture_clean_region(*bounds)
         image = desktop_image if mode == "desktop" else screenshot_image(
             mode, desktop_image, self.overlay.annotation_canvas, bounds, self.geometry,
         )
         result = self._encode_pixmap(image, bounds, mode)
         result["gaze"] = gaze_position
-        result["pointer"] = [mouse_position.x(), mouse_position.y()]
+        pointer = global_to_monitor_local(self.screen_geometries, mouse_position.x(), mouse_position.y())
+        result["pointer"] = pointer
         result["monitor"] = monitor
+        result["region"] = {"x": local_x, "y": local_y, "width": width, "height": height}
         return result
 
     def on_status(self, message: str) -> None:

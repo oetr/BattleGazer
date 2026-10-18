@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import qwen_agent
-from qwen_agent import compact_history, run_turn
+from qwen_agent import append_speech_events, compact_history, run_turn
 from voice_input import SpeechEvent
 from voice_input import VoiceInput
 
@@ -26,7 +26,9 @@ class FakeVoice:
         return [event for event in self.events if event.revision > revision]
 
     def add(self, text: str) -> None:
-        self.events.append(SpeechEvent(len(self.events) + 1, text, [10, 20], [30, 40]))
+        self.events.append(SpeechEvent(len(self.events) + 1, text,
+                                       {"monitor": 0, "x": 10, "y": 20},
+                                       {"monitor": 1, "x": 30, "y": 40}))
 
 
 class QwenAgentTests(unittest.TestCase):
@@ -34,7 +36,7 @@ class QwenAgentTests(unittest.TestCase):
         requests = []
         responses = iter((
             {"tool_calls": [{"id": "move-1", "function": {
-                "name": "move_pointer", "arguments": '{"x":12,"y":34}'}}]},
+                "name": "move_pointer", "arguments": '{"monitor":1,"x":12,"y":34}'}}]},
             {"content": "Done."},
         ))
         actions = []
@@ -45,14 +47,21 @@ class QwenAgentTests(unittest.TestCase):
 
         def desktop(name, arguments):
             actions.append((name, arguments))
-            return {"ok": True, "mouse": [arguments["x"], arguments["y"]]}
+            return {"ok": True, "mouse": {"monitor": arguments["monitor"], "x": arguments["x"], "y": arguments["y"]}}
 
         history = [{"role": "user", "content": "Move the mouse."}]
         answer = run_turn(history, ask, desktop)
         self.assertEqual(answer, "Done.")
-        self.assertEqual(actions, [("move_pointer", {"x": 12, "y": 34})])
+        self.assertEqual(actions, [("move_pointer", {"monitor": 1, "x": 12, "y": 34})])
         self.assertEqual(requests[1][-1]["role"], "tool")
-        self.assertIn('"mouse":[12,34]', requests[1][-1]["content"])
+        self.assertIn('"mouse":{"monitor":1,"x":12,"y":34}', requests[1][-1]["content"])
+
+    def test_coordinate_tool_and_screenshot_schemas_require_monitor_fields(self) -> None:
+        schemas = {item["function"]["name"]: item["function"]["parameters"] for item in qwen_agent.TOOLS}
+        self.assertEqual(schemas["move_pointer"]["required"], ["monitor", "x", "y"])
+        self.assertEqual(schemas["draw_overlay"]["required"], ["monitor", "elements"])
+        self.assertIn("monitor", schemas["screenshot_monitor"]["properties"])
+        self.assertNotIn("move_pointer_relative", schemas)
 
     def test_speech_during_inference_reconsiders_before_candidate_action(self) -> None:
         voice = FakeVoice()
@@ -110,7 +119,7 @@ class QwenAgentTests(unittest.TestCase):
         actions = []
         responses = iter((
             {"tool_calls": [
-                {"id": "move", "function": {"name": "move_pointer", "arguments": '{"x":1,"y":2}'}},
+                {"id": "move", "function": {"name": "move_pointer", "arguments": '{"monitor":0,"x":1,"y":2}'}},
                 {"id": "click", "function": {"name": "click", "arguments": '{"button":"left"}'}},
             ]},
             {"tool_calls": [{"id": "type", "function": {
@@ -126,7 +135,7 @@ class QwenAgentTests(unittest.TestCase):
             actions.append(name)
             if name == "move_pointer":
                 voice.add("actually, type confirmed instead")
-            return {"ok": True, "mouse": [1, 2]}
+            return {"ok": True, "mouse": {"monitor": 0, "x": 1, "y": 2}}
 
         history = [{"role": "user", "content": "Move then click."}]
         run_turn(history, ask, desktop, voice=voice)
@@ -164,7 +173,7 @@ class QwenAgentTests(unittest.TestCase):
         actions = []
         responses = iter((
             {"tool_calls": [{"id": "move", "function": {
-                "name": "move_pointer", "arguments": '{"x":12,"y":34}'}}]},
+                "name": "move_pointer", "arguments": '{"monitor":0,"x":12,"y":34}'}}]},
             {"content": "Done."},
         ))
         run_turn([], lambda messages, tools: next(responses),
@@ -173,14 +182,15 @@ class QwenAgentTests(unittest.TestCase):
 
     def test_finalized_voice_event_increments_revision_and_is_retrievable(self) -> None:
         voice = VoiceInput()
-        with patch.object(voice, "_snapshot", return_value=([1, 2], [3, 4])):
+        with patch.object(voice, "_snapshot", return_value=(
+            {"monitor": 0, "x": 1, "y": 2}, {"monitor": 1, "x": 3, "y": 4})):
             voice._finalize("  open that one  ")
             voice._finalize("   ")
         self.assertEqual(voice.revision, 1)
         events = voice.events_since(0)
         self.assertEqual(len(events), 1)
         self.assertEqual(events[0].text, "open that one")
-        self.assertEqual(events[0].gaze, [1, 2])
+        self.assertEqual(events[0].gaze, {"monitor": 0, "x": 1, "y": 2})
         self.assertEqual(voice.events_since(1), [])
 
     def test_idle_finalized_speech_is_included_in_first_llm_request(self) -> None:
@@ -240,19 +250,26 @@ class QwenAgentTests(unittest.TestCase):
 
         def desktop(name, arguments):
             if name == "desktop_state":
-                return {"ok": True, "gaze": [10, 20], "mouse": [30, 40]}
+                return {"ok": True, "gaze": {"monitor": 0, "x": 10, "y": 20},
+                        "mouse": {"monitor": 1, "x": 30, "y": 40}}
             if name == "click":
-                return {"ok": True, "mouse": [30, 40]}
+                return {"ok": True, "mouse": {"monitor": 1, "x": 30, "y": 40}}
             if name == "screenshot_pointer":
-                return {"ok": True, "gaze": [10, 20], "pointer": [30, 40], "monitor": 0,
+                return {"ok": True, "gaze": {"monitor": 0, "x": 10, "y": 20},
+                        "pointer": {"monitor": 1, "x": 30, "y": 40}, "monitor": 0,
+                        "region": {"x": 12, "y": 14, "width": 10, "height": 10},
                         "image": "image", "width": 10, "height": 10}
             if name == "screenshot_gaze":
-                return {"ok": True, "gaze": [10, 20], "pointer": [30, 40], "monitor": 1,
+                return {"ok": True, "gaze": {"monitor": 0, "x": 10, "y": 20},
+                        "pointer": {"monitor": 1, "x": 30, "y": 40}, "monitor": 1,
+                        "region": {"x": 0, "y": 0, "width": 10, "height": 10},
                         "image": "image", "width": 10, "height": 10}
             if name == "screenshot_monitor":
                 return {"ok": True, "monitor": arguments["monitor"], "mode": arguments.get("mode", "desktop"),
-                        "gaze": [10, 20], "pointer": [30, 40],
-                        "image": "image", "width": 10, "height": 10}
+                        "gaze": {"monitor": 0, "x": 10, "y": 20},
+                        "pointer": {"monitor": 1, "x": 30, "y": 40},
+                        "region": {"x": 500, "y": 300, "width": 600, "height": 450},
+                        "image": "image", "width": 600, "height": 450}
             return {"ok": name != "press_keys"}
 
         with redirect_stdout(output):
@@ -265,14 +282,47 @@ class QwenAgentTests(unittest.TestCase):
         self.assertEqual(answer, "Finished.")
         self.assertEqual([line for line in output.getvalue().splitlines()
                           if line.startswith("Tool ")], [
-            "Tool desktop_state: OK — gaze at (10, 20), pointer at (30, 40)",
-            "Tool click: OK — left click at (30, 40)",
+            "Tool desktop_state: OK — gaze at monitor 0 (10, 20), pointer at monitor 1 (30, 40)",
+            "Tool click: OK — left click at monitor 1 (30, 40)",
             "Tool type_text: OK — text: 'hello'",
             "Tool press_keys: FAILED — keys: ctrl+c",
-            "Tool screenshot_pointer: OK — screenshot desktop — pointer; gaze at (10, 20), pointer at (30, 40), monitor 1 (index 0)",
-            "Tool screenshot_gaze: OK — screenshot desktop — gaze; gaze at (10, 20), pointer at (30, 40), monitor 2 (index 1)",
-            "Tool screenshot_monitor: OK — screenshot combined — monitor 3 (index 2); gaze at (10, 20), pointer at (30, 40)",
+            "Tool screenshot_pointer: OK — screenshot desktop — pointer; monitor 0, region {'x': 12, 'y': 14, 'width': 10, 'height': 10}; gaze at monitor 0 (10, 20), pointer at monitor 1 (30, 40)",
+            "Tool screenshot_gaze: OK — screenshot desktop — gaze; monitor 1, region {'x': 0, 'y': 0, 'width': 10, 'height': 10}; gaze at monitor 0 (10, 20), pointer at monitor 1 (30, 40)",
+            "Tool screenshot_monitor: OK — screenshot combined — monitor 2, region {'x': 500, 'y': 300, 'width': 600, 'height': 450}; gaze at monitor 0 (10, 20), pointer at monitor 1 (30, 40)",
         ])
+
+    def test_monitor_tool_command_boundary_and_descriptions(self) -> None:
+        sent = []
+
+        def send(request):
+            sent.append(request)
+            return {"ok": True}
+
+        self.assertEqual(qwen_agent.call_desktop(
+            "move_pointer", {"monitor": 1, "x": 992, "y": 812}, send), {"ok": True})
+        self.assertEqual(sent[-1], {"command": "move", "monitor": 1, "x": 992, "y": 812})
+        qwen_agent.call_desktop("screenshot_monitor", {
+            "monitor": 1, "x": 500, "y": 300, "width": 600, "height": 450,
+        }, send)
+        self.assertEqual(sent[-1], {"command": "screenshot_monitor", "monitor": 1,
+                                    "x": 500, "y": 300, "width": 600, "height": 450,
+                                    "mode": "desktop"})
+        move_tool = next(item["function"] for item in qwen_agent.TOOLS
+                         if item["function"]["name"] == "move_pointer")
+        self.assertEqual(move_tool["parameters"]["required"], ["monitor", "x", "y"])
+        self.assertIn("For cropped screenshots, add the region origin", qwen_agent.SYSTEM_PROMPT)
+
+    def test_speech_metadata_is_monitor_relative_and_explicit_when_unavailable(self) -> None:
+        messages = []
+        append_speech_events(messages, [
+            SpeechEvent(1, "look there", {"monitor": 1, "x": 893, "y": 501},
+                        {"monitor": 0, "x": 992, "y": 812}),
+            SpeechEvent(2, "no gaze", None, None),
+        ])
+        self.assertIn('"monitor": 1', messages[0]["content"])
+        self.assertIn("gaze_at_end_monitor_relative", messages[0]["content"])
+        self.assertIn("gaze_at_end_monitor_relative: null", messages[1]["content"])
+        self.assertIn("pointer_at_end_monitor_relative: null", messages[1]["content"])
 
     def test_progress_update_reaches_user_before_desktop_action(self) -> None:
         responses = iter((
@@ -290,7 +340,7 @@ class QwenAgentTests(unittest.TestCase):
 
         def desktop(name, arguments):
             events.append(("desktop", name))
-            return {"ok": True, "mouse": [30, 40]}
+            return {"ok": True, "mouse": {"monitor": 0, "x": 30, "y": 40}}
 
         answer = run_turn(
             [], ask, desktop,
@@ -328,9 +378,9 @@ class QwenAgentTests(unittest.TestCase):
             {"role": "assistant", "content": "Understood."},
             {"role": "user", "content": "Move the pointer to the terminal."},
             {"role": "assistant", "tool_calls": [{"id": "m1", "function": {
-                "name": "move_pointer", "arguments": '{"x":20,"y":30}'}}]},
+                "name": "move_pointer", "arguments": '{"monitor":0,"x":20,"y":30}'}}]},
             {"role": "tool", "tool_call_id": "m1", "name": "move_pointer",
-             "content": '{"ok":true,"mouse":[20,30]}'},
+             "content": '{"ok":true,"mouse":{"monitor":0,"x":20,"y":30}}'},
             {"role": "assistant", "content": "Moved it."},
             {"role": "user", "content": "Now click it."},
         ]
@@ -372,7 +422,7 @@ class QwenAgentTests(unittest.TestCase):
             {"role": "user", "content": "Move the pointer."},
             {"role": "assistant", "content": "I can help."},
             {"role": "assistant", "tool_calls": [{
-                "id": "move-1", "function": {"name": "move_pointer", "arguments": '{"x":12}'},
+                "id": "move-1", "function": {"name": "move_pointer", "arguments": '{"monitor":0,"x":12,"y":34}'},
             }]},
             {"role": "tool", "tool_call_id": "move-1", "name": "move_pointer",
              "content": '{"ok":true}'},
@@ -495,7 +545,7 @@ class QwenAgentTests(unittest.TestCase):
         self.assertEqual(tool_result["tool_call_id"], "screen-1")
         self.assertIn('"ok":true', tool_result["content"])
         self.assertEqual(screenshot["role"], "user")
-        self.assertEqual(screenshot["content"][0]["text"], "Screenshot returned by screenshot_gaze.")
+        self.assertIn("monitor-relative region=", screenshot["content"][0]["text"])
         self.assertEqual(screenshot["content"][1]["image_url"]["url"],
                          "data:image/png;base64,c21hbGwgdGVzdCBpbWFnZQ==")
 

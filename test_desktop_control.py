@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from gaze_overlay import (
     DesktopController, OverlayApplication, overlay_local_rect, paint_annotation,
-    screenshot_crop, screenshot_image,
+    global_to_monitor_local, monitor_local_to_global, screenshot_crop, screenshot_image,
 )
 
 
@@ -94,18 +94,18 @@ class DesktopControlTests(unittest.TestCase):
             def __init__(self) -> None:
                 self.moved = None
 
-            def move_pointer(self, x, y):
-                self.moved = (x, y)
-                return {"mouse": [x, y]}
+            def move_pointer(self, monitor, x, y):
+                self.moved = (monitor, x, y)
+                return {"mouse": {"monitor": monitor, "x": x, "y": y}}
 
         desktop = Desktop()
         controller = DesktopController(desktop)
-        self.assertEqual(controller.dispatch({"command": "move", "x": 12, "y": 34}),
-                         {"ok": True, "mouse": [12, 34]})
-        self.assertEqual(desktop.moved, (12, 34))
+        self.assertEqual(controller.dispatch({"command": "move", "monitor": 1, "x": 12, "y": 34}),
+                         {"ok": True, "mouse": {"monitor": 1, "x": 12, "y": 34}})
+        self.assertEqual(desktop.moved, (1, 12, 34))
         self.assertFalse(controller.dispatch({"command": "unknown"})["ok"])
-        self.assertEqual(controller.dispatch({"command": "move", "x": 5, "y": 6}),
-                         {"ok": True, "mouse": [5, 6]})
+        self.assertEqual(controller.dispatch({"command": "move", "monitor": 0, "x": 5, "y": 6}),
+                         {"ok": True, "mouse": {"monitor": 0, "x": 5, "y": 6}})
 
     def test_input_mappings_cover_buttons_keys_and_scroll(self) -> None:
         class FakeKey:
@@ -132,13 +132,15 @@ class DesktopControlTests(unittest.TestCase):
         keyboard_module.Key, keyboard_module.Controller = FakeKey, lambda: keyboard
         with patch.dict(sys.modules, {"pynput.mouse": mouse_module, "pynput.keyboard": keyboard_module}):
             desktop = object.__new__(OverlayApplication)
+            desktop.screen_geometries = [(0, 0, 1920, 1080)]
             desktop.timed_scroller = types.SimpleNamespace(start=lambda dx, dy, duration: mouse.scroll(dx, dy))
             click_result = desktop.click("left")
             for button in ("right", "middle"):
                 desktop.click(button)
             desktop.press_keys(["ctrl", "down"])
             desktop.scroll(2, -3)
-        self.assertEqual(click_result, {"button": "left", "count": 1, "mouse": [12, 34]})
+        self.assertEqual(click_result, {"button": "left", "count": 1, "monitor": 0,
+                                        "mouse": {"monitor": 0, "x": 12, "y": 34}})
         self.assertEqual([call[0] for call in mouse.calls], ["click"] * 3 + ["scroll"])
         self.assertEqual(mouse.calls[-1], ("scroll", 2, -3))
         self.assertIn(("press", FakeKey.down), keyboard.calls)
@@ -227,9 +229,107 @@ class DesktopControlTests(unittest.TestCase):
 
         self.assertEqual(result["image"], "clean")
         self.assertEqual(result["mode"], "desktop")
-        self.assertEqual(result["gaze"], [120, 81])
-        self.assertEqual(result["pointer"], [2050, 300])
+        self.assertEqual(result["gaze"], {"monitor": 0, "x": 120, "y": 81})
+        self.assertEqual(result["pointer"], {"monitor": 1, "x": 130, "y": 300})
         self.assertEqual(result["monitor"], 1)
+        self.assertEqual(result["region"], {"x": 0, "y": 140, "width": 480, "height": 320})
+
+    def test_monitor_conversion_handles_negative_and_vertical_origins(self) -> None:
+        geometries = [(-1920, 0, 1920, 1080), (0, -1200, 1600, 1200), (0, 0, 1600, 900)]
+        self.assertEqual(monitor_local_to_global(geometries, 0, 1919, 1079), (-1, 1079))
+        self.assertEqual(monitor_local_to_global(geometries, 1, 0, 0), (0, -1200))
+        self.assertEqual(monitor_local_to_global(geometries, 2, 1599, 899), (1599, 899))
+        self.assertEqual(global_to_monitor_local(geometries, 0, -1200),
+                         {"monitor": 1, "x": 0, "y": 0})
+        with self.assertRaisesRegex(ValueError, "valid zero-based index"):
+            monitor_local_to_global(geometries, 3, 0, 0)
+        with self.assertRaisesRegex(ValueError, "outside monitor"):
+            monitor_local_to_global(geometries, 0, 1920, 0)
+
+    def test_server_boundary_keeps_state_moves_and_drawing_monitor_relative(self) -> None:
+        from PySide6.QtCore import Qt
+        from PySide6.QtGui import QImage
+        from gaze_overlay import OverlayApplication
+
+        geometries = [(-100, 0, 100, 80), (0, -50, 100, 80)]
+        desktop = object.__new__(OverlayApplication)
+        desktop.screen_geometries = geometries
+        desktop.geometry = (-100, -50, 200, 130)
+        desktop.filtered_point = (25, -20)
+        with patch("gaze_overlay.QCursor.pos", return_value=types.SimpleNamespace(x=lambda: -90, y=lambda: 10)):
+            state = desktop.desktop_state()
+        self.assertEqual(state, {
+            "gaze": {"monitor": 1, "x": 25, "y": 30},
+            "mouse": {"monitor": 0, "x": 10, "y": 10},
+            "monitors": [
+                {"id": 0, "width": 100, "height": 80},
+                {"id": 1, "width": 100, "height": 80},
+            ],
+        })
+
+        canvas = QImage(200, 130, QImage.Format.Format_ARGB32_Premultiplied)
+        canvas.fill(Qt.GlobalColor.transparent)
+        desktop.overlay = types.SimpleNamespace(annotation_canvas=canvas, update=lambda: None)
+        result = desktop.draw_overlay({"monitor": 1, "elements": [
+            {"type": "line", "x1": -10, "y1": 10, "x2": 10, "y2": 10},
+        ]})
+        self.assertEqual(result, {"elements": 1})
+        self.assertGreater(sum(canvas.pixelColor(x, 10).alpha() > 0 for x in range(100, 111)), 0)
+        self.assertEqual(sum(canvas.pixelColor(x, 10).alpha() > 0 for x in range(85, 100)), 0)
+        self.assertEqual(monitor_local_to_global(geometries, 1, 25, 30), (25, -20))
+
+    def test_move_pointer_command_translates_and_reports_local_position(self) -> None:
+        from gaze_overlay import OverlayApplication
+
+        class MouseController:
+            position = None
+
+        mouse = MouseController()
+        mouse_module = types.ModuleType("pynput.mouse")
+        mouse_module.Controller = lambda: mouse
+        desktop = object.__new__(OverlayApplication)
+        desktop.screen_geometries = [(-1920, 0, 1920, 1080), (0, -1080, 1920, 1080)]
+        desktop.overlay = types.SimpleNamespace()
+        controller = DesktopController(desktop)
+        with patch.dict(sys.modules, {"pynput.mouse": mouse_module}):
+            result = controller.dispatch({"command": "move", "monitor": 1, "x": 992, "y": 812})
+        self.assertEqual(mouse.position, (992, -268))
+        self.assertEqual(result, {"ok": True, "monitor": 1,
+                                  "mouse": {"monitor": 1, "x": 992, "y": 812}})
+        self.assertFalse(controller.dispatch({"command": "move", "monitor": 2, "x": 0, "y": 0})["ok"])
+        self.assertFalse(controller.dispatch({"command": "move", "monitor": 1, "x": 1920, "y": 0})["ok"])
+
+    def test_screenshot_monitor_rectangle_validation_and_metadata(self) -> None:
+        class Geometry:
+            def x(self): return -1920
+            def y(self): return 300
+            def width(self): return 1920
+            def height(self): return 1080
+
+        class Screen:
+            def geometry(self): return Geometry()
+
+        desktop = object.__new__(OverlayApplication)
+        desktop.screen_geometries = [(-1920, 300, 1920, 1080)]
+        desktop.application = types.SimpleNamespace(screens=lambda: [Screen()])
+        desktop.filtered_point = (-1500, 500)
+        desktop._capture_clean_region = lambda *bounds: bounds
+        desktop._encode_pixmap = lambda image, bounds, mode="desktop": {
+            "image": "clean", "width": bounds[2], "height": bounds[3], "mode": mode,
+        }
+        with patch("gaze_overlay.QCursor.pos", return_value=types.SimpleNamespace(x=lambda: -1600, y=lambda: 400)):
+            full = desktop.capture_monitor(0)
+            crop = desktop.capture_monitor(0, request={"x": 500, "y": 200, "width": 600, "height": 450})
+            edge = desktop.capture_monitor(0, request={"x": 1320, "y": 630, "width": 600, "height": 450})
+            with self.assertRaisesRegex(ValueError, "all four"):
+                desktop.capture_monitor(0, request={"x": 1})
+            with self.assertRaisesRegex(ValueError, "outside the selected monitor"):
+                desktop.capture_monitor(0, request={"x": 1900, "y": 0, "width": 40, "height": 20})
+        self.assertEqual(full["region"], {"x": 0, "y": 0, "width": 1920, "height": 1080})
+        self.assertEqual(crop["region"], {"x": 500, "y": 200, "width": 600, "height": 450})
+        self.assertEqual(crop["width"], 600)
+        self.assertEqual(crop["height"], 450)
+        self.assertEqual(edge["region"], {"x": 1320, "y": 630, "width": 600, "height": 450})
 
 
 if __name__ == "__main__":

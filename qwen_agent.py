@@ -36,7 +36,10 @@ SYSTEM_PROMPT = (
     "monitor screenshots provide broader desktop context. GUI tasks should normally follow observe → act → observe. "
     "You can draw persistent text and geometric shapes over the desktop. For a multi-part drawing, "
     "put all immediately-known elements in one draw_overlay call; you can add more later, erase regions "
-    "to correct mistakes, or clear everything. Drawing uses full virtual-desktop coordinates. "
+    "to correct mistakes, or clear everything. "
+    "All desktop coordinates are relative to the specified monitor. Every monitor starts at (0, 0). "
+    "Screenshot regions use monitor-relative coordinates. For cropped screenshots, add the region origin "
+    "to image pixel positions before clicking or drawing. "
     "Use desktop screenshots for normal perception and combined screenshots to inspect drawings in desktop context; "
     "use overlays-only mainly to inspect exactly what you drew. "
     "Do not say you cannot see something before checking the screenshot tools. By checking what the user is "
@@ -44,7 +47,7 @@ SYSTEM_PROMPT = (
     "by looking at its screenshot. Be smart about which monitor to screenshot; you can ask for desktop_state. "
     "For live speech, use gaze and pointer coordinates attached to that specific utterance when resolving "
     "references such as this, that, there, or the one I'm looking at; do not substitute the later gaze. "
-    "Coordinates use the full virtual desktop. Use press_keys for chords such as Ctrl+C. "
+    "Use press_keys for chords such as Ctrl+C. "
     "Do not claim success unless tool results support it. Keep replies concise."
 )
 MAX_TOOL_CALLS = 100
@@ -78,12 +81,13 @@ def tool(name: str, description: str, properties: dict[str, object] | None = Non
 TOOLS = [
     tool("thinking_about", "Tell the user briefly what you are doing or what you will do next; share progress, not private reasoning.", {
         "message": {"type": "string", "minLength": 1}}, ["message"]),
-    tool("desktop_state", "Get gaze and pointer coordinates, and monitor geometries."),
-    tool("move_pointer", "Move to absolute virtual-desktop coordinates.", {
-        "x": {"type": "number"}, "y": {"type": "number"}}, ["x", "y"]),
-    tool("move_pointer_relative", "Move relative to the current pointer position.", {
+    tool("desktop_state", "Get monitor-relative gaze and pointer positions, plus monitor IDs and sizes."),
+    tool("move_pointer", "Move to monitor-relative coordinates; every monitor starts at (0, 0).", {
+        "monitor": {"type": "integer", "minimum": 0},
+        "x": {"type": "number"}, "y": {"type": "number"}}, ["monitor", "x", "y"]),
+    tool("move_pointer_delta", "Move by a displacement from the current pointer position. The returned pointer position is monitor-relative.", {
         "dx": {"type": "number"}, "dy": {"type": "number"}}, ["dx", "dy"]),
-    tool("click", "Click at the pointer: left, right, or middle; count=2 double-clicks.", {
+    tool("click", "Click at the pointer. The returned pointer position is monitor-relative. left, right, or middle; count=2 double-clicks.", {
         "button": {"type": "string", "enum": ["left", "right", "middle"]},
         "count": {"type": "integer", "minimum": 1, "maximum": 3}}, ["button"]),
     tool("scroll", "Scroll at the pointer; positive dy is up, negative dy is down. Optional duration smoothly repeats for up to 10 seconds.", {
@@ -93,14 +97,17 @@ TOOLS = [
         "keys": {"type": "array", "items": {"type": "string"}, "minItems": 1}}, ["keys"]),
     tool("type_text", "Type literal text into the focused application.", {
         "text": {"type": "string"}}, ["text"]),
-    tool("screenshot_gaze", "Capture the gaze region. desktop (default): real screen only. combined: desktop + drawings, for inspecting marks in context. overlays: transparent drawing layer only; mainly inspect your own marks.", {
+    tool("screenshot_gaze", "Capture the gaze region. Results identify monitor and monitor-relative region. Mouse/drawing coordinates are monitor-relative, not screenshot-relative; add the region origin to image positions. desktop: screen only; combined: screen + drawings; overlays: drawing layer only.", {
         "mode": {"type": "string", "enum": ["desktop", "overlays", "combined"]}}),
-    tool("screenshot_pointer", "Capture the pointer region. desktop (default): real screen only. combined: desktop + drawings, for inspecting marks in context. overlays: transparent drawing layer only; mainly inspect your own marks.", {
+    tool("screenshot_pointer", "Capture the pointer region. Results identify monitor and monitor-relative region. Mouse/drawing coordinates are monitor-relative, not screenshot-relative; add the region origin to image positions. desktop: screen only; combined: screen + drawings; overlays: drawing layer only.", {
         "mode": {"type": "string", "enum": ["desktop", "overlays", "combined"]}}),
-    tool("screenshot_monitor", "Capture a monitor. desktop (default): real screen only. combined: desktop + drawings, for inspecting marks in context. overlays: transparent drawing layer only; mainly inspect your own marks.", {
+    tool("screenshot_monitor", "Capture a whole monitor or a rectangle (supply x, y, width, height together). Results identify the exact monitor-relative region. Mouse/drawing coordinates are monitor-relative, not screenshot-relative; add the crop origin to image positions. desktop: screen only; combined: screen + drawings; overlays: drawing layer only.", {
         "monitor": {"type": "integer", "minimum": 0},
+        "x": {"type": "integer", "minimum": 0}, "y": {"type": "integer", "minimum": 0},
+        "width": {"type": "integer", "minimum": 1}, "height": {"type": "integer", "minimum": 1},
         "mode": {"type": "string", "enum": ["desktop", "overlays", "combined"]}}, ["monitor"]),
-    tool("draw_overlay", "Draw onto a persistent transparent desktop layer. Send many elements in one call; they draw in list order and remain until erased or cleared. Coordinates use full virtual-desktop coordinates. Use erase to repair a region or clear_overlays to remove everything.", {
+    tool("draw_overlay", "Draw onto a persistent transparent layer on the specified monitor. Element coordinates, line endpoints, and erase rectangles are monitor-relative; drawing is clipped to that monitor. Use erase to repair a region or clear_overlays to remove everything.", {
+        "monitor": {"type": "integer", "minimum": 0},
         "elements": {"type": "array", "minItems": 1, "maxItems": 100, "items": {"anyOf": [
             {"type": "object", "properties": {
                 "type": {"type": "string", "enum": ["text"]}, "x": {"type": "number"}, "y": {"type": "number"},
@@ -125,7 +132,7 @@ TOOLS = [
                 "type": {"type": "string", "enum": ["erase"]}, "x": {"type": "number"}, "y": {"type": "number"},
                 "width": {"type": "integer", "minimum": 1}, "height": {"type": "integer", "minimum": 1}},
                 "required": ["type", "x", "y", "width", "height"], "additionalProperties": False}
-        ]}}}, ["elements"]),
+        ]}}}, ["monitor", "elements"]),
     tool("clear_overlays", "Clear all persistent desktop annotations."),
     tool("set_status", "Update short user, agent, and action lines in the overlay.", {
         "user": {"type": "string"}, "agent": {"type": "string"},
@@ -137,8 +144,8 @@ def call_desktop(name: str, arguments: dict[str, object],
                  send: Callable[..., dict[str, object]] = send_command) -> dict[str, object]:
     commands = {
         "desktop_state": ("state", {}),
-        "move_pointer": ("move", {key: arguments.get(key) for key in ("x", "y")}),
-        "move_pointer_relative": ("move_relative", {key: arguments.get(key) for key in ("dx", "dy")}),
+        "move_pointer": ("move", {key: arguments.get(key) for key in ("monitor", "x", "y")}),
+        "move_pointer_delta": ("move_delta", {key: arguments.get(key) for key in ("dx", "dy")}),
         "click": ("click", {"button": arguments.get("button"), "count": arguments.get("count", 1)}),
         "scroll": ("scroll", {"dx": arguments.get("dx", 0), "dy": arguments.get("dy", 0),
                                 "duration": arguments.get("duration", 0)}),
@@ -147,7 +154,8 @@ def call_desktop(name: str, arguments: dict[str, object],
         "screenshot_gaze": ("screenshot_gaze", {"mode": arguments.get("mode", "desktop")}),
         "screenshot_pointer": ("screenshot_pointer", {"mode": arguments.get("mode", "desktop")}),
         "screenshot_monitor": ("screenshot_monitor", {
-            "monitor": arguments.get("monitor"), "mode": arguments.get("mode", "desktop")
+            **{key: arguments[key] for key in ("monitor", "x", "y", "width", "height") if key in arguments},
+            "mode": arguments.get("mode", "desktop")
         }),
         "draw_overlay": ("draw_overlay", arguments),
         "clear_overlays": ("clear_overlays", {}),
@@ -573,13 +581,13 @@ def maybe_compact_codex(messages: list[dict[str, object]], compact_when: int,
 
 def tool_details(name: str, arguments: dict[str, object], result: dict[str, object]) -> str:
     def point(value: object) -> str | None:
-        if isinstance(value, (list, tuple)) and len(value) == 2:
-            return f"({value[0]}, {value[1]})"
+        if isinstance(value, dict) and {"monitor", "x", "y"} <= value.keys():
+            return f"monitor {value['monitor']} ({value['x']}, {value['y']})"
         return None
 
     def monitor(value: object) -> str:
         if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
-            return f"monitor {value + 1} (index {value})"
+            return f"monitor {value}"
         return "monitor unknown"
 
     if name == "click":
@@ -593,8 +601,11 @@ def tool_details(name: str, arguments: dict[str, object], result: dict[str, obje
         keys = arguments.get("keys", [])
         return "keys: " + "+".join(map(str, keys)) if isinstance(keys, list) else f"keys: {keys}"
     if name == "move_pointer":
-        return f"to {point(result.get('mouse')) or point([arguments.get('x'), arguments.get('y')])}"
-    if name == "move_pointer_relative":
+        position = result.get("mouse")
+        if isinstance(position, dict):
+            return f"monitor {position.get('monitor')} at ({position.get('x')}, {position.get('y')})"
+        return "pointer position unavailable"
+    if name == "move_pointer_delta":
         target = point(result.get("mouse"))
         delta = point([arguments.get("dx"), arguments.get("dy")])
         return f"by {delta}" + (f", now at {target}" if target else "")
@@ -606,12 +617,13 @@ def tool_details(name: str, arguments: dict[str, object], result: dict[str, obje
         gaze = point(result.get("gaze")) or "unavailable"
         pointer = point(result.get("pointer")) or "unavailable"
         return (f"screenshot {result.get('mode', arguments.get('mode', 'desktop'))} — {center_name}; "
-                f"gaze at {gaze}, pointer at {pointer}, {monitor(result.get('monitor'))}")
+                f"{monitor(result.get('monitor'))}, region {result.get('region')}; "
+                f"gaze at {gaze}, pointer at {pointer}")
     if name == "screenshot_monitor":
         gaze = point(result.get("gaze")) or "unavailable"
         pointer = point(result.get("pointer")) or "unavailable"
         return (f"screenshot {result.get('mode', arguments.get('mode', 'desktop'))} — "
-                f"{monitor(result.get('monitor', arguments.get('monitor')))}; "
+                f"{monitor(result.get('monitor', arguments.get('monitor')))}, region {result.get('region')}; "
                 f"gaze at {gaze}, pointer at {pointer}")
     if name == "desktop_state":
         gaze = point(result.get("gaze")) or "unavailable"
@@ -670,9 +682,13 @@ def append_speech_events(messages: list[dict[str, object]], events: list[SpeechE
     for event in events:
         metadata = []
         if event.gaze is not None:
-            metadata.append(f"gaze_at_end: {json.dumps(event.gaze)}")
+            metadata.append(f"gaze_at_end_monitor_relative: {json.dumps(event.gaze)}")
+        else:
+            metadata.append("gaze_at_end_monitor_relative: null")
         if event.pointer is not None:
-            metadata.append(f"pointer_at_end: {json.dumps(event.pointer)}")
+            metadata.append(f"pointer_at_end_monitor_relative: {json.dumps(event.pointer)}")
+        else:
+            metadata.append("pointer_at_end_monitor_relative: null")
         suffix = "\n" + "\n".join(metadata) if metadata else ""
         messages.append({
             "role": "user",
@@ -865,8 +881,10 @@ def run_turn(messages: list[dict[str, object]],
             try:
                 screenshot = image_message(
                     str(result["image"]), str(result.get("mime_type", "image/png")),
-                    f"Screenshot captured by {name}, mode={result.get('mode', arguments.get('mode', 'desktop'))} "
-                    f"({result.get('width')}x{result.get('height')}).",
+                    f"Screenshot captured by {name}, mode={result.get('mode', arguments.get('mode', 'desktop'))}, "
+                    f"monitor={result.get('monitor')}, region={result.get('region')} "
+                    f"({result.get('width')}x{result.get('height')}). Screenshot pixels use native resolution; "
+                    "add the region origin to image pixel positions before clicking or drawing.",
                 )
                 if deepseek_screenshots:
                     tool_message["content"] = json.dumps(
@@ -874,7 +892,11 @@ def run_turn(messages: list[dict[str, object]],
                         separators=(",", ":"),
                     )
                     screenshot["role"] = "user"
-                    screenshot["content"][0]["text"] = f"Screenshot returned by {name}."
+                    screenshot["content"][0]["text"] = (
+                        f"Screenshot returned by {name}: monitor={result.get('monitor')}, "
+                        f"monitor-relative region={result.get('region')}. Image pixels use native resolution; "
+                        "add the region origin to image positions before clicking or drawing."
+                    )
                     pending_screenshots.append(screenshot)
                 else:
                     tool_message = screenshot
@@ -901,9 +923,9 @@ def update_status(user: str, agent: str, action: str,
 
 def short_action(name: str, arguments: dict[str, object]) -> str:
     if name == "move_pointer":
-        return f"move {arguments.get('x')} {arguments.get('y')}"
-    if name == "move_pointer_relative":
-        return f"move relative {arguments.get('dx')} {arguments.get('dy')}"
+        return f"move monitor {arguments.get('monitor')} {arguments.get('x')} {arguments.get('y')}"
+    if name == "move_pointer_delta":
+        return f"move delta {arguments.get('dx')} {arguments.get('dy')}"
     if name == "press_keys":
         return "keys " + "+".join(map(str, arguments.get("keys", [])))
     if name == "type_text":
@@ -922,7 +944,7 @@ def short_action(name: str, arguments: dict[str, object]) -> str:
         mode = arguments.get("mode", "desktop")
         if name == "screenshot_monitor":
             monitor = arguments.get("monitor")
-            return f"screenshot {mode} — monitor {monitor + 1}" if isinstance(monitor, int) else f"screenshot {mode} — monitor"
+            return f"screenshot {mode} — monitor {monitor}" if isinstance(monitor, int) else f"screenshot {mode} — monitor"
         return f"screenshot {mode} — {name.removeprefix('screenshot_')}"
     if name == "draw_overlay":
         count = overlay_element_count(arguments)
