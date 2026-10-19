@@ -1422,7 +1422,7 @@ def main() -> None:
                 print()
                 return
             if user:
-                identifier = typed_item.get("id") if "typed_item" in locals() else None
+                identifier = typed_item.get("id") if typed_item is not None else None
                 send_event({"type": "message", "id": identifier or f"typed-{time.time_ns()}",
                             "role": "user", "text": user, "status": "sent"})
                 history.append({"role": "user", "content": user})
@@ -1434,11 +1434,12 @@ def main() -> None:
                     continue
                 user = " ".join(event.text for event in speech)
                 speech_cursor[0] = speech[-1].revision
-                if hasattr(voice, "acknowledge"):
-                    voice.acknowledge(speech_cursor[0])
-                for event in speech:
+            if voice is not None:
+                for event in voice.events_since(speech_cursor[0]):
                     send_event({"type": "speech", "id": event.event_id or f"voice-{event.revision}",
                                 "status": "sent", "text": event.text})
+                    if hasattr(voice, "acknowledge"):
+                        voice.acknowledge(event.revision)
             token_totals.update(context=0, input=0, cached=0, output=0)
             show_status(user=user, agent="thinking", action="")
             try:

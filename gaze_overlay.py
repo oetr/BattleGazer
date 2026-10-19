@@ -871,7 +871,6 @@ class OverlayApplication:
         self.timer.timeout.connect(self.update_prediction)
         self.timer.start(30)
         self.overlay.show()
-        self.overlay.set_status(("Desktop control: connected", "", ""))
         self.overlay.raise_()
         self.application.aboutToQuit.connect(self.shutdown)
         session = os.environ.get("XDG_SESSION_TYPE", "unknown")
@@ -1034,6 +1033,11 @@ class OverlayApplication:
         return {"dx": dx, "dy": dy, "duration": duration}
 
     def press_keys(self, keys: object) -> dict[str, object]:
+        window = getattr(self, "conversation_window", None)
+        conversation_was_visible = window is not None and window.isVisible()
+        if conversation_was_visible:
+            window.hide()
+            self.application.processEvents()
         from pynput.keyboard import Controller, Key
         if not isinstance(keys, list) or not keys or any(not isinstance(key, str) for key in keys):
             raise ValueError("keys must be a non-empty list of key names")
@@ -1064,21 +1068,24 @@ class OverlayApplication:
         finally:
             for modifier in reversed(pressed):
                 controller.release(modifier)
+            if conversation_was_visible:
+                window.show()
         return {"keys": [key.lower() for key in keys]}
 
     def type_text(self, text: object) -> dict[str, object]:
         if not isinstance(text, str):
             raise ValueError("text must be a string")
-        conversation_was_visible = self.desktop.conversation_window.isVisible()
+        window = getattr(self.desktop, "conversation_window", None)
+        conversation_was_visible = window is not None and window.isVisible()
         if conversation_was_visible:
-            self.desktop.conversation_window.hide()
+            window.hide()
             self.desktop.application.processEvents()
         try:
             from pynput.keyboard import Controller
             Controller().type(text)
         finally:
             if conversation_was_visible:
-                self.desktop.conversation_window.show()
+                window.show()
         return {"characters": len(text)}
 
     def set_status(self, request: dict[str, object]) -> dict[str, object]:
