@@ -582,11 +582,11 @@ def calibration_target_groups_for_mode(
     mode: str,
     prior_session_targets: Sequence[tuple[float, float]],
     session_targets: Sequence[tuple[float, float]],
-) -> tuple[Sequence[tuple[float, float]], ...]:
+) -> tuple[tuple[str, Sequence[tuple[float, float]]], ...]:
     if mode == "all":
-        return prior_session_targets, session_targets
+        return ("#facc15", prior_session_targets), ("#38bdf8", session_targets)
     if mode == "session":
-        return (session_targets,)
+        return (("#38bdf8", session_targets),)
     if mode == "hidden":
         return ()
     raise ValueError(f"Unknown calibration point mode: {mode}")
@@ -1131,11 +1131,11 @@ def _run_self_tests() -> None:
             session_targets = [(220.0, 120.0)]
             self.assertEqual(
                 calibration_target_groups_for_mode("all", prior_session_targets, session_targets),
-                (prior_session_targets, session_targets),
+                (("#facc15", prior_session_targets), ("#38bdf8", session_targets)),
             )
             self.assertEqual(
                 calibration_target_groups_for_mode("session", prior_session_targets, session_targets),
-                (session_targets,),
+                (("#38bdf8", session_targets),),
             )
             self.assertEqual(
                 calibration_target_groups_for_mode("hidden", prior_session_targets, session_targets),
@@ -1881,7 +1881,7 @@ def _run_gui(args: argparse.Namespace, cameras: Sequence[tuple[str, str]]) -> No
                     self.prior_session_image_targets,
                     self.session_image_targets,
                 )
-                for color, targets in zip(("#facc15", "#38bdf8"), target_groups):
+                for color, targets in target_groups:
                     point_painter.setBrush(QColor(color))
                     for x, y in points_on_screen(targets, canvas.screen_geometry):
                         point_painter.drawEllipse(x - 4, y - 4, 8, 8)
