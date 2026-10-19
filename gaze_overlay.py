@@ -1033,11 +1033,6 @@ class OverlayApplication:
         return {"dx": dx, "dy": dy, "duration": duration}
 
     def press_keys(self, keys: object) -> dict[str, object]:
-        window = getattr(self, "conversation_window", None)
-        conversation_was_visible = window is not None and window.isVisible()
-        if conversation_was_visible:
-            window.hide()
-            self.application.processEvents()
         from pynput.keyboard import Controller, Key
         if not isinstance(keys, list) or not keys or any(not isinstance(key, str) for key in keys):
             raise ValueError("keys must be a non-empty list of key names")
@@ -1068,32 +1063,22 @@ class OverlayApplication:
         finally:
             for modifier in reversed(pressed):
                 controller.release(modifier)
-            if conversation_was_visible:
-                window.show()
         return {"keys": [key.lower() for key in keys]}
 
     def type_text(self, text: object) -> dict[str, object]:
         if not isinstance(text, str):
             raise ValueError("text must be a string")
-        window = getattr(self.desktop, "conversation_window", None)
-        conversation_was_visible = window is not None and window.isVisible()
-        if conversation_was_visible:
-            window.hide()
-            self.desktop.application.processEvents()
-        try:
-            from pynput.keyboard import Controller
-            Controller().type(text)
-        finally:
-            if conversation_was_visible:
-                window.show()
+        from pynput.keyboard import Controller
+        Controller().type(text)
         return {"characters": len(text)}
 
     def set_status(self, request: dict[str, object]) -> dict[str, object]:
         lines = tuple(request.get(key, "") for key in ("user", "agent", "action"))
         if any(not isinstance(line, str) for line in lines):
             raise ValueError("user, agent, and action must be strings")
-        if lines[1] and hasattr(self.desktop, "conversation_window"):
-            self.desktop.conversation_window.set_agent_status(lines[1])
+        window = getattr(self, "conversation_window", None)
+        if lines[1] and window is not None:
+            window.set_agent_status(lines[1])
         return {"status": True}
 
     def draw_overlay(self, request: dict[str, object]) -> dict[str, object]:
@@ -1170,17 +1155,12 @@ class OverlayApplication:
 
     def _capture_clean_region(self, left: int, top: int, width: int, height: int) -> QPixmap:
         self.overlay.hide()
-        conversation_was_visible = self.conversation_window.isVisible()
-        if conversation_was_visible:
-            self.conversation_window.hide()
         self.application.processEvents()
         try:
             return self._capture_region(left, top, width, height)
         finally:
             self.overlay.show()
             self.overlay.raise_()
-            if conversation_was_visible:
-                self.conversation_window.show()
             self.application.processEvents()
 
     def capture_crop(self, center_name: str, mode: str = "desktop") -> dict[str, object]:

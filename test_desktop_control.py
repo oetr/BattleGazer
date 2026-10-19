@@ -146,6 +146,48 @@ class DesktopControlTests(unittest.TestCase):
         self.assertIn(("press", FakeKey.down), keyboard.calls)
         self.assertIn(("press", FakeKey.ctrl), keyboard.calls)
 
+    def test_actual_typing_and_status_methods_use_overlay_application_state(self) -> None:
+        typed = []
+
+        class FakeKeyboard:
+            def type(self, text):
+                typed.append(text)
+
+        keyboard_module = types.ModuleType("pynput.keyboard")
+        keyboard_module.Controller = FakeKeyboard
+        window = types.SimpleNamespace(status=[], set_agent_status=lambda value: window.status.append(value))
+        overlay = object.__new__(OverlayApplication)
+        overlay.conversation_window = window
+        with patch.dict(sys.modules, {"pynput.keyboard": keyboard_module}):
+            self.assertEqual(OverlayApplication.type_text(overlay, "hello"), {"characters": 5})
+        self.assertEqual(typed, ["hello"])
+        self.assertEqual(OverlayApplication.set_status(overlay, {
+            "user": "Ada", "agent": "working", "action": "typing",
+        }), {"status": True})
+        self.assertEqual(window.status, ["working"])
+
+    def test_clean_capture_does_not_hide_visible_conversation_window(self) -> None:
+        from unittest.mock import Mock
+        from gaze_overlay import OverlayApplication
+
+        order = []
+        window = types.SimpleNamespace(isVisible=lambda: True, hide=lambda: order.append("hide"))
+        overlay = types.SimpleNamespace(hide=lambda: order.append("overlay-hide"),
+                                        show=lambda: order.append("overlay-show"),
+                                        raise_=lambda: order.append("overlay-raise"))
+        class Harness:
+            _capture_clean_region = OverlayApplication._capture_clean_region
+            application = types.SimpleNamespace(processEvents=lambda: None)
+            conversation_window = window
+            def __init__(self): self.overlay = overlay
+            def _capture_region(self, *rect):
+                order.append(("capture", rect))
+                return "pixels"
+
+        self.assertEqual(Harness()._capture_clean_region(10, 20, 30, 40), "pixels")
+        self.assertEqual(order, ["overlay-hide", ("capture", (10, 20, 30, 40)),
+                                 "overlay-show", "overlay-raise"])
+
     def test_timed_scroll_repeats_and_is_replaced_by_a_new_command(self) -> None:
         import time
         from PySide6.QtWidgets import QApplication
