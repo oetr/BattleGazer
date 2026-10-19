@@ -5,12 +5,14 @@ from __future__ import annotations
 
 import json
 import os
+import select
 import shutil
 import struct
 import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit, urlunsplit
@@ -28,11 +30,16 @@ class SpeechEvent:
     text: str
     gaze: dict[str, int] | None = None
     pointer: dict[str, int] | None = None
+    event_id: str | None = None
 
 
 class VoiceInput:
     def __init__(self, socket: Path | None = None, url: str | None = None,
-                 debug: bool = False) -> None:
+                 debug: bool = False,
+                 on_transcription: object | None = None,
+                 on_state: object | None = None,
+                 muted: bool = False,
+                 event_sender: object | None = None) -> None:
         self.debug = debug
         self.socket = socket
         self.audio_device: str | None = os.environ.get("BATTLEGAZER_AUDIO_DEVICE")
@@ -47,6 +54,22 @@ class VoiceInput:
         self._events: list[SpeechEvent] = []
         self._revision = 0
         self._thread: threading.Thread | None = None
+        self._state_thread: threading.Thread | None = None
+        self._transcription_callback = on_transcription
+        self._state_callback = on_state
+        self._event_sender = event_sender
+        self._ui_queue: deque[dict[str, object]] = deque(maxlen=128)
+        self._ui_condition = threading.Condition()
+        self._ui_thread: threading.Thread | None = None
+        self._connection: object | None = None
+        self._muted = threading.Event()
+        self._generation = 0
+        self._partial_text = ""
+        self._utterance_number = 0
+        self._draft_id = "voice-draft-0"
+        self._audio_generation = -1
+        if muted:
+            self._muted.set()
 
     @property
     def revision(self) -> int:
@@ -55,9 +78,11 @@ class VoiceInput:
 
     def events_since(self, revision: int) -> list[SpeechEvent]:
         with self._lock:
-            events = [event for event in self._events if event.revision > revision]
-            self._events = events
-            return list(events)
+            return [event for event in self._events if event.revision > revision]
+
+    def acknowledge(self, revision: int) -> None:
+        with self._lock:
+            self._events = [event for event in self._events if event.revision > revision]
 
     def _log(self, message: str, always: bool = False) -> None:
         if self.debug or always:
@@ -65,6 +90,83 @@ class VoiceInput:
 
     def debug_log(self, message: str) -> None:
         self._log(message)
+
+    @property
+    def muted(self) -> bool:
+        return self._muted.is_set()
+
+    def set_muted(self, muted: bool) -> None:
+        if not isinstance(muted, bool):
+            raise ValueError("muted must be a boolean")
+        if muted == self._muted.is_set():
+            return
+        with self._lock:
+            self._generation += 1
+            self._partial_text = ""
+            self._audio_generation = -1
+            if not muted:
+                self._draft_id = f"voice-draft-{self._utterance_number}"
+            if muted:
+                self._muted.set()
+            else:
+                self._muted.clear()
+            connection = self._connection
+        if muted and connection is not None:
+            try:
+                connection.send(json.dumps({"type": "input_audio_buffer.clear"}))
+            except Exception as exc:
+                self._log(f"could not clear muted audio buffer: {exc}")
+        self._notify_state()
+        if muted:
+            self._notify_transcription({"type": "speech", "id": self._draft_id, "status": "clear", "text": ""})
+
+    def _notify_state(self, status: str | None = None, available: bool | None = None) -> None:
+        state = {
+            "muted": self.muted,
+            "available": (self._thread is not None and self._thread.is_alive())
+                         if available is None else available,
+            "status": status or ("Muted" if self.muted else "Listening"),
+        }
+        if self._state_callback is not None:
+            try:
+                self._state_callback(state)
+            except Exception as exc:
+                self._log(f"voice state callback failed: {exc}")
+        elif self._event_sender is not None:
+            with self._ui_condition:
+                if len(self._ui_queue) == self._ui_queue.maxlen:
+                    self._ui_queue.popleft()
+                self._ui_queue.append({"type": "voice_state", **state})
+                self._ui_condition.notify()
+
+    def _notify_transcription(self, event: dict[str, object]) -> None:
+        if self._transcription_callback is not None:
+            try:
+                result = self._transcription_callback(event)
+                if isinstance(result, threading.Event):
+                    result.wait(0.25)
+            except Exception as exc:
+                self._log(f"transcription callback failed: {exc}")
+        elif self._event_sender is not None:
+            with self._ui_condition:
+                if len(self._ui_queue) == self._ui_queue.maxlen:
+                    self._ui_queue.popleft()
+                self._ui_queue.append(dict(event))
+                self._ui_condition.notify()
+
+    def _publish_ui_events(self) -> None:
+        while True:
+            with self._ui_condition:
+                if not self._ui_queue:
+                    self._ui_condition.wait(timeout=0.2)
+                event = self._ui_queue.popleft() if self._ui_queue else None
+            if event is None and self._stop.is_set():
+                return
+            if event is not None:
+                try:
+                    self._event_sender(event)
+                except (OSError, RuntimeError, ValueError) as exc:
+                    self._log(f"could not publish live transcript: {exc}")
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -91,8 +193,18 @@ class VoiceInput:
         self._log(f"capture command: parec --raw --format=s16le --channels=1 --rate=16000"
                   + (f" --device={self.audio_device}" if self.audio_device else ""))
         self._stop.clear()
+        if self._transcription_callback is None and self._event_sender is not None:
+            self._ui_thread = threading.Thread(
+                target=self._publish_ui_events, name="battlegazer-voice-ui", daemon=True,
+            )
+            self._ui_thread.start()
+        self._state_thread = threading.Thread(
+            target=self._watch_microphone_state, name="battlegazer-microphone-state", daemon=True,
+        )
+        self._state_thread.start()
         self._thread = threading.Thread(target=self._listen, name="battlegazer-voice", daemon=True)
         self._thread.start()
+        self._notify_state("Connecting to voice service")
         self._log("background listener thread started")
 
     def _display_url(self) -> str:
@@ -107,6 +219,34 @@ class VoiceInput:
             if self._thread.is_alive():
                 self._log("warning: worker thread did not exit within 5 seconds")
             self._thread = None
+        if self._state_thread is not None:
+            self._state_thread.join(timeout=1)
+            self._state_thread = None
+        self._notify_state("Voice stopped", available=False)
+        with self._ui_condition:
+            self._ui_condition.notify_all()
+        if self._ui_thread is not None:
+            self._ui_thread.join(timeout=1)
+            self._ui_thread = None
+
+    def _watch_microphone_state(self) -> None:
+        last_state: tuple[bool, bool, str] | None = None
+        while True:
+            if self._stop.wait(0.2):
+                return
+            try:
+                state = send_command({"command": "microphone_state"}, self.socket)
+                muted = state.get("muted")
+                available = state.get("available") is not False
+                if isinstance(muted, bool) and muted != self.muted:
+                    self.set_muted(muted)
+                status = state.get("status") if isinstance(state.get("status"), str) else None
+                signature = (self.muted, available, status or "")
+                if signature != last_state:
+                    self._notify_state(status, available=available)
+                    last_state = signature
+            except (OSError, RuntimeError, ValueError):
+                continue
 
     def _snapshot(self) -> tuple[dict[str, int] | None, dict[str, int] | None]:
         try:
@@ -121,7 +261,11 @@ class VoiceInput:
         self._log(f"utterance-end desktop snapshot: gaze={gaze}, pointer={pointer}")
         return gaze, pointer
 
-    def _finalize(self, text: object) -> None:
+    def _finalize(self, text: object, generation: int | None = None) -> None:
+        with self._lock:
+            if self._muted.is_set() or (generation is not None and generation != self._generation):
+                self._log("stale or muted final transcript ignored")
+                return
         if not isinstance(text, str) or not text.strip():
             self._log(f"final transcript was empty or invalid; ignored ({text!r})")
             return
@@ -129,21 +273,34 @@ class VoiceInput:
         self._log(f"final transcript: {text!r}")
         gaze, pointer = self._snapshot()
         with self._lock:
+            if self._muted.is_set() or (generation is not None and generation != self._generation):
+                return
+            self._partial_text = ""
             self._revision += 1
-            self._events.append(SpeechEvent(self._revision, text, gaze, pointer))
+            event_id = self._draft_id
+            self._events.append(SpeechEvent(self._revision, text, gaze, pointer, event_id))
             revision = self._revision
+        self._notify_transcription({
+            "type": "speech", "id": event_id,
+            "status": "final", "text": text, "revision": revision,
+        })
+        with self._lock:
+            self._utterance_number += 1
+            self._draft_id = f"voice-draft-{self._utterance_number}"
         self._log(f"queued speech event revision={revision}")
 
     def _listen(self) -> None:
         connection = None
         recorder: subprocess.Popen[bytes] | None = None
         sender: threading.Thread | None = None
+        generation = self._generation
         try:
             import websocket
 
             self._log("connecting to Nemotron WebSocket")
             connection = websocket.WebSocket(enable_multithread=True)
             connection.connect(self.url, timeout=5)
+            self._connection = connection
             connection.settimeout(0.5)
             self._log("WebSocket connected; waiting for ASR session.created")
             while not self._stop.is_set():
@@ -156,30 +313,45 @@ class VoiceInput:
                 event = json.loads(payload)
                 event_type = event.get("type")
                 self._log(f"ASR event: {event_type or 'unknown'}")
+                if self.muted:
+                    if event_type == "session.updated" and recorder is None:
+                        self._start_capture(connection, websocket)
+                    continue
                 if event_type == "session.created":
                     self._log(f"ASR session created: {json.dumps(event.get('session', {}), ensure_ascii=False)}")
                     connection.send(json.dumps({"type": "session.update", "session": {
                         "sample_rate": 16000, "automatic_punctuation": True,
                     }}))
                 elif event_type == "session.updated" and recorder is None:
-                    self._log(f"ASR session configured: {json.dumps(event.get('session', {}), ensure_ascii=False)}")
-                    command = ["parec", "--raw", "--format=s16le", "--channels=1", "--rate=16000"]
-                    if self.audio_device:
-                        command.append(f"--device={self.audio_device}")
-                    self._log(f"starting microphone capture: {' '.join(command)}")
-                    recorder = subprocess.Popen(command, stdout=subprocess.PIPE)
-                    self._log(f"microphone capture process started (pid={recorder.pid})")
-                    sender = threading.Thread(
-                        target=self._send_audio, args=(recorder, connection, websocket),
-                        name="battlegazer-microphone", daemon=True,
-                    )
-                    sender.start()
+                    recorder, sender = self._start_capture(connection, websocket)
                 elif event_type == "conversation.item.input_audio_transcription.delta":
                     delta = event.get("delta", "")
-                    if delta:
-                        self._log(f"partial transcript: {delta!r}")
+                    with self._lock:
+                        generation = self._generation
+                        accepting = (not self._muted.is_set()
+                                     and self._audio_generation == generation)
+                        if delta and accepting:
+                            if not self._partial_text:
+                                self._draft_id = f"voice-draft-{self._utterance_number}"
+                            self._partial_text += delta
+                            transcript = self._partial_text
+                            draft_id = self._draft_id
+                        else:
+                            transcript = ""
+                            draft_id = self._draft_id
+                    if transcript:
+                        self._notify_transcription({
+                            "type": "speech", "id": draft_id, "status": "draft",
+                            "text": transcript,
+                        })
+                        self._log(f"partial transcript delta: {delta!r}")
                 elif event_type == "conversation.item.input_audio_transcription.completed":
-                    self._finalize(event.get("transcript"))
+                    with self._lock:
+                        generation = self._generation
+                        accepting = (not self._muted.is_set()
+                                     and self._audio_generation == generation)
+                    if accepting:
+                        self._finalize(event.get("transcript"), generation)
                 elif event_type == "input_audio_buffer.committed":
                     self._log("Nemotron committed the audio buffer; waiting for final transcript")
                 elif event_type == "error":
@@ -190,6 +362,7 @@ class VoiceInput:
             if not self._stop.is_set():
                 self._log(f"voice worker error: {type(exc).__name__}: {exc}", always=True)
         finally:
+            self._notify_state("Voice unavailable", available=False)
             self._stop.set()
             self._log("voice worker shutting down")
             if recorder is not None and recorder.poll() is None:
@@ -205,7 +378,24 @@ class VoiceInput:
                     connection.close()
                 except OSError:
                     pass
+            self._connection = None
             self._log("voice worker stopped")
+
+    def _start_capture(self, connection: object, websocket: object) -> tuple[
+        subprocess.Popen[bytes], threading.Thread
+    ]:
+        command = ["parec", "--raw", "--format=s16le", "--channels=1", "--rate=16000"]
+        if self.audio_device:
+            command.append(f"--device={self.audio_device}")
+        self._log(f"starting microphone capture: {' '.join(command)}")
+        recorder = subprocess.Popen(command, stdout=subprocess.PIPE)
+        self._log(f"microphone capture process started (pid={recorder.pid})")
+        sender = threading.Thread(
+            target=self._send_audio, args=(recorder, connection, websocket),
+            name="battlegazer-microphone", daemon=True,
+        )
+        sender.start()
+        return recorder, sender
 
     def _send_audio(self, recorder: subprocess.Popen[bytes], connection: object, websocket: object) -> None:
         try:
@@ -215,6 +405,12 @@ class VoiceInput:
             speech_active = False
             silence_bytes = 0
             while not self._stop.is_set():
+                try:
+                    ready, _, _ = select.select([recorder.stdout], [], [], 0.1)
+                except (OSError, ValueError):
+                    ready = [recorder.stdout]
+                if not ready:
+                    continue
                 chunk = recorder.stdout.read(3200)
                 if not chunk:
                     if not self._stop.is_set():
@@ -222,7 +418,13 @@ class VoiceInput:
                         self._log(f"microphone capture ended (exit status {code})", always=code != 0)
                         self._stop.set()
                     break
+                if self._muted.is_set():
+                    total_bytes += len(chunk)
+                    continue
                 connection.send(chunk, opcode=websocket.ABNF.OPCODE_BINARY)
+                with self._lock:
+                    if not self._muted.is_set():
+                        self._audio_generation = self._generation
                 total_bytes += len(chunk)
                 sample_count = len(chunk) // 2
                 samples = struct.unpack(f"<{sample_count}h", chunk[:sample_count * 2]) if sample_count else ()
@@ -233,6 +435,11 @@ class VoiceInput:
                 elif speech_active:
                     silence_bytes += len(chunk)
                     if silence_bytes >= VOICE_SILENCE_BYTES:
+                        if self._muted.is_set():
+                            connection.send(json.dumps({"type": "input_audio_buffer.clear"}))
+                            speech_active = False
+                            silence_bytes = 0
+                            continue
                         connection.send(json.dumps({"type": "input_audio_buffer.commit"}))
                         self._log("detected end of utterance; committed audio buffer")
                         speech_active = False
