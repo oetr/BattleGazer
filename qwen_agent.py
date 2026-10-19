@@ -71,6 +71,7 @@ CODEX_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
 CODEX_MODEL = "gpt-5.6-luna"
 DEFAULT_COMPACT_WHEN = 42000
 _last_unreducible_history: tuple[int, tuple[int, ...]] | None = None
+HISTORICAL_MEMORY_PREFIX = "Historical conversation memory (reference only): "
 
 
 def tool(name: str, description: str, properties: dict[str, object] | None = None,
@@ -573,17 +574,20 @@ def compact_history(messages: list[dict[str, object]], ask: Callable[..., dict[s
     durable: list[str] = []
     working = ""
     start = 1
-    if len(messages) > 1 and messages[1].get("role") == "system":
+    if len(messages) > 1:
         content = messages[1].get("content")
-        if isinstance(content, str) and content.startswith("Conversation memory: "):
+        if isinstance(content, str) and content.startswith((
+                HISTORICAL_MEMORY_PREFIX, "Conversation memory: ")):
+            prefix = (HISTORICAL_MEMORY_PREFIX if content.startswith(HISTORICAL_MEMORY_PREFIX)
+                      else "Conversation memory: ")
             try:
-                prior = json.loads(content.removeprefix("Conversation memory: "))
+                prior = json.loads(content.removeprefix(prefix))
                 if isinstance(prior, dict):
                     durable = [str(item) for item in prior.get("durable", []) if str(item).strip()]
                     working = str(prior.get("working", ""))
                     start = 2
             except (json.JSONDecodeError, TypeError):
-                working = content.removeprefix("Conversation memory: ").strip()
+                working = content.removeprefix(prefix).strip()
                 start = 2
 
     conversation = messages[start:]
@@ -625,6 +629,7 @@ def compact_history(messages: list[dict[str, object]], ask: Callable[..., dict[s
         return False
 
     retained = set(range(max(0, len(segments) - max(keep_recent, 1)), len(segments)))
+    task_start = min(request_indices, default=len(segments))
     if latest_request is not None:
         retained.add(latest_request)
         completed_before = [
@@ -635,8 +640,26 @@ def compact_history(messages: list[dict[str, object]], ask: Callable[..., dict[s
         ]
         task_start = max(completed_before) + 1 if completed_before else min(request_indices)
         retained.update(index for index in request_indices if task_start <= index <= latest_request)
+        completion_segments = [
+            index for index, segment in enumerate(segments[:latest_request])
+            if any(message.get("role") == "assistant" and message.get("content")
+                   and not message.get("tool_calls") for message in segment)
+        ]
+        if completion_segments:
+            task_start = max(task_start, completion_segments[-1] + 1)
 
     # Keep any unfinished tool batch and any tool result whose call is not in its segment.
+    def tool_failed(message: dict[str, object]) -> bool:
+        if message.get("role") != "tool":
+            return False
+        try:
+            result = json.loads(str(message.get("content", "")))
+        except (json.JSONDecodeError, TypeError):
+            return False
+        return isinstance(result, dict) and (
+            result.get("ok") is False or "error" in result or "reason" in result
+        )
+
     for index, segment in enumerate(segments):
         call_ids = {
             str(call.get("id")) for message in segment for call in (message.get("tool_calls") or [])
@@ -646,10 +669,10 @@ def compact_history(messages: list[dict[str, object]], ask: Callable[..., dict[s
                       if message.get("role") == "tool" and message.get("tool_call_id") is not None}
         if call_ids - result_ids or result_ids - call_ids:
             retained.add(index)
-        if any(message.get("role") == "tool" and
-               ('"error"' in str(message.get("content", "")) or
-                '"ok":false' in str(message.get("content", "")).replace(" ", ""))
-               for message in segment):
+        failed = any(tool_failed(message) for message in segment)
+        if failed and index < task_start:
+            retained.discard(index)
+        elif failed and index >= task_start:
             retained.add(index)
 
     recent_messages = [message for index, segment in enumerate(segments) if index in retained
@@ -668,7 +691,7 @@ def compact_history(messages: list[dict[str, object]], ask: Callable[..., dict[s
         content = message.get("content")
         if isinstance(content, list):
             content = " ".join(str(part.get("text", "[image omitted]")) for part in content)
-        if message.get("role") == "tool" and '"error"' not in str(content):
+        if message.get("role") == "tool" and not tool_failed(message):
             content = str(content)[:500]
         return {key: value for key, value in message.items() if key != "content"} | {"content": content}
 
@@ -699,45 +722,60 @@ def compact_history(messages: list[dict[str, object]], ask: Callable[..., dict[s
     try:
         after_tokens: int | None = None
         response = ask(prompt, [])
-        raw_memory = str(response.get("content") or "").strip()
+        raw_memory = response.get("content")
+        if not isinstance(raw_memory, str):
+            raise ValueError("summary content is not text")
+        raw_memory = raw_memory.strip()
         if not raw_memory:
             raise ValueError("empty summary")
-        try:
-            update = json.loads(raw_memory)
-        except json.JSONDecodeError:
-            update = {"working_summary": raw_memory}
+        update = json.loads(raw_memory)
         if not isinstance(update, dict):
             raise ValueError("summary is not a JSON object")
+        expected_fields = {"durable_additions", "durable_updates", "durable_removals", "working_summary"}
+        if set(update) != expected_fields:
+            raise ValueError("summary fields do not match the expected structure")
+        if (not isinstance(update["durable_additions"], list)
+                or not all(isinstance(fact, str) and fact.strip()
+                           for fact in update["durable_additions"])):
+            raise ValueError("durable_additions must contain non-empty strings")
+        if (not isinstance(update["durable_removals"], list)
+                or not all(isinstance(fact, str) and fact.strip()
+                           for fact in update["durable_removals"])):
+            raise ValueError("durable_removals must contain non-empty strings")
+        if (not isinstance(update["durable_updates"], list)
+                or not all(isinstance(item, dict) and set(item) == {"old", "new"}
+                           and isinstance(item["old"], str) and item["old"].strip()
+                           and isinstance(item["new"], str) and item["new"].strip()
+                           for item in update["durable_updates"])):
+            raise ValueError("durable_updates must contain old/new string pairs")
+        if not isinstance(update["working_summary"], str) or not update["working_summary"].strip():
+            raise ValueError("working_summary must be a non-empty string")
 
         next_durable = list(durable)
         removals = update.get("durable_removals", [])
-        if isinstance(removals, list):
-            next_durable = [fact for fact in next_durable if fact not in removals]
+        next_durable = [fact for fact in next_durable if fact not in removals]
         updates = update.get("durable_updates", [])
-        if isinstance(updates, list):
-            for item in updates:
-                if (isinstance(item, dict) and isinstance(item.get("old"), str)
-                        and isinstance(item.get("new"), str) and item["old"] in next_durable):
-                    next_durable[next_durable.index(item["old"])] = item["new"]
+        for item in updates:
+            if item["old"] not in next_durable:
+                raise ValueError("durable update does not refer to an existing fact")
+            next_durable[next_durable.index(item["old"])] = item["new"].strip()
         additions = update.get("durable_additions", [])
-        if isinstance(additions, list):
-            for fact in additions:
-                if isinstance(fact, str) and fact.strip() and fact not in next_durable:
-                    next_durable.append(fact.strip())
-        next_working = str(update.get("working_summary", "")).strip()
-        if not next_working:
-            raise ValueError("empty working summary")
+        for fact in additions:
+            fact = fact.strip()
+            if fact not in next_durable:
+                next_durable.append(fact)
+        next_working = update["working_summary"].strip()
 
         candidate = [system, {
-            "role": "system",
-            "content": "Conversation memory: " + json.dumps(
+            "role": "assistant",
+            "content": HISTORICAL_MEMORY_PREFIX + json.dumps(
                 {"durable": next_durable, "working": next_working}, ensure_ascii=False,
                 separators=(",", ":")),
         }, *recent_messages]
         after_tokens = token_count(candidate)
-        if after_tokens >= before_tokens:
+        if after_tokens * 10 > before_tokens * 9:
             _last_unreducible_history = signature
-            raise ValueError("compaction did not reduce estimated context")
+            raise ValueError("compaction reduced estimated context by less than 10 percent")
     except Exception as exc:
         after_label = str(after_tokens) if after_tokens is not None else "unknown"
         print(f"[compaction] status=failed tokens={before_tokens}->{after_label} messages={len(messages)}->"

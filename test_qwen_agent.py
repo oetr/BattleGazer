@@ -38,7 +38,8 @@ class QwenAgentTests(unittest.TestCase):
 
     @staticmethod
     def _memory(messages):
-        return json.loads(messages[1]["content"].removeprefix("Conversation memory: "))
+        return json.loads(messages[1]["content"].removeprefix(
+            qwen_agent.HISTORICAL_MEMORY_PREFIX))
 
     def _large_history(self):
         return [
@@ -500,6 +501,7 @@ class QwenAgentTests(unittest.TestCase):
             messages,
             lambda prompt, tools: (summaries.append(prompt), {"content": json.dumps({
                 "durable_additions": ["Call me Alex; use short replies."],
+                "durable_updates": [], "durable_removals": [],
                 "working_summary": "Moved pointer.",
             })})[1],
             lambda current: sum(len(str(message.get("content", ""))) for message in current),
@@ -516,11 +518,16 @@ class QwenAgentTests(unittest.TestCase):
         messages = self._large_history()
         memory_updates = iter([
             {"durable_additions": ["Use concise replies.", "Never infer image contents."],
+             "durable_updates": [], "durable_removals": [],
              "working_summary": "Completed old tasks; current task remains active."},
-            {"working_summary": "Reviewed the initial files."},
-            {"working_summary": "Tests are being updated."},
-            {"working_summary": "The first test run passed."},
-            {"working_summary": "Final verification is ongoing."},
+            {"durable_additions": [], "durable_updates": [], "durable_removals": [],
+             "working_summary": "Reviewed the initial files."},
+            {"durable_additions": [], "durable_updates": [], "durable_removals": [],
+             "working_summary": "Tests are being updated."},
+            {"durable_additions": [], "durable_updates": [], "durable_removals": [],
+             "working_summary": "The first test run passed."},
+            {"durable_additions": [], "durable_updates": [], "durable_removals": [],
+             "working_summary": "Final verification is ongoing."},
         ])
         for step, update in enumerate(memory_updates):
             response = json.dumps(update)
@@ -529,9 +536,12 @@ class QwenAgentTests(unittest.TestCase):
                 self._context_size, compact_when=1,
             ))
             self.assertEqual(messages[0], original_system)
-            prompt = [{"role": "user", "content": f"New work note {step}: " + "details " * 400}]
-            messages.extend(prompt)
-            messages.append({"role": "assistant", "content": "Acknowledged."})
+            messages.extend([
+                {"role": "assistant", "content": "The current task is complete."},
+                {"role": "user", "content": f"Completed work note {step}: " + "details " * 400},
+                {"role": "assistant", "content": "That work note is complete."},
+                {"role": "user", "content": f"Continue with task {step + 1}."},
+            ])
         durable = self._memory(messages)["durable"]
         self.assertEqual(durable, ["Use concise replies.", "Never infer image contents."])
         self.assertEqual(messages[0], original_system)
@@ -541,6 +551,7 @@ class QwenAgentTests(unittest.TestCase):
         self.assertTrue(compact_history(
             messages, lambda prompt, tools: {"content": json.dumps({
                 "durable_additions": ["Use concise replies."],
+                "durable_updates": [], "durable_removals": [],
                 "working_summary": "Old work completed.",
             })}, self._context_size, compact_when=1,
         ))
@@ -554,7 +565,9 @@ class QwenAgentTests(unittest.TestCase):
         prompt_capture = []
         self.assertTrue(compact_history(
             messages, lambda prompt, tools: (prompt_capture.append(prompt), {"content": json.dumps({
+                "durable_additions": [],
                 "durable_updates": [{"old": "Use concise replies.", "new": "Use detailed replies."}],
+                "durable_removals": [],
                 "working_summary": "Newer task completed; current task continues.",
             })})[1], self._context_size, compact_when=1,
         ))
@@ -580,6 +593,7 @@ class QwenAgentTests(unittest.TestCase):
         before = self._context_size(messages)
         self.assertTrue(compact_history(
             messages, lambda prompt, tools: {"content": json.dumps({
+                "durable_additions": [], "durable_updates": [], "durable_removals": [],
                 "working_summary": "Several desktop checks completed; the requested task remains in progress."
             })}, self._context_size, compact_when=100,
         ))
@@ -599,26 +613,119 @@ class QwenAgentTests(unittest.TestCase):
         ))
         self.assertEqual(messages, original)
 
-    def test_failed_tool_interaction_is_not_discarded(self) -> None:
+    def test_malformed_summary_cannot_drop_existing_durable_instructions(self) -> None:
+        for response in (
+            "The user prefers short answers.",
+            json.dumps({"durable_additions": [], "working_summary": "Done."}),
+            json.dumps({"durable_additions": "not an array", "durable_updates": [],
+                        "durable_removals": [], "working_summary": "Done."}),
+        ):
+            with self.subTest(response=response):
+                messages = self._large_history()
+                messages.insert(1, {"role": "assistant", "content": qwen_agent.HISTORICAL_MEMORY_PREFIX + json.dumps({
+                    "durable": ["Never infer image contents."],
+                    "working": "A task is in progress.",
+                })})
+                original = json.loads(json.dumps(messages))
+                self.assertFalse(compact_history(
+                    messages, lambda prompt, tools: {"content": response},
+                    self._context_size, compact_when=1,
+                ))
+                self.assertEqual(messages, original)
+
+    def test_completed_failed_tool_interaction_is_summarized_with_diagnostic(self) -> None:
         messages = self._large_history()
         failure = [
             {"role": "user", "content": "A failed old action."},
             {"role": "assistant", "tool_calls": [{"id": "failed-1", "function": {
                 "name": "click", "arguments": '{"button":"left"}'}}]},
             {"role": "tool", "tool_call_id": "failed-1", "name": "click",
-             "content": '{"ok":false,"error":"permission denied"}'},
+             "content": '{"ok":false,"reason":"permission denied"}'},
         ]
         messages[3:3] = failure
+        prompts = []
+        self.assertTrue(compact_history(
+            messages, lambda prompt, tools: (prompts.append(prompt), {"content": json.dumps({
+                "durable_additions": [], "durable_updates": [], "durable_removals": [],
+                "working_summary": "Older successful tasks completed."
+            })})[1], self._context_size, compact_when=1,
+        ))
+        compacted = json.dumps(messages, ensure_ascii=False)
+        summary_input = json.dumps(prompts[0], ensure_ascii=False)
+        self.assertNotIn("failed-1", compacted)
+        self.assertNotIn("permission denied", compacted)
+        self.assertIn("failed-1", summary_input)
+        self.assertIn("permission denied", summary_input)
+
+    def test_completed_errors_do_not_accumulate_across_compactions(self) -> None:
+        messages = self._large_history()
+        for index in range(4):
+            call_id = f"old-failure-{index}"
+            diagnostic = f"diagnostic-{index}-" + "detail " * 200
+            messages.extend([
+                {"role": "assistant", "content": "The current task is complete."},
+                {"role": "user", "content": f"Start completed task {index}."},
+                {"role": "assistant", "tool_calls": [{"id": call_id, "function": {
+                    "name": "click", "arguments": '{"button":"left"}'}}]},
+                {"role": "tool", "tool_call_id": call_id, "name": "click",
+                 "content": json.dumps({"ok": False, "error": diagnostic})},
+                {"role": "assistant", "content": f"Task {index} is resolved."},
+                {"role": "user", "content": f"Continue with task {index}."},
+            ])
+            summary_prompt = []
+            self.assertTrue(compact_history(
+                messages, lambda prompt, tools: (summary_prompt.append(prompt), {
+                    "content": json.dumps({
+                        "durable_additions": [], "durable_updates": [], "durable_removals": [],
+                        "working_summary": f"Task {index} resolved; current work continues.",
+                    })
+                })[1], self._context_size, compact_when=1,
+            ))
+            history = json.dumps(messages, ensure_ascii=False)
+            self.assertNotIn(call_id, history)
+            self.assertNotIn(diagnostic, history)
+            self.assertIn(call_id, json.dumps(summary_prompt[0], ensure_ascii=False))
+            self.assertIn(diagnostic, json.dumps(summary_prompt[0], ensure_ascii=False))
+
+    def test_active_task_failure_remains_available(self) -> None:
+        messages = [
+            {"role": "system", "content": "original"},
+            {"role": "user", "content": "Handle this task."},
+            {"role": "assistant", "tool_calls": [{"id": "old-call", "function": {
+                "name": "desktop_state", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "old-call", "name": "desktop_state",
+             "content": '{"ok":true,"result":"' + "old output " * 800 + '"}'},
+            {"role": "assistant", "content": "The earlier check completed."},
+            {"role": "assistant", "tool_calls": [{"id": "active-fail", "function": {
+                "name": "click", "arguments": '{"button":"left"}'}}]},
+            {"role": "tool", "tool_call_id": "active-fail", "name": "click",
+             "content": '{"ok":false,"error":"active permission failure"}'},
+        ]
         self.assertTrue(compact_history(
             messages, lambda prompt, tools: {"content": json.dumps({
-                "working_summary": "Older successful tasks completed."
-            })}, self._context_size, compact_when=1,
+                "durable_additions": [], "durable_updates": [], "durable_removals": [],
+                "working_summary": "The active action failed and remains unresolved.",
+            })}, self._context_size, compact_when=1, keep_recent=1,
         ))
-        self.assertIn("permission denied", json.dumps(messages, ensure_ascii=False))
-        call = next(call for message in messages for call in message.get("tool_calls", [])
-                    if call.get("id") == "failed-1")
-        result = next(message for message in messages if message.get("tool_call_id") == "failed-1")
-        self.assertEqual(result["name"], call["function"]["name"])
+        self.assertIn("active permission failure", json.dumps(messages, ensure_ascii=False))
+
+    def test_compaction_requires_ten_percent_context_reduction(self) -> None:
+        messages = self._large_history()
+        original = json.loads(json.dumps(messages))
+        base = self._context_size(messages)
+        candidate_size = [int(base * 0.95)]
+
+        def token_count(current):
+            return base if current is messages else candidate_size[0]
+
+        summary = json.dumps({
+            "durable_additions": [], "durable_updates": [], "durable_removals": [],
+            "working_summary": "Brief summary.",
+        })
+        self.assertFalse(compact_history(
+            messages, lambda prompt, tools: {"content": summary}, token_count, compact_when=1,
+        ))
+        self.assertEqual(messages, original)
 
     def test_backend_compaction_paths_preserve_system_message_and_tools(self) -> None:
         for backend in ("chat", "codex"):
@@ -628,6 +735,7 @@ class QwenAgentTests(unittest.TestCase):
                 captured = []
                 response = {"content": json.dumps({
                     "durable_additions": ["Do not guess."],
+                    "durable_updates": [], "durable_removals": [],
                     "working_summary": "Old actions completed; current request remains.",
                 })}
                 if backend == "chat":
@@ -664,6 +772,7 @@ class QwenAgentTests(unittest.TestCase):
         ])
         self.assertTrue(compact_history(
             messages, lambda prompt, tools: {"content": json.dumps({
+                "durable_additions": [], "durable_updates": [], "durable_removals": [],
                 "working_summary": "Completed older tasks; the current action is pending."
             })}, self._context_size, compact_when=1,
         ))
@@ -782,6 +891,7 @@ class QwenAgentTests(unittest.TestCase):
         captured = []
         self.assertTrue(compact_history(
             messages, lambda prompt, tools: (captured.append(prompt), {"content": json.dumps({
+                "durable_additions": [], "durable_updates": [], "durable_removals": [],
                 "working_summary": "The first screenshot task completed; current inspection is in progress."
             })})[1], self._context_size, compact_when=1,
         ))
