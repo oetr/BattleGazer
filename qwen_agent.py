@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Callable
 
 from desktop_control import send_command, socket_path
+from conversation_window import ConversationHistory
 from voice_input import SpeechEvent, VoiceInput
 
 SYSTEM_PROMPT = (
@@ -953,6 +954,24 @@ def append_speech_events(messages: list[dict[str, object]], events: list[SpeechE
         })
 
 
+def publish_conversation_event(event: dict[str, object],
+                               send: Callable[..., dict[str, object]] = send_command) -> bool:
+    try:
+        response = send({"command": "conversation_event", "event": event})
+        return bool(response.get("ok", False))
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def event_tool_description(name: str, arguments: dict[str, object],
+                            result: dict[str, object] | None = None) -> str:
+    if result is not None:
+        detail = tool_details(name, arguments, result)
+        if detail:
+            return detail[:200]
+    return short_action(name, arguments)[:200]
+
+
 def run_turn(messages: list[dict[str, object]],
              ask: Callable[[list[dict[str, object]], list[dict[str, object]]], dict[str, object]] = chat,
              desktop: Callable[[str, dict[str, object]], dict[str, object]] = call_desktop,
@@ -961,7 +980,14 @@ def run_turn(messages: list[dict[str, object]],
              on_thinking: Callable[[str], None] | None = None,
              deepseek_screenshots: bool = False,
              voice: VoiceInput | None = None,
-             speech_cursor: list[int] | None = None) -> str:
+             speech_cursor: list[int] | None = None,
+             on_conversation_event: Callable[[dict[str, object]], None] | None = None) -> str:
+    def emit(event: dict[str, object]) -> None:
+        if on_conversation_event is not None:
+            on_conversation_event(event)
+        else:
+            publish_conversation_event(event)
+
     calls = 0
     pending_calls: list[dict[str, object]] = []
     pending_response: dict[str, object] | None = None
@@ -984,7 +1010,15 @@ def run_turn(messages: list[dict[str, object]],
         if not events:
             return False
         append_speech_events(messages, events)
+        for event in events:
+            voice_event_id = event.event_id or f"voice-{event.revision}"
+            emit({
+                "type": "speech", "id": voice_event_id,
+                "status": "sent", "text": event.text,
+            })
         speech_cursor[0] = events[-1].revision
+        if hasattr(voice, "acknowledge"):
+            voice.acknowledge(speech_cursor[0])
         for event in events:
             metadata = []
             if event.gaze is not None:
@@ -1042,6 +1076,20 @@ def run_turn(messages: list[dict[str, object]],
         print(f"[reconsider] returned calls: {describe_tool_calls(returned_calls)}", flush=True)
         if response.get("content"):
             print(f"[reconsider] returned text: {str(response['content'])[:300]!r}", flush=True)
+        returned_signatures = set(after_signature)
+        for pending in unexecuted:
+            if tool_call_signature(pending) not in returned_signatures:
+                pending_name = str(pending.get("function", {}).get("name", "tool"))
+                try:
+                    pending_args = json.loads(pending.get("function", {}).get("arguments") or "{}")
+                except (TypeError, json.JSONDecodeError):
+                    pending_args = {}
+                emit({
+                    "type": "tool", "id": f"tool-{pending.get('id', tool_call_signature(pending))}",
+                    "name": pending_name,
+                    "description": event_tool_description(pending_name, pending_args),
+                    "status": "cancelled",
+                })
         debug_voice("sent a speech reconsideration request to the LLM")
         return response
 
@@ -1055,6 +1103,21 @@ def run_turn(messages: list[dict[str, object]],
             debug_voice(f"sending LLM request with {len(messages)} conversation messages")
             pending_response = ask(messages, TOOLS)
             pending_calls = list(pending_response.get("tool_calls") or [])
+            for pending in pending_calls:
+                function = pending.get("function", {})
+                tool_name = str(function.get("name", "tool"))
+                try:
+                    arguments = json.loads(function.get("arguments") or "{}")
+                    if not isinstance(arguments, dict):
+                        arguments = {}
+                except (TypeError, json.JSONDecodeError):
+                    arguments = {}
+                emit({
+                    "type": "tool", "id": f"tool-{pending.get('id', tool_call_signature(pending))}",
+                    "name": tool_name,
+                    "description": event_tool_description(tool_name, arguments),
+                    "status": "proposed",
+                })
 
         if collect_speech():
             pending_response = reconsider(pending_response, pending_calls)
@@ -1068,6 +1131,9 @@ def run_turn(messages: list[dict[str, object]],
                 continue
             answer = pending_response.get("content") or ""
             messages.append(pending_response)
+            if answer:
+                emit({"type": "message", "id": f"agent-{time.time_ns()}",
+                      "role": "assistant", "text": str(answer), "status": "sent"})
             return str(answer)
 
         if collect_speech():
@@ -1102,6 +1168,11 @@ def run_turn(messages: list[dict[str, object]],
             gate_result = "this call was not in the reconsideration response"
         else:
             gate_result = "no new finalized speech observed at the execution gate"
+        tool_event_id = f"tool-{call_id or calls}"
+        emit({
+            "type": "tool", "id": tool_event_id, "name": str(name),
+            "description": event_tool_description(str(name), arguments), "status": "running",
+        })
         print(f"[tool] ABOUT TO EXECUTE {describe_tool_calls([call])} ({gate_result})", flush=True)
         if last_reconsideration_calls:
             last_reconsideration_calls.remove(signature)
@@ -1124,6 +1195,11 @@ def run_turn(messages: list[dict[str, object]],
             duration = arguments.get("duration", 0)
         details = tool_details(name, arguments, result) if arguments_valid else ""
         suffix = f" — {details}" if details else ""
+        emit({
+            "type": "tool", "id": tool_event_id, "name": str(name),
+            "description": event_tool_description(str(name), arguments, result),
+            "status": "completed" if result.get("ok") else "failed",
+        })
         print(f"Tool {name}: {'OK' if result.get('ok') else 'FAILED'}{suffix}")
         if (result.get("ok") and name == "scroll"
                 and isinstance(duration, (int, float)) and not isinstance(duration, bool)
@@ -1249,6 +1325,20 @@ def main() -> None:
 
     def record_usage(usage: dict[str, object]) -> None:
         update_token_usage(token_totals, usage)
+    def send_event(event: dict[str, object]) -> None:
+        try:
+            send({"command": "conversation_event", "event": event})
+        except (OSError, RuntimeError, ValueError):
+            pass
+
+    def relay_voice_event(event: dict[str, object]) -> None:
+        if event.get("type") == "voice_state":
+            try:
+                send({"command": "voice_status", **event})
+            except (OSError, RuntimeError, ValueError):
+                pass
+        else:
+            send_event(event)
 
     def show_status(user: str | None = None, agent: str | None = None,
                     action: str | None = None) -> None:
@@ -1274,20 +1364,40 @@ def main() -> None:
             show_status(agent="tool error", action=str(result.get("error", "failed"))[:64])
         return result
 
-    voice = VoiceInput(args.socket, debug=args.voice_debug)
+    voice = VoiceInput(
+        args.socket, debug=args.voice_debug, event_sender=relay_voice_event,
+    )
     speech_cursor = [voice.revision]
+    typed_messages: list[str] = []
     try:
         voice.start()
         print("Nemotron voice listener starting.", file=sys.stderr, flush=True)
     except RuntimeError as exc:
         print(f"Voice input unavailable: {exc}", file=sys.stderr)
+        try:
+            send({"command": "voice_status", "muted": False,
+                  "available": False, "status": "Voice unavailable"})
+        except (OSError, RuntimeError, ValueError):
+            pass
         voice = None
 
     try:
         while True:
-            print("You> ", end="", flush=True)
             try:
-                while True:
+                pending = send({"command": "take_typed_messages"}).get("messages", [])
+            except (OSError, RuntimeError, ValueError):
+                pending = []
+            if pending:
+                typed_messages.extend(pending)
+            if typed_messages:
+                typed_item = typed_messages.pop(0)
+                user = typed_item["text"]
+            else:
+                typed_item = None
+                print("You> ", end="", flush=True)
+                user = None
+            try:
+                while user is None:
                     readable, _, _ = select.select([sys.stdin], [], [], 0.5)
                     if readable:
                         line = sys.stdin.readline()
@@ -1299,10 +1409,22 @@ def main() -> None:
                     if voice is not None and voice.events_since(speech_cursor[0]):
                         user = ""
                         break
+                    try:
+                        pending = send({"command": "take_typed_messages"}).get("messages", [])
+                    except (OSError, RuntimeError, ValueError):
+                        pending = []
+                    if pending:
+                        typed_messages.extend(pending)
+                        typed_item = typed_messages.pop(0)
+                        user = typed_item["text"]
+                        break
             except (EOFError, KeyboardInterrupt):
                 print()
                 return
             if user:
+                identifier = typed_item.get("id") if "typed_item" in locals() else None
+                send_event({"type": "message", "id": identifier or f"typed-{time.time_ns()}",
+                            "role": "user", "text": user, "status": "sent"})
                 history.append({"role": "user", "content": user})
             elif voice is None:
                 continue
@@ -1311,6 +1433,12 @@ def main() -> None:
                 if not speech:
                     continue
                 user = " ".join(event.text for event in speech)
+                speech_cursor[0] = speech[-1].revision
+                if hasattr(voice, "acknowledge"):
+                    voice.acknowledge(speech_cursor[0])
+                for event in speech:
+                    send_event({"type": "speech", "id": event.event_id or f"voice-{event.revision}",
+                                "status": "sent", "text": event.text})
             token_totals.update(context=0, input=0, cached=0, output=0)
             show_status(user=user, agent="thinking", action="")
             try:
@@ -1335,6 +1463,7 @@ def main() -> None:
                     deepseek_screenshots=deepseek_screenshots,
                     voice=voice,
                     speech_cursor=speech_cursor,
+                    on_conversation_event=send_event,
                 )
             except RuntimeError as exc:
                 print(f"AI> I stopped this request: {exc}")
