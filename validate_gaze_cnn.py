@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from collections import defaultdict
 from pathlib import Path
 from typing import Sequence
@@ -178,6 +179,57 @@ def _evaluate(
     return np.concatenate(errors) if errors else np.empty(0, dtype=np.float64)
 
 
+class ProgressReporter:
+    def __init__(self, total_epochs: int) -> None:
+        self.total_epochs = total_epochs
+        self.completed_epochs = 0
+        self.started_at = time.monotonic()
+        self.interactive = sys.stdout.isatty()
+        self.report_interval = max(1, total_epochs // 100)
+
+    @staticmethod
+    def _format_duration(seconds: float) -> str:
+        seconds = max(0, int(seconds))
+        hours, remainder = divmod(seconds, 3600)
+        minutes, seconds = divmod(remainder, 60)
+        if hours:
+            return f"{hours}h{minutes:02d}m"
+        if minutes:
+            return f"{minutes}m{seconds:02d}s"
+        return f"{seconds}s"
+
+    def update(
+        self,
+        seed_index: int,
+        seed_count: int,
+        fold_index: int,
+        fold_count: int,
+        policy: str,
+        epoch: int,
+        epoch_count: int,
+    ) -> None:
+        self.completed_epochs += 1
+        if not self.interactive and (
+            self.completed_epochs % self.report_interval != 0
+            and epoch != epoch_count
+        ):
+            return
+        elapsed = time.monotonic() - self.started_at
+        fraction = self.completed_epochs / self.total_epochs
+        remaining = elapsed / self.completed_epochs * (self.total_epochs - self.completed_epochs)
+        message = (
+            f"seed {seed_index + 1}/{seed_count} · fold {fold_index + 1}/{fold_count} · "
+            f"{policy} · epoch {epoch}/{epoch_count} · "
+            f"{self.completed_epochs}/{self.total_epochs} ({fraction:.1%}) · "
+            f"elapsed {self._format_duration(elapsed)} · "
+            f"ETA {self._format_duration(remaining)}"
+        )
+        ending = "\r" if self.interactive else "\n"
+        print(message, end=ending, flush=True)
+        if self.completed_epochs == self.total_epochs and self.interactive:
+            print(flush=True)
+
+
 def compare_learning_rates(
     archive_path: Path,
     epochs: int = 20,
@@ -207,10 +259,16 @@ def compare_learning_rates(
     loss_function = nn.MSELoss()
     errors_by_policy: dict[str, list[float]] = {policy: [] for policy in LEARNING_RATE_POLICIES}
     repeat_means: dict[str, list[float]] = {policy: [] for policy in LEARNING_RATE_POLICIES}
+    progress = ProgressReporter(seeds * len(folds) * len(LEARNING_RATE_POLICIES) * epochs)
 
     print(
         f"Spatial CV: {len(images)} paired samples, {len(folds)} held-out cells, "
         f"{seeds} initialization seed(s), {epochs} epochs, device={device}.",
+        flush=True,
+    )
+    print(
+        f"Training progress: 0/{progress.total_epochs} epochs (0.0%), "
+        "seed/fold/policy/epoch and ETA will update below.",
         flush=True,
     )
     if len(images) < 30 or len(folds) < 5:
@@ -252,7 +310,7 @@ def compare_learning_rates(
                 model.load_state_dict(initial_state)
                 optimizer, scheduler = _policy_optimizer(policy, model.parameters(), epochs)
                 model.train()
-                for order in epoch_orders:
+                for epoch_index, order in enumerate(epoch_orders):
                     for start in range(0, len(training_indices), batch_size):
                         indices = order[start:start + batch_size]
                         optimizer.zero_grad(set_to_none=True)
@@ -262,6 +320,10 @@ def compare_learning_rates(
                         optimizer.step()
                     if scheduler is not None:
                         scheduler.step()
+                    progress.update(
+                        seed_index, seeds, fold_index, len(folds), policy,
+                        epoch_index + 1, epochs,
+                    )
                 errors = _evaluate(
                     model, validation_images, validation_features, validation_targets,
                     pixel_scale, batch_size,
