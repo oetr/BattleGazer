@@ -32,6 +32,26 @@ class FakeVoice:
 
 
 class QwenAgentTests(unittest.TestCase):
+    @staticmethod
+    def _context_size(messages):
+        return sum(len(json.dumps(message, ensure_ascii=False)) for message in messages)
+
+    @staticmethod
+    def _memory(messages):
+        return json.loads(messages[1]["content"].removeprefix("Conversation memory: "))
+
+    def _large_history(self):
+        return [
+            {"role": "system", "content": "immutable original system prompt"},
+            {"role": "user", "content": "Always use concise replies and never infer image contents."},
+            {"role": "assistant", "content": "Understood."},
+            {"role": "user", "content": "An old completed task."},
+            {"role": "assistant", "content": "Old result. " * 500},
+            {"role": "user", "content": "A second completed task."},
+            {"role": "assistant", "content": "Second result. " * 500},
+            {"role": "user", "content": "Continue the current task."},
+        ]
+
     def test_tool_result_is_returned_before_the_final_answer(self) -> None:
         requests = []
         responses = iter((
@@ -374,21 +394,24 @@ class QwenAgentTests(unittest.TestCase):
     def test_context_compaction_keeps_recent_turns_and_summarized_memory(self) -> None:
         messages = [
             {"role": "system", "content": "base prompt"},
-            {"role": "user", "content": "Always call me Alex; use short replies."},
+            {"role": "user", "content": "Always call me Alex; use short replies. " + "Obsolete detail. " * 100},
             {"role": "assistant", "content": "Understood."},
             {"role": "user", "content": "Move the pointer to the terminal."},
             {"role": "assistant", "tool_calls": [{"id": "m1", "function": {
                 "name": "move_pointer", "arguments": '{"monitor":0,"x":20,"y":30}'}}]},
             {"role": "tool", "tool_call_id": "m1", "name": "move_pointer",
-             "content": '{"ok":true,"mouse":{"monitor":0,"x":20,"y":30}}'},
+             "content": '{"ok":true,"mouse":{"monitor":0,"x":20,"y":30}}' + " verbose obsolete output" * 100},
             {"role": "assistant", "content": "Moved it."},
             {"role": "user", "content": "Now click it."},
         ]
         summaries = []
         compacted = compact_history(
             messages,
-            lambda prompt, tools: (summaries.append(prompt), {"content": "User is Alex and prefers short replies. Recent action: pointer moved to terminal."})[1],
-            lambda current: 1000,
+            lambda prompt, tools: (summaries.append(prompt), {"content": json.dumps({
+                "durable_additions": ["Call me Alex; use short replies."],
+                "working_summary": "Moved pointer.",
+            })})[1],
+            lambda current: sum(len(str(message.get("content", ""))) for message in current),
             compact_when=100,
             keep_recent=2,
         )
@@ -397,14 +420,175 @@ class QwenAgentTests(unittest.TestCase):
         self.assertEqual(messages[-1]["content"], "Now click it.")
         self.assertTrue(any(message.get("tool_call_id") == "m1" for message in messages))
 
+    def test_five_compactions_preserve_durable_constraints_and_system_prompt(self) -> None:
+        original_system = {"role": "system", "content": "immutable original system prompt"}
+        messages = self._large_history()
+        memory_updates = iter([
+            {"durable_additions": ["Use concise replies.", "Never infer image contents."],
+             "working_summary": "Completed old tasks; current task remains active."},
+            {"working_summary": "Reviewed the initial files."},
+            {"working_summary": "Tests are being updated."},
+            {"working_summary": "The first test run passed."},
+            {"working_summary": "Final verification is ongoing."},
+        ])
+        for step, update in enumerate(memory_updates):
+            response = json.dumps(update)
+            self.assertTrue(compact_history(
+                messages, lambda prompt, tools, response=response: {"content": response},
+                self._context_size, compact_when=1,
+            ))
+            self.assertEqual(messages[0], original_system)
+            prompt = [{"role": "user", "content": f"New work note {step}: " + "details " * 400}]
+            messages.extend(prompt)
+            messages.append({"role": "assistant", "content": "Acknowledged."})
+        durable = self._memory(messages)["durable"]
+        self.assertEqual(durable, ["Use concise replies.", "Never infer image contents."])
+        self.assertEqual(messages[0], original_system)
+
+    def test_new_instruction_and_correction_update_durable_memory(self) -> None:
+        messages = self._large_history()
+        self.assertTrue(compact_history(
+            messages, lambda prompt, tools: {"content": json.dumps({
+                "durable_additions": ["Use concise replies."],
+                "working_summary": "Old work completed.",
+            })}, self._context_size, compact_when=1,
+        ))
+        messages.extend([
+            {"role": "user", "content": "Correction: use detailed replies, not concise replies."},
+            {"role": "assistant", "content": "Understood."},
+            {"role": "user", "content": "Another long completed task."},
+            {"role": "assistant", "content": "Details. " * 600},
+            {"role": "user", "content": "Keep working."},
+        ])
+        prompt_capture = []
+        self.assertTrue(compact_history(
+            messages, lambda prompt, tools: (prompt_capture.append(prompt), {"content": json.dumps({
+                "durable_updates": [{"old": "Use concise replies.", "new": "Use detailed replies."}],
+                "working_summary": "Newer task completed; current task continues.",
+            })})[1], self._context_size, compact_when=1,
+        ))
+        durable = self._memory(messages)["durable"]
+        self.assertEqual(durable, ["Use detailed replies."])
+        self.assertIn("Correction", json.dumps(prompt_capture[0], ensure_ascii=False))
+
+    def test_single_long_task_compacts_and_retains_recent_tool_pair(self) -> None:
+        messages = [
+            {"role": "system", "content": "immutable original system prompt"},
+            {"role": "user", "content": "Please complete this single task."},
+        ]
+        for index in range(5):
+            call_id = f"call-{index}"
+            messages.extend([
+                {"role": "assistant", "content": "Inspecting."},
+                {"role": "assistant", "tool_calls": [{"id": call_id, "function": {
+                    "name": "desktop_state", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": call_id, "name": "desktop_state",
+                 "content": '{"ok":true,"result":"' + "verbose output " * 200 + '"}'},
+            ])
+        messages.append({"role": "assistant", "content": "Still working."})
+        before = self._context_size(messages)
+        self.assertTrue(compact_history(
+            messages, lambda prompt, tools: {"content": json.dumps({
+                "working_summary": "Several desktop checks completed; the requested task remains in progress."
+            })}, self._context_size, compact_when=100,
+        ))
+        self.assertEqual(messages[0]["content"], "immutable original system prompt")
+        self.assertEqual(messages[-1]["content"], "Still working.")
+        self.assertLess(self._context_size(messages), before)
+        calls = {call["id"] for message in messages for call in message.get("tool_calls", [])}
+        results = {message["tool_call_id"] for message in messages if message.get("role") == "tool"}
+        self.assertEqual(calls, results)
+
+    def test_failed_compaction_leaves_history_unchanged(self) -> None:
+        messages = self._large_history()
+        original = json.loads(json.dumps(messages))
+        self.assertFalse(compact_history(
+            messages, lambda prompt, tools: (_ for _ in ()).throw(RuntimeError("mock failure")),
+            self._context_size, compact_when=1,
+        ))
+        self.assertEqual(messages, original)
+
+    def test_failed_tool_interaction_is_not_discarded(self) -> None:
+        messages = self._large_history()
+        failure = [
+            {"role": "user", "content": "A failed old action."},
+            {"role": "assistant", "tool_calls": [{"id": "failed-1", "function": {
+                "name": "click", "arguments": '{"button":"left"}'}}]},
+            {"role": "tool", "tool_call_id": "failed-1", "name": "click",
+             "content": '{"ok":false,"error":"permission denied"}'},
+        ]
+        messages[3:3] = failure
+        self.assertTrue(compact_history(
+            messages, lambda prompt, tools: {"content": json.dumps({
+                "working_summary": "Older successful tasks completed."
+            })}, self._context_size, compact_when=1,
+        ))
+        self.assertIn("permission denied", json.dumps(messages, ensure_ascii=False))
+        call = next(call for message in messages for call in message.get("tool_calls", [])
+                    if call.get("id") == "failed-1")
+        result = next(message for message in messages if message.get("tool_call_id") == "failed-1")
+        self.assertEqual(result["name"], call["function"]["name"])
+
+    def test_backend_compaction_paths_preserve_system_message_and_tools(self) -> None:
+        for backend in ("chat", "codex"):
+            with self.subTest(backend=backend):
+                messages = self._large_history()
+                original_system = dict(messages[0])
+                captured = []
+                response = {"content": json.dumps({
+                    "durable_additions": ["Do not guess."],
+                    "working_summary": "Old actions completed; current request remains.",
+                })}
+                if backend == "chat":
+                    with patch.object(qwen_agent, "estimate_tokens", side_effect=lambda current, *args: self._context_size(current)), \
+                            patch.object(qwen_agent, "chat", side_effect=lambda prompt, tools, *args:
+                                          (captured.append((prompt, tools)), response)[1]):
+                        success = qwen_agent.maybe_compact(messages, "http://local/chat", 1)
+                else:
+                    with patch.object(qwen_agent, "codex_chat", side_effect=lambda prompt, tools, *args:
+                                          (captured.append((prompt, tools)), response)[1]):
+                        success = qwen_agent.maybe_compact_codex(messages, 1, "test-model")
+                self.assertTrue(success)
+                self.assertEqual(messages[0], original_system)
+                self.assertEqual(captured[0][0][0], original_system)
+                self.assertIn("Do not guess.", messages[1]["content"])
+                self.assertEqual(captured[0][1], [])
+
+    def test_compaction_skips_small_context_and_keeps_pending_tool_call(self) -> None:
+        small = [
+            {"role": "system", "content": "base"},
+            {"role": "user", "content": "A small request."},
+        ]
+        calls = []
+        self.assertFalse(compact_history(
+            small, lambda prompt, tools: calls.append(prompt) or {"content": "unused"},
+            self._context_size, compact_when=10000,
+        ))
+        self.assertEqual(calls, [])
+
+        messages = self._large_history()
+        messages.extend([
+            {"role": "assistant", "tool_calls": [{"id": "pending-1", "function": {
+                "name": "click", "arguments": '{"button":"left"}'}}]},
+        ])
+        self.assertTrue(compact_history(
+            messages, lambda prompt, tools: {"content": json.dumps({
+                "working_summary": "Completed older tasks; the current action is pending."
+            })}, self._context_size, compact_when=1,
+        ))
+        pending = next(call for message in messages for call in message.get("tool_calls", [])
+                       if call.get("id") == "pending-1")
+        self.assertEqual(pending["function"]["name"], "click")
+
     def test_chat_supports_local_and_authenticated_model_requests(self) -> None:
         response = {"choices": [{"message": {"content": "ok"}}]}
         with patch.object(qwen_agent.urllib.request, "urlopen") as urlopen:
             urlopen.return_value.__enter__.return_value.read.return_value = json.dumps(response).encode()
 
-            local = qwen_agent.chat([], [], "http://localhost/chat")
+            messages = [{"role": "system", "content": "original prompt unchanged"}]
+            local = qwen_agent.chat(messages, [], "http://localhost/chat")
             deepseek = qwen_agent.chat(
-                [], [], "https://api.deepseek.com/chat/completions",
+                messages, [], "https://api.deepseek.com/chat/completions",
                 api_key="test-token", model="deepseek-flash",
                 extra_fields={"thinking": {"type": "disabled"}},
             )
@@ -416,9 +600,12 @@ class QwenAgentTests(unittest.TestCase):
         self.assertIsNone(local_request.get_header("Authorization"))
         self.assertEqual(deepseek_request.get_header("Authorization"), "Bearer test-token")
         self.assertEqual(json.loads(deepseek_request.data)["model"], "deepseek-flash")
+        self.assertEqual(json.loads(local_request.data)["messages"][0], messages[0])
+        self.assertEqual(json.loads(deepseek_request.data)["messages"][0], messages[0])
 
     def test_codex_converts_tool_conversation_to_responses_items(self) -> None:
         converted = qwen_agent.codex_input([
+            {"role": "system", "content": "original prompt unchanged"},
             {"role": "user", "content": "Move the pointer."},
             {"role": "assistant", "content": "I can help."},
             {"role": "assistant", "tool_calls": [{
@@ -427,13 +614,16 @@ class QwenAgentTests(unittest.TestCase):
             {"role": "tool", "tool_call_id": "move-1", "name": "move_pointer",
              "content": '{"ok":true}'},
         ])
-        self.assertEqual(converted[0]["role"], "user")
-        self.assertEqual(converted[1], {
+        self.assertEqual(converted[0], {
+            "role": "system", "content": "original prompt unchanged",
+        })
+        self.assertEqual(converted[1]["role"], "user")
+        self.assertEqual(converted[2], {
             "role": "assistant", "content": [{"type": "output_text", "text": "I can help."}],
         })
-        self.assertEqual([item.get("type") for item in converted[2:]], ["function_call", "function_call_output"])
-        self.assertEqual(converted[2]["call_id"], converted[3]["call_id"])
-        self.assertEqual(converted[3]["output"], '{"ok":true}')
+        self.assertEqual([item.get("type") for item in converted[3:]], ["function_call", "function_call_output"])
+        self.assertEqual(converted[3]["call_id"], converted[4]["call_id"])
+        self.assertEqual(converted[4]["output"], '{"ok":true}')
 
     def test_codex_stream_becomes_battle_gazer_assistant_message(self) -> None:
         events = [
@@ -478,6 +668,37 @@ class QwenAgentTests(unittest.TestCase):
         self.assertEqual(converted[0]["output"][-1], {
             "type": "input_image", "image_url": "data:image/png;base64,c2NyZWVu",
         })
+
+    def test_recent_screenshot_is_kept_and_old_image_not_claimed_inspected(self) -> None:
+        old_image = "data:image/png;base64," + "b2xk" * 2000
+        current_image = "data:image/png;base64," + "bmV3" * 2000
+        messages = [
+            {"role": "system", "content": "original prompt"},
+            {"role": "user", "content": "Inspect the old screen."},
+            {"role": "assistant", "tool_calls": [{"id": "old-shot", "function": {
+                "name": "screenshot_monitor", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "old-shot", "name": "screenshot_monitor",
+             "content": [{"type": "text", "text": "Screenshot captured."},
+                         {"type": "image_url", "image_url": {"url": old_image}}]},
+            {"role": "assistant", "content": "The old screenshot was inspected."},
+            {"role": "user", "content": "Inspect the current screen."},
+            {"role": "assistant", "tool_calls": [{"id": "current-shot", "function": {
+                "name": "screenshot_monitor", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "current-shot", "name": "screenshot_monitor",
+             "content": [{"type": "text", "text": "Screenshot captured."},
+                         {"type": "image_url", "image_url": {"url": current_image}}]},
+        ]
+        captured = []
+        self.assertTrue(compact_history(
+            messages, lambda prompt, tools: (captured.append(prompt), {"content": json.dumps({
+                "working_summary": "The first screenshot task completed; current inspection is in progress."
+            })})[1], self._context_size, compact_when=1,
+        ))
+        combined = json.dumps(messages, ensure_ascii=False)
+        self.assertNotIn(old_image, combined)
+        self.assertIn(current_image, combined)
+        self.assertNotIn(old_image, json.dumps(captured[0], ensure_ascii=False))
+        self.assertIn("Do not infer screenshot contents", json.dumps(captured[0], ensure_ascii=False))
 
     def test_codex_refresh_persists_open_code_credentials(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

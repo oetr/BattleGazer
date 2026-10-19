@@ -59,6 +59,7 @@ CODEX_REFRESH_URL = "https://auth.openai.com/oauth/token"
 CODEX_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
 CODEX_MODEL = "gpt-5.6-luna"
 DEFAULT_COMPACT_WHEN = 42000
+_last_unreducible_history: tuple[int, tuple[int, ...]] | None = None
 
 
 def tool(name: str, description: str, properties: dict[str, object] | None = None,
@@ -466,14 +467,24 @@ def token_usage_text(total: dict[str, int]) -> str:
 
 
 def estimate_tokens(messages: list[dict[str, object]], server_url: str = SERVER_URL,
-                    api_key: str | None = None) -> int:
+                    api_key: str | None = None,
+                    tools: list[dict[str, object]] | None = None) -> int:
+    def image_tokens(message: dict[str, object]) -> int:
+        content = message.get("content")
+        if not isinstance(content, list):
+            return 0
+        return sum(2048 for part in content if part.get("type") == "image_url")
+
     def for_count(message: dict[str, object]) -> dict[str, object]:
         content = message.get("content")
         if isinstance(content, list):
             content = " ".join(str(part.get("text", "[image]")) for part in content)
         return {key: value for key, value in message.items() if key != "content"} | {"content": content}
 
-    text = json.dumps([for_count(message) for message in messages], ensure_ascii=False, separators=(",", ":"))
+    text = json.dumps({
+        "messages": [for_count(message) for message in messages],
+        "tools": tools or [],
+    }, ensure_ascii=False, separators=(",", ":"))
     if api_key is not None:
         token_count = max(1, len(text) // 4)
     else:
@@ -484,60 +495,197 @@ def estimate_tokens(messages: list[dict[str, object]], server_url: str = SERVER_
         )
         with urllib.request.urlopen(request, timeout=30) as response:
             token_count = len(json.loads(response.read())["tokens"])
-    image_count = sum(
-        1 for message in messages if isinstance(message.get("content"), list)
-        for part in message["content"] if part.get("type") == "image_url"
-    )
-    return token_count + image_count * 2048
+    return token_count + sum(image_tokens(message) for message in messages)
 
 
 def compact_history(messages: list[dict[str, object]], ask: Callable[..., dict[str, object]],
                     token_count: Callable[[list[dict[str, object]]], int],
                     compact_when: int, keep_recent: int = 2) -> bool:
-    system = messages[0]
-    complete_turns: list[list[dict[str, object]]] = []
-    current: list[dict[str, object]] = []
-    for message in messages[1:]:
-        if message.get("role") == "user" and current and message.get("tool_call_id") is None:
-            complete_turns.append(current)
-            current = []
-        current.append(message)
-    if current:
-        complete_turns.append(current)
-    if len(complete_turns) <= keep_recent:
+    global _last_unreducible_history
+    if not messages:
         return False
 
-    recent = complete_turns[-keep_recent:]
-    older = [message for turn in complete_turns[:-keep_recent] for message in turn]
-    if token_count([system, *older, *[m for turn in recent for m in turn]]) < compact_when:
+    before_messages = len(messages)
+    system = messages[0]
+    durable: list[str] = []
+    working = ""
+    start = 1
+    if len(messages) > 1 and messages[1].get("role") == "system":
+        content = messages[1].get("content")
+        if isinstance(content, str) and content.startswith("Conversation memory: "):
+            try:
+                prior = json.loads(content.removeprefix("Conversation memory: "))
+                if isinstance(prior, dict):
+                    durable = [str(item) for item in prior.get("durable", []) if str(item).strip()]
+                    working = str(prior.get("working", ""))
+                    start = 2
+            except (json.JSONDecodeError, TypeError):
+                working = content.removeprefix("Conversation memory: ").strip()
+                start = 2
+
+    conversation = messages[start:]
+    if not conversation:
+        return False
+
+    # User messages and assistant tool-call batches are indivisible boundaries.
+    segments: list[list[dict[str, object]]] = []
+    current: list[dict[str, object]] = []
+    latest_request: int | None = None
+    request_indices: list[int] = []
+    for message in conversation:
+        content = message.get("content")
+        image_attachment = (message.get("role") == "user" and isinstance(content, list)
+                            and any(part.get("type") == "image_url" for part in content))
+        is_request = message.get("role") == "user" and not image_attachment
+        begins_tool_batch = message.get("role") == "assistant" and bool(message.get("tool_calls"))
+        if (is_request or begins_tool_batch) and current:
+            segments.append(current)
+            current = []
+        if is_request:
+            latest_request = len(segments)
+            request_indices.append(len(segments))
+        current.append(message)
+    if current:
+        segments.append(current)
+
+    try:
+        before_tokens = token_count(messages)
+    except Exception as exc:
+        print(f"[compaction] status=failed tokens=unknown->unknown messages={len(messages)}->"
+              f"{len(messages)} preserved_recent_messages=0 reason=estimate:{exc}", flush=True)
+        return False
+    threshold = max(1, int(compact_when * 0.85))
+    if before_tokens < threshold:
+        return False
+    signature = (id(messages), tuple(id(message) for message in messages))
+    if signature == _last_unreducible_history:
+        return False
+
+    retained = set(range(max(0, len(segments) - max(keep_recent, 1)), len(segments)))
+    if latest_request is not None:
+        retained.add(latest_request)
+        completed_before = [
+            index for index, segment in enumerate(segments[:latest_request])
+            if index + 1 in request_indices
+            and any(message.get("role") == "assistant" and message.get("content")
+                    and not message.get("tool_calls") for message in segment)
+        ]
+        task_start = max(completed_before) + 1 if completed_before else min(request_indices)
+        retained.update(index for index in request_indices if task_start <= index <= latest_request)
+
+    # Keep any unfinished tool batch and any tool result whose call is not in its segment.
+    for index, segment in enumerate(segments):
+        call_ids = {
+            str(call.get("id")) for message in segment for call in (message.get("tool_calls") or [])
+            if isinstance(call, dict) and call.get("id") is not None
+        }
+        result_ids = {str(message.get("tool_call_id")) for message in segment
+                      if message.get("role") == "tool" and message.get("tool_call_id") is not None}
+        if call_ids - result_ids or result_ids - call_ids:
+            retained.add(index)
+        if any(message.get("role") == "tool" and
+               ('"error"' in str(message.get("content", "")) or
+                '"ok":false' in str(message.get("content", "")).replace(" ", ""))
+               for message in segment):
+            retained.add(index)
+
+    recent_messages = [message for index, segment in enumerate(segments) if index in retained
+                       for message in segment]
+    retained_ids = {id(message) for message in recent_messages}
+    older_messages = [message for segment in segments for message in segment
+                      if id(message) not in retained_ids]
+    if not older_messages:
+        _last_unreducible_history = signature
+        print(f"[compaction] status=failed tokens={before_tokens}->{before_tokens} messages="
+              f"{len(messages)}->{len(messages)} preserved_recent_messages={len(recent_messages)} "
+              "reason=no-reducible-history", flush=True)
         return False
 
     def summarize(message: dict[str, object]) -> dict[str, object]:
         content = message.get("content")
         if isinstance(content, list):
             content = " ".join(str(part.get("text", "[image omitted]")) for part in content)
-        if message.get("role") == "tool":
+        if message.get("role") == "tool" and '"error"' not in str(content):
             content = str(content)[:500]
         return {key: value for key, value in message.items() if key != "content"} | {"content": content}
 
-    older = [summarize(message) for message in older]
+    payload = {
+        "durable_memory": durable,
+        "previous_working_summary": working,
+        "recent_user_context": [
+            summarize(message) for message in recent_messages if message.get("role") == "user"
+        ],
+        "older_messages": [summarize(message) for message in older_messages],
+    }
     prompt = [
-        {"role": "system", "content": (
-            "Summarize the prior desktop-assistant conversation for continuity. Preserve durable "
-            "user preferences, explicit instructions, names and facts, unresolved goals, and a short "
-            "summary of actions/results. Omit obsolete details and tool JSON. Be concise; do not "
-            "invent facts. Return only the memory text."
-        )},
-        {"role": "user", "content": json.dumps(older, ensure_ascii=False)},
-    ]
-    memory = str(ask(prompt, []).get("content") or "").strip()
-    if not memory:
-        return False
-    messages[:] = [
         system,
-        {"role": "system", "content": f"Conversation memory: {memory}"},
-        *[message for turn in recent for message in turn],
+        {"role": "system", "content": (
+            "Compact the supplied desktop-assistant history. Keep durable user instructions, "
+            "preferences and established facts separate from the short working summary of actions, "
+            "results and unresolved context. Preserve existing durable facts exactly unless newer "
+            "user content clearly adds, corrects or withdraws them; represent only warranted changes "
+            "as additions, exact-fact updates, or exact-fact removals. Update the working summary "
+            "from prior context and newly supplied messages. Do not infer screenshot contents from "
+            "image placeholders. Be concise and do not invent facts. Return one JSON object with "
+            "durable_additions (array of strings), durable_updates (array of objects with old and "
+            "new strings), durable_removals (array of exact existing strings), and working_summary "
+            "(string)."
+        )},
+        {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
     ]
+    try:
+        after_tokens: int | None = None
+        response = ask(prompt, [])
+        raw_memory = str(response.get("content") or "").strip()
+        if not raw_memory:
+            raise ValueError("empty summary")
+        try:
+            update = json.loads(raw_memory)
+        except json.JSONDecodeError:
+            update = {"working_summary": raw_memory}
+        if not isinstance(update, dict):
+            raise ValueError("summary is not a JSON object")
+
+        next_durable = list(durable)
+        removals = update.get("durable_removals", [])
+        if isinstance(removals, list):
+            next_durable = [fact for fact in next_durable if fact not in removals]
+        updates = update.get("durable_updates", [])
+        if isinstance(updates, list):
+            for item in updates:
+                if (isinstance(item, dict) and isinstance(item.get("old"), str)
+                        and isinstance(item.get("new"), str) and item["old"] in next_durable):
+                    next_durable[next_durable.index(item["old"])] = item["new"]
+        additions = update.get("durable_additions", [])
+        if isinstance(additions, list):
+            for fact in additions:
+                if isinstance(fact, str) and fact.strip() and fact not in next_durable:
+                    next_durable.append(fact.strip())
+        next_working = str(update.get("working_summary", "")).strip()
+        if not next_working:
+            raise ValueError("empty working summary")
+
+        candidate = [system, {
+            "role": "system",
+            "content": "Conversation memory: " + json.dumps(
+                {"durable": next_durable, "working": next_working}, ensure_ascii=False,
+                separators=(",", ":")),
+        }, *recent_messages]
+        after_tokens = token_count(candidate)
+        if after_tokens >= before_tokens:
+            _last_unreducible_history = signature
+            raise ValueError("compaction did not reduce estimated context")
+    except Exception as exc:
+        after_label = str(after_tokens) if after_tokens is not None else "unknown"
+        print(f"[compaction] status=failed tokens={before_tokens}->{after_label} messages={len(messages)}->"
+              f"{len(messages)} preserved_recent_messages={len(recent_messages)} reason={exc}", flush=True)
+        return False
+
+    messages[:] = candidate
+    _last_unreducible_history = None
+    print(f"[compaction] status=success tokens={before_tokens}->{after_tokens} messages="
+          f"{before_messages}->{len(messages)} "
+          f"preserved_recent_messages={len(recent_messages)}", flush=True)
     return True
 
 
@@ -552,7 +700,7 @@ def maybe_compact(messages: list[dict[str, object]], server_url: str,
             {"thinking": {"type": "disabled"}} if api_key is not None else None,
             on_usage,
         ),
-        lambda current: estimate_tokens(current, server_url, api_key),
+        lambda current: estimate_tokens(current, server_url, api_key, TOOLS),
         compact_when,
     )
 
@@ -570,7 +718,8 @@ def maybe_compact_codex(messages: list[dict[str, object]], compact_when: int,
                 content = " ".join(str(part.get("text", "[image]")) for part in content)
             normalized.append({key: value for key, value in message.items() if key != "content"} |
                               {"content": content})
-        text = json.dumps(normalized, ensure_ascii=False, separators=(",", ":"))
+        text = json.dumps({"messages": normalized, "tools": codex_tools(TOOLS)},
+                          ensure_ascii=False, separators=(",", ":"))
         return max(1, len(text) // 4) + images * 2048
 
     return compact_history(
