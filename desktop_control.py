@@ -77,6 +77,11 @@ def main() -> None:
     keys.add_argument("keys", nargs="+", help="modifiers followed by the key to press")
     text = add_command("type")
     text.add_argument("text")
+    event = add_command("conversation-event")
+    event.add_argument("event", help="JSON conversation event object")
+    microphone = add_command("microphone")
+    microphone.add_argument("--muted", choices=("on", "off"), required=True)
+    add_command("conversation-window")
     status = add_command("status")
     status.add_argument("--user", default="")
     status.add_argument("--agent", default="")
@@ -106,6 +111,15 @@ def main() -> None:
         request["text"] = args.text
     elif args.command == "status":
         request.update(user=args.user, agent=args.agent, action=args.action)
+    elif args.command == "conversation-event":
+        try:
+            request["event"] = json.loads(args.event)
+        except json.JSONDecodeError as exc:
+            parser.error(f"invalid event JSON: {exc}")
+    elif args.command == "microphone":
+        request = {"command": "set_microphone_muted", "muted": args.muted == "on"}
+    elif args.command == "conversation-window":
+        request = {"command": "conversation_window"}
 
     try:
         result = send_command(request, args.socket)

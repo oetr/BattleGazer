@@ -267,6 +267,21 @@ class DesktopController:
                 return {"ok": True, **self.desktop.type_text(request.get("text"))}
             if command == "status":
                 return {"ok": True, **self.desktop.set_status(request)}
+            if command == "conversation_event":
+                return {"ok": True, **self.desktop.conversation_event(request)}
+            if command == "microphone_state":
+                return {"ok": True, **self.desktop.microphone_state()}
+            if command == "voice_status":
+                return {"ok": True, **self.desktop.set_voice_state(request)}
+            if command == "take_typed_messages":
+                return {"ok": True, "messages": self.desktop.take_typed_messages()}
+            if command == "set_microphone_muted":
+                return {"ok": True, **self.desktop.set_microphone_muted(request.get("muted"))}
+            if command == "microphone_ack":
+                self.desktop.microphone_acknowledged()
+                return {"ok": True}
+            if command == "conversation_window":
+                return {"ok": True, **self.desktop.show_conversation_window()}
             raise ValueError(f"Unknown command: {command}")
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
@@ -670,7 +685,6 @@ class GazeOverlay(QWidget):
         self.setWindowFlags(flags)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        self.status_lines = ("Desktop control: starting", "", "")
         self.annotation_canvas = QImage(
             screen_bounds[2], screen_bounds[3], QImage.Format.Format_ARGB32_Premultiplied,
         )
@@ -686,10 +700,6 @@ class GazeOverlay(QWidget):
 
     def set_gaze(self, point: tuple[float, float] | None) -> None:
         self.gaze_point = point
-        self.update()
-
-    def set_status(self, lines: tuple[str, str, str]) -> None:
-        self.status_lines = lines
         self.update()
 
     def flash_region(self, rect: tuple[int, int, int, int]) -> None:
@@ -721,13 +731,6 @@ class GazeOverlay(QWidget):
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(255, 0, 0, 70))
             painter.drawRect(*self.flash_rect)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(12, 16, 22, 220))
-        painter.drawRoundedRect(12, 12, 500, 102, 8, 8)
-        painter.setPen(QColor(230, 237, 243, 245))
-        painter.drawText(24, 34, self.status_lines[0][:72])
-        for index, text in enumerate(self.status_lines[1:]):
-            painter.drawText(24, 56 + index * 22, text[:72])
         painter.end()
 
 
@@ -813,6 +816,22 @@ class OverlayApplication:
             raise RuntimeError("Current desktop bounds do not match the CNN checkpoint")
         qt_screens = self.application.screens()
         self.overlay = GazeOverlay(qt_screens[0], self.geometry)
+        from conversation_window import ConversationHistory, create_conversation_window
+        from PySide6.QtCore import QSettings
+        self.conversation_history = ConversationHistory()
+        self.microphone_muted = False
+        self.microphone_available = False
+        self.microphone_status = "Voice starting"
+        self.pending_typed_messages: list[str] = []
+        self.pending_typed_ids: list[str] = []
+        self.conversation_settings = QSettings("BattleGazer", "Conversation")
+        self.conversation_window = create_conversation_window(
+            self.conversation_history, self.conversation_settings,
+            self.current_microphone_state, self.set_microphone_muted,
+            self.submit_typed_message,
+        )
+        self.conversation_window.closed.connect(self._conversation_closed)
+        self.conversation_window.show()
         self.camera_threads: list[CameraThread] = []
         self.desktop_controller = DesktopController(self)
         self.control_bridge = DesktopControlBridge(self.desktop_controller)
@@ -874,6 +893,78 @@ class OverlayApplication:
                 file=sys.stderr,
                 flush=True,
             )
+
+    def current_microphone_state(self) -> dict[str, object]:
+        return {
+            "muted": self.microphone_muted,
+            "available": self.microphone_available,
+            "status": self.microphone_status,
+        }
+
+    def set_microphone_muted(self, muted: bool) -> dict[str, object]:
+        if not isinstance(muted, bool):
+            raise ValueError("muted must be a boolean")
+        if self.microphone_muted == muted:
+            return self.current_microphone_state()
+        self.microphone_muted = muted
+        self.microphone_acknowledged()
+        self.microphone_status = "Muted" if muted else (
+            "Listening" if self.microphone_available else "Voice unavailable"
+        )
+        self.conversation_window.set_microphone_state(self.current_microphone_state())
+        return self.current_microphone_state()
+
+    def submit_typed_message(self, text: str) -> None:
+        text = text.strip()
+        if text:
+            identifier = f"typed-{time.time_ns()}"
+            self.pending_typed_ids.append(identifier)
+            self.conversation_event({"event": {
+                "type": "message", "id": identifier, "role": "user",
+                "text": text, "status": "sent",
+            }})
+            self.pending_typed_messages.append(text)
+
+    def take_typed_messages(self) -> list[dict[str, str]]:
+        messages, self.pending_typed_messages = self.pending_typed_messages, []
+        identifiers, self.pending_typed_ids = self.pending_typed_ids, []
+        return [{"id": identifier, "text": message}
+                for identifier, message in zip(identifiers, messages)]
+
+    def conversation_event(self, request: dict[str, object]) -> dict[str, object]:
+        item = self.conversation_history.apply(request.get("event", {}))
+        self.conversation_window.publish(item)
+        return {"id": item["id"]}
+
+    def microphone_state(self) -> dict[str, object]:
+        return self.current_microphone_state()
+
+    def microphone_acknowledged(self) -> None:
+        if not getattr(self, "voice_state_event", None):
+            return
+        self.voice_state_event.set()
+        self.voice_state_event.clear()
+
+    def set_voice_state(self, state: dict[str, object]) -> dict[str, object]:
+        self.microphone_available = state.get("available") is True
+        if isinstance(state.get("muted"), bool):
+            self.microphone_muted = state["muted"]
+        status = state.get("status")
+        if isinstance(status, str) and status:
+            self.microphone_status = status
+        if self.microphone_muted:
+            self.microphone_status = "Muted"
+        self.conversation_window.set_microphone_state(self.current_microphone_state())
+        return self.current_microphone_state()
+
+    def show_conversation_window(self) -> dict[str, object]:
+        if not self.conversation_window.isVisible():
+            self.conversation_window.show()
+        self.conversation_window.raise_()
+        return {"visible": True}
+
+    def _conversation_closed(self) -> None:
+        pass
 
     def desktop_state(self) -> dict[str, object]:
         gaze = None if self.filtered_point is None else global_to_monitor_local(
@@ -978,18 +1069,24 @@ class OverlayApplication:
     def type_text(self, text: object) -> dict[str, object]:
         if not isinstance(text, str):
             raise ValueError("text must be a string")
-        from pynput.keyboard import Controller
-        Controller().type(text)
+        conversation_was_visible = self.desktop.conversation_window.isVisible()
+        if conversation_was_visible:
+            self.desktop.conversation_window.hide()
+            self.desktop.application.processEvents()
+        try:
+            from pynput.keyboard import Controller
+            Controller().type(text)
+        finally:
+            if conversation_was_visible:
+                self.desktop.conversation_window.show()
         return {"characters": len(text)}
 
     def set_status(self, request: dict[str, object]) -> dict[str, object]:
         lines = tuple(request.get(key, "") for key in ("user", "agent", "action"))
         if any(not isinstance(line, str) for line in lines):
             raise ValueError("user, agent, and action must be strings")
-        self.overlay.set_status((
-            "Desktop control: connected",
-            *(f"{name}: {line[:72]}" for name, line in zip(("User", "Agent", "Action"), lines)),
-        ))
+        if lines[1] and hasattr(self.desktop, "conversation_window"):
+            self.desktop.conversation_window.set_agent_status(lines[1])
         return {"status": True}
 
     def draw_overlay(self, request: dict[str, object]) -> dict[str, object]:
@@ -1066,12 +1163,17 @@ class OverlayApplication:
 
     def _capture_clean_region(self, left: int, top: int, width: int, height: int) -> QPixmap:
         self.overlay.hide()
+        conversation_was_visible = self.conversation_window.isVisible()
+        if conversation_was_visible:
+            self.conversation_window.hide()
         self.application.processEvents()
         try:
             return self._capture_region(left, top, width, height)
         finally:
             self.overlay.show()
             self.overlay.raise_()
+            if conversation_was_visible:
+                self.conversation_window.show()
             self.application.processEvents()
 
     def capture_crop(self, center_name: str, mode: str = "desktop") -> dict[str, object]:
@@ -1235,6 +1337,7 @@ class OverlayApplication:
         self.control_server.stop()
         for thread in self.camera_threads:
             thread.stop()
+        self.conversation_window.close()
         self.overlay.close()
 
 
