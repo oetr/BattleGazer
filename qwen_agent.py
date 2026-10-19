@@ -1433,13 +1433,6 @@ def main() -> None:
                 if not speech:
                     continue
                 user = " ".join(event.text for event in speech)
-                speech_cursor[0] = speech[-1].revision
-            if voice is not None:
-                for event in voice.events_since(speech_cursor[0]):
-                    send_event({"type": "speech", "id": event.event_id or f"voice-{event.revision}",
-                                "status": "sent", "text": event.text})
-                    if hasattr(voice, "acknowledge"):
-                        voice.acknowledge(event.revision)
             token_totals.update(context=0, input=0, cached=0, output=0)
             show_status(user=user, agent="thinking", action="")
             try:
