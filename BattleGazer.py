@@ -578,6 +578,20 @@ def points_on_screen(
     ]
 
 
+def calibration_target_groups_for_mode(
+    mode: str,
+    prior_session_targets: Sequence[tuple[float, float]],
+    session_targets: Sequence[tuple[float, float]],
+) -> tuple[Sequence[tuple[float, float]], ...]:
+    if mode == "all":
+        return prior_session_targets, session_targets
+    if mode == "session":
+        return (session_targets,)
+    if mode == "hidden":
+        return ()
+    raise ValueError(f"Unknown calibration point mode: {mode}")
+
+
 def clamp_to_screens(
     point: Sequence[float], screens: Sequence[tuple[int, int, int, int]]
 ) -> tuple[float, float]:
@@ -904,13 +918,14 @@ def _run_self_tests() -> None:
                 "v": "_start_pointer_follow",
                 "click": "_start_stationary",
                 "t": "_toggle_calibration_points",
+                "s": "_toggle_session_calibration_points",
                 "a": "_start_full_data_training",
             }
             self.assertEqual(sequence_callbacks["v"], "_start_pointer_follow")
             self.assertEqual(sequence_callbacks["click"], "_start_stationary")
             self.assertEqual(sequence_callbacks["t"], "_toggle_calibration_points")
+            self.assertEqual(sequence_callbacks["s"], "_toggle_session_calibration_points")
             self.assertEqual(sequence_callbacks["a"], "_start_full_data_training")
-            self.assertNotIn("s", sequence_callbacks)
 
         def test_mouse_tracking_target_stays_on_a_real_monitor(self) -> None:
             screens = [(0, 0, 1920, 1080), (2000, 0, 1920, 1080)]
@@ -1110,6 +1125,24 @@ def _run_self_tests() -> None:
                 points_on_screen(points, (1920, 0, 1920, 1080)),
                 [(280, 120)],
             )
+
+        def test_calibration_point_modes_keep_prior_and_session_groups_distinct(self) -> None:
+            prior_session_targets = [(100.0, 80.0)]
+            session_targets = [(220.0, 120.0)]
+            self.assertEqual(
+                calibration_target_groups_for_mode("all", prior_session_targets, session_targets),
+                (prior_session_targets, session_targets),
+            )
+            self.assertEqual(
+                calibration_target_groups_for_mode("session", prior_session_targets, session_targets),
+                (session_targets,),
+            )
+            self.assertEqual(
+                calibration_target_groups_for_mode("hidden", prior_session_targets, session_targets),
+                (),
+            )
+            with self.assertRaises(ValueError):
+                calibration_target_groups_for_mode("unknown", prior_session_targets, session_targets)
 
         def test_filter_and_crop_geometry_handle_edges_and_reset(self) -> None:
             gaze_filter = GazeFilter(alpha=0.5)
@@ -1560,7 +1593,7 @@ def _run_gui(args: argparse.Namespace, cameras: Sequence[tuple[str, str]]) -> No
 
         def resizeEvent(self, event: object) -> None:
             super().resizeEvent(event)
-            if self.owner.show_calibration_points:
+            if self.owner.calibration_point_mode != "hidden":
                 self.owner._rebuild_calibration_point_images()
 
         def mousePressEvent(self, event: object) -> None:
@@ -1599,17 +1632,22 @@ def _run_gui(args: argparse.Namespace, cameras: Sequence[tuple[str, str]]) -> No
             painter.drawText(24, 82, f"Mouse click - stationary target here, {INTERACTION_SECONDS:.0f} seconds")
             painter.drawText(
                 24, 106,
-                "t - hide saved CNN targets" if owner.show_calibration_points
-                else "t - show saved CNN targets",
+                "t - hide all saved targets" if owner.calibration_point_mode == "all"
+                else "t - show all saved targets",
             )
-            painter.drawText(24, 130, f"a - full-data CNN training ({NN_FULL_EPOCHS} epochs; can take a while)")
+            painter.drawText(
+                24, 130,
+                "s - hide this session's targets" if owner.calibration_point_mode == "session"
+                else "s - show this session's targets",
+            )
+            painter.drawText(24, 154, f"a - full-data CNN training ({NN_FULL_EPOCHS} epochs; can take a while)")
             painter.setPen(QColor("#4ade80" if owner.model_ready else "#94a3b8"))
-            painter.drawText(24, 154, "Feature model: green + crosshair")
+            painter.drawText(24, 178, "Feature model: green + crosshair")
             nn_ready = owner.nn_model is not None
             nn_training = owner.model_training_thread is not None
             painter.setPen(QColor("#c4b5fd" if nn_ready else "#94a3b8"))
             painter.drawText(
-                24, 178,
+                24, 202,
                 "PyTorch CUDA NN: purple circle" + (" · training" if nn_training else ""),
             )
             ready = owner.camera_thread_started and all(
@@ -1622,7 +1660,7 @@ def _run_gui(args: argparse.Namespace, cameras: Sequence[tuple[str, str]]) -> No
                 for serial in owner.camera_ids
             )
             painter.drawText(
-                24, 202,
+                24, 226,
                 f"Both cameras tracking · {fps}" if ready else "Waiting for both cameras",
             )
 
@@ -1637,7 +1675,7 @@ def _run_gui(args: argparse.Namespace, cameras: Sequence[tuple[str, str]]) -> No
                 painter.setBrush(Qt.BrushStyle.NoBrush)
                 painter.drawEllipse(x - 21, y - 21, 42, 42)
 
-            if owner.show_calibration_points:
+            if owner.calibration_point_mode != "hidden":
                 image = self.calibration_points_image
                 if image is not None:
                     painter.drawImage(0, 0, image)
@@ -1703,7 +1741,7 @@ def _run_gui(args: argparse.Namespace, cameras: Sequence[tuple[str, str]]) -> No
             self.camera_models = {serial: GazeModel() for serial in self.camera_ids}
             self.gaze_filter = GazeFilter()
             self.nn_filter = GazeFilter()
-            self.show_calibration_points = False
+            self.calibration_point_mode = "hidden"
             self.interactive_target: tuple[float, float] | None = None
             self.interactive_kind: str | None = None
             self.interactive_origin = 0.0
@@ -1717,6 +1755,8 @@ def _run_gui(args: argparse.Namespace, cameras: Sequence[tuple[str, str]]) -> No
             self.nn_features: list[np.ndarray] = []
             self.nn_targets: list[tuple[float, float]] = []
             self.saved_image_targets: list[tuple[float, float]] = []
+            self.prior_session_image_targets: list[tuple[float, float]] = []
+            self.session_image_targets: list[tuple[float, float]] = []
 
 
             self.nn_model = None
@@ -1737,6 +1777,7 @@ def _run_gui(args: argparse.Namespace, cameras: Sequence[tuple[str, str]]) -> No
             self._build_ui()
             if args.profile.exists():
                 self._load_existing_profile()
+            self.prior_session_image_targets = list(self.saved_image_targets)
             self.camera_threads = {
                 worker.serial: CameraThread(worker) for worker in self.camera_workers
             }
@@ -1812,6 +1853,7 @@ def _run_gui(args: argparse.Namespace, cameras: Sequence[tuple[str, str]]) -> No
             for sequence, callback in (
                 (QKeySequence("v"), self._start_pointer_follow),
                 (QKeySequence("t"), self._toggle_calibration_points),
+                (QKeySequence("s"), self._toggle_session_calibration_points),
                 (QKeySequence("a"), self._start_full_data_training),
                 (QKeySequence(Qt.Key.Key_Escape), self.close),
             ):
@@ -1834,18 +1876,36 @@ def _run_gui(args: argparse.Namespace, cameras: Sequence[tuple[str, str]]) -> No
                 point_painter = QPainter(image)
                 point_painter.setRenderHint(QPainter.RenderHint.Antialiasing)
                 point_painter.setPen(Qt.PenStyle.NoPen)
-                point_painter.setBrush(QColor("#facc15"))
-                for x, y in points_on_screen(self.saved_image_targets, canvas.screen_geometry):
-                    point_painter.drawEllipse(x - 4, y - 4, 8, 8)
+                target_groups = calibration_target_groups_for_mode(
+                    self.calibration_point_mode,
+                    self.prior_session_image_targets,
+                    self.session_image_targets,
+                )
+                for color, targets in zip(("#facc15", "#38bdf8"), target_groups):
+                    point_painter.setBrush(QColor(color))
+                    for x, y in points_on_screen(targets, canvas.screen_geometry):
+                        point_painter.drawEllipse(x - 4, y - 4, 8, 8)
                 point_painter.end()
                 canvas.calibration_points_image = image
 
         def _toggle_calibration_points(self) -> None:
-            self.show_calibration_points = not self.show_calibration_points
-            if self.show_calibration_points:
+            self.calibration_point_mode = (
+                "hidden" if self.calibration_point_mode == "all" else "all"
+            )
+            if self.calibration_point_mode == "all":
                 self._rebuild_calibration_point_images()
-            state = "shown" if self.show_calibration_points else "hidden"
-            self.message = f"Calibration points {state}."
+            state = "shown" if self.calibration_point_mode == "all" else "hidden"
+            self.message = f"All saved calibration points {state}."
+            self._update_canvases()
+
+        def _toggle_session_calibration_points(self) -> None:
+            self.calibration_point_mode = (
+                "hidden" if self.calibration_point_mode == "session" else "session"
+            )
+            if self.calibration_point_mode == "session":
+                self._rebuild_calibration_point_images()
+            state = "shown" if self.calibration_point_mode == "session" else "hidden"
+            self.message = f"This session's calibration points {state}."
             self._update_canvases()
 
         def _show_overlays(self) -> None:
@@ -1858,7 +1918,7 @@ def _run_gui(args: argparse.Namespace, cameras: Sequence[tuple[str, str]]) -> No
                 canvas.setGeometry(screen.geometry())
                 canvas.showFullScreen()
                 canvas.raise_()
-            if self.show_calibration_points:
+            if self.calibration_point_mode != "hidden":
                 self._rebuild_calibration_point_images()
             self._update_canvases()
             for camera_thread in self.camera_threads.values():
@@ -2110,7 +2170,7 @@ def _run_gui(args: argparse.Namespace, cameras: Sequence[tuple[str, str]]) -> No
             self.calibration_features = [row.copy() for row in features]
             self.calibration_targets = [tuple(map(float, target)) for target in targets]
             self._load_nn_samples()
-            if self.show_calibration_points:
+            if self.calibration_point_mode != "hidden":
                 self._rebuild_calibration_point_images()
             self.model_training_pending = len(self.calibration_features) >= 3
             self.phase = "live" if self.model_ready else "uncalibrated"
@@ -2167,8 +2227,6 @@ def _run_gui(args: argparse.Namespace, cameras: Sequence[tuple[str, str]]) -> No
                 self.calibration_targets.extend(
                     target for target, _, _, _ in self.interactive_samples
                 )
-                if self.show_calibration_points:
-                    self._rebuild_calibration_point_images()
                 added_images = 0
 
                 for target, features, images, image_features in self.interactive_samples:
@@ -2177,10 +2235,11 @@ def _run_gui(args: argparse.Namespace, cameras: Sequence[tuple[str, str]]) -> No
                         self.nn_features.append(image_features)
                         self.nn_targets.append(target)
                         self.saved_image_targets.append(target)
-                        if self.show_calibration_points:
-                            self._rebuild_calibration_point_images()
+                        self.session_image_targets.append(target)
 
                         added_images += 1
+                if self.calibration_point_mode != "hidden":
+                    self._rebuild_calibration_point_images()
                 fit_started = time.monotonic()
                 try:
                     self._fit_interactive_profile()
