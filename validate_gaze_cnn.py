@@ -180,7 +180,7 @@ def _evaluate(
 
 def compare_learning_rates(
     archive_path: Path,
-    epochs: int = 100,
+    epochs: int = 20,
     batch_size: int = trainer.BATCH_SIZE,
     seeds: int = 3,
     grid_size: int = 3,

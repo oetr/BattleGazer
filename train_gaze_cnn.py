@@ -22,7 +22,7 @@ EYE_CROP_WIDTH = 32
 EYE_CROP_HEIGHT = 24
 GAZE_FEATURE_COUNT = 22
 BATCH_SIZE = 128
-DEFAULT_EPOCHS = 120
+DEFAULT_EPOCHS = 100
 DEFAULT_ARCHIVE = Path.home() / ".config" / "battlegazer" / "nn-calibration.npz"
 DEFAULT_CHECKPOINT = Path.home() / ".config" / "battlegazer" / "gaze-cnn.pt"
 
