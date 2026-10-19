@@ -34,12 +34,20 @@ SYSTEM_PROMPT = (
     "what I'm looking at, or under the mouse normally call for the matching screenshot instead of guessing. "
     "Gaze screenshots show what the user is looking at; pointer screenshots show what is near the mouse; "
     "monitor screenshots provide broader desktop context. GUI tasks should normally follow observe → act → observe. "
+    "GUI actions can change selection, focus, toggles, and other persistent state; do not assume a failed "
+    "action left the interface unchanged. Before retrying, inspect when needed, especially after failure "
+    "or when selection is uncertain, and use visible highlights, selections, enabled controls, and other feedback "
+    "rather than blindly repeating clicks. A successful "
+    "tool call only confirms the input was sent, not that the intended operation succeeded; after repeated "
+    "failure, reconsider the approach. "
     "You can draw persistent text and geometric shapes over the desktop. For a multi-part drawing, "
     "put all immediately-known elements in one draw_overlay call; you can add more later, erase regions "
     "to correct mistakes, or clear everything. "
-    "All desktop coordinates are relative to the specified monitor. Every monitor starts at (0, 0). "
-    "Screenshot regions use monitor-relative coordinates. For cropped screenshots, add the region origin "
-    "to image pixel positions before clicking or drawing. "
+    "move_pointer and draw_overlay use monitor-relative coordinates; every monitor starts at (0, 0). "
+    "Use move_pointer for positions in a full-monitor view or otherwise known in monitor coordinates. "
+    "Use click_in_screenshot for positions identified within any screenshot, especially crops; provide its "
+    "capture_id and image pixel coordinates without manually adding the region origin. Screenshots describe "
+    "their capture-time appearance, not guaranteed current GUI state; inspect again if the interface may have changed. "
     "Use desktop screenshots for normal perception and combined screenshots to inspect drawings in desktop context; "
     "use overlays-only mainly to inspect exactly what you drew. "
     "Do not say you cannot see something before checking the screenshot tools. By checking what the user is "
@@ -51,6 +59,9 @@ SYSTEM_PROMPT = (
     "Do not claim success unless tool results support it. Keep replies concise."
 )
 MAX_TOOL_CALLS = 100
+MAX_SCREENSHOT_CAPTURES = 10
+_screenshot_captures: dict[int, dict[str, object]] = {}
+_next_capture_id = 1
 SERVER_URL = "http://127.0.0.1:9931/v1/chat/completions"
 DEEPSEEK_SERVER_URL = "https://api.deepseek.com/chat/completions"
 DEEPSEEK_MODEL = "deepseek-flash"
@@ -86,6 +97,11 @@ TOOLS = [
     tool("move_pointer", "Move to monitor-relative coordinates; every monitor starts at (0, 0).", {
         "monitor": {"type": "integer", "minimum": 0},
         "x": {"type": "number"}, "y": {"type": "number"}}, ["monitor", "x", "y"]),
+    tool("click_in_screenshot", "Click pixel coordinates within a specific screenshot, using its capture_id. x and y start at the image's top-left; the tool adds the crop origin. Do not add screenshot offsets yourself. Screenshots describe capture-time observations; inspect again if the interface may have changed.", {
+        "capture_id": {"type": "integer", "minimum": 1},
+        "x": {"type": "integer", "minimum": 0}, "y": {"type": "integer", "minimum": 0},
+        "button": {"type": "string", "enum": ["left", "right", "middle"]}},
+        ["capture_id", "x", "y", "button"]),
     tool("move_pointer_delta", "Move by a displacement from the current pointer position. The returned pointer position is monitor-relative.", {
         "dx": {"type": "number"}, "dy": {"type": "number"}}, ["dx", "dy"]),
     tool("click", "Click at the pointer. The returned pointer position is monitor-relative. left, right, or middle; count=2 double-clicks.", {
@@ -98,11 +114,11 @@ TOOLS = [
         "keys": {"type": "array", "items": {"type": "string"}, "minItems": 1}}, ["keys"]),
     tool("type_text", "Type literal text into the focused application.", {
         "text": {"type": "string"}}, ["text"]),
-    tool("screenshot_gaze", "Capture the gaze region. Results identify monitor and monitor-relative region. Mouse/drawing coordinates are monitor-relative, not screenshot-relative; add the region origin to image positions. desktop: screen only; combined: screen + drawings; overlays: drawing layer only.", {
+    tool("screenshot_gaze", "Capture the gaze region; results include a capture_id, monitor-relative region, and image dimensions. Use click_in_screenshot for image positions without adding offsets. Monitor-relative positions use move_pointer or draw_overlay. Screenshots may become stale; inspect again if the interface has changed. desktop: screen only; combined: screen + drawings; overlays: drawing layer only.", {
         "mode": {"type": "string", "enum": ["desktop", "overlays", "combined"]}}),
-    tool("screenshot_pointer", "Capture the pointer region. Results identify monitor and monitor-relative region. Mouse/drawing coordinates are monitor-relative, not screenshot-relative; add the region origin to image positions. desktop: screen only; combined: screen + drawings; overlays: drawing layer only.", {
+    tool("screenshot_pointer", "Capture the pointer region; results include a capture_id, monitor-relative region, and image dimensions. Use click_in_screenshot for image positions without adding offsets. Monitor-relative positions use move_pointer or draw_overlay. Screenshots may become stale; inspect again if the interface has changed. desktop: screen only; combined: screen + drawings; overlays: drawing layer only.", {
         "mode": {"type": "string", "enum": ["desktop", "overlays", "combined"]}}),
-    tool("screenshot_monitor", "Capture a whole monitor or a rectangle (supply x, y, width, height together). Results identify the exact monitor-relative region. Mouse/drawing coordinates are monitor-relative, not screenshot-relative; add the crop origin to image positions. desktop: screen only; combined: screen + drawings; overlays: drawing layer only.", {
+    tool("screenshot_monitor", "Capture a whole monitor or a rectangle (supply x, y, width, height together); results include a capture_id, monitor-relative region, and image dimensions. Use click_in_screenshot for image positions without adding offsets. Monitor-relative positions use move_pointer or draw_overlay. Screenshots may become stale; inspect again if the interface has changed. desktop: screen only; combined: screen + drawings; overlays: drawing layer only.", {
         "monitor": {"type": "integer", "minimum": 0},
         "x": {"type": "integer", "minimum": 0}, "y": {"type": "integer", "minimum": 0},
         "width": {"type": "integer", "minimum": 1}, "height": {"type": "integer", "minimum": 1},
@@ -141,8 +157,55 @@ TOOLS = [
 ]
 
 
+def register_screenshot(result: dict[str, object]) -> dict[str, object]:
+    global _next_capture_id
+    region = result.get("region")
+    monitor = result.get("monitor")
+    width, height = result.get("width"), result.get("height")
+    if (not isinstance(monitor, int) or isinstance(monitor, bool) or monitor < 0
+            or not isinstance(region, dict)
+            or any(not isinstance(region.get(key), int) or isinstance(region.get(key), bool)
+                   for key in ("x", "y"))
+            or not isinstance(width, int) or isinstance(width, bool) or width < 1
+            or not isinstance(height, int) or isinstance(height, bool) or height < 1):
+        return {"ok": False, "error": "Screenshot result is missing valid monitor, region, or dimensions"}
+
+    capture_id = _next_capture_id
+    _next_capture_id += 1
+    _screenshot_captures[capture_id] = {
+        "monitor": monitor,
+        "region": dict(region),
+        "width": width,
+        "height": height,
+    }
+    while len(_screenshot_captures) > MAX_SCREENSHOT_CAPTURES:
+        del _screenshot_captures[next(iter(_screenshot_captures))]
+    return {**result, "capture_id": capture_id}
+
+
 def call_desktop(name: str, arguments: dict[str, object],
                  send: Callable[..., dict[str, object]] = send_command) -> dict[str, object]:
+    if name == "click_in_screenshot":
+        capture_id = arguments.get("capture_id")
+        x, y = arguments.get("x"), arguments.get("y")
+        if not isinstance(capture_id, int) or isinstance(capture_id, bool):
+            return {"ok": False, "error": "capture_id must identify a recent screenshot"}
+        capture = _screenshot_captures.get(capture_id)
+        if capture is None:
+            return {"ok": False, "error": f"Unknown or expired screenshot capture_id: {capture_id}"}
+        if any(not isinstance(value, int) or isinstance(value, bool) for value in (x, y)):
+            return {"ok": False, "error": "x and y must be integer pixel coordinates within the screenshot"}
+        if not (0 <= x < capture["width"] and 0 <= y < capture["height"]):
+            return {"ok": False, "error": "Screenshot coordinates are outside the captured image"}
+        region = capture["region"]
+        movement = call_desktop("move_pointer", {
+            "monitor": capture["monitor"], "x": region["x"] + x, "y": region["y"] + y,
+        }, send)
+        if not movement.get("ok"):
+            return {"ok": False, "error": "Pointer movement failed; click was not sent",
+                    "move_result": movement}
+        return call_desktop("click", {"button": arguments.get("button"), "count": 1}, send)
+
     commands = {
         "desktop_state": ("state", {}),
         "move_pointer": ("move", {key: arguments.get(key) for key in ("monitor", "x", "y")}),
@@ -744,6 +807,9 @@ def tool_details(name: str, arguments: dict[str, object], result: dict[str, obje
         action = f"{arguments.get('button', 'left')} click" + (f" x{count}" if count != 1 else "")
         position = point(result.get("mouse"))
         return f"{action} at {position}" if position else action
+    if name == "click_in_screenshot":
+        return (f"{arguments.get('button', 'left')} click from screenshot {arguments.get('capture_id')} "
+                f"at image ({arguments.get('x')}, {arguments.get('y')})")
     if name == "type_text":
         return f"text: {arguments.get('text', '')!r}"
     if name == "press_keys":
@@ -794,8 +860,12 @@ RECONSIDERATION_INSTRUCTION = (
     "Reconsider the unexecuted candidate in light of the new LIVE USER SPEECH in the conversation. "
     "Concurrent speech does not itself cancel work: keep the previous candidate unless the speech "
     "materially changes it. Praise, commentary, thinking aloud, and unrelated remarks normally leave "
-    "the candidate unchanged. Corrections, constraints, cancellation, changed referents, or additional "
-    "instructions should modify it appropriately. Repeating the exact same tool call is completely valid. "
+    "the candidate unchanged. Explicit corrections to the target, selection state, expected result, or "
+    "action validity take precedence over the existing plan. Do not repeat a contradicted pending action "
+    "unchanged without resolving the contradiction; if the correction makes the right action uncertain, "
+    "take a new screenshot before acting. A verbal acknowledgment is not enough if the incorrect action "
+    "remains pending. Ambiguous speech must not automatically cancel valid work. Corrections, constraints, "
+    "cancellation, changed referents, or additional instructions should modify the candidate appropriately. "
     "Speech recognition can be imperfect; do not turn ambiguous mumbling into consequential actions. "
     "Return the reconsidered response normally, using tool calls for any remaining work. Examples: "
     "candidate click Save + 'great job' -> keep it; candidate click Save + 'wait, don't save yet' -> "
@@ -903,8 +973,7 @@ def run_turn(messages: list[dict[str, object]],
             before_ask(messages)
         collect_speech()
         candidate_copy = dict(candidate)
-        if unexecuted:
-            candidate_copy["tool_calls"] = unexecuted
+        candidate_copy["tool_calls"] = unexecuted
         print("[reconsider] PAUSING before executing pending work", flush=True)
         print(f"[reconsider] candidate calls: {describe_tool_calls(unexecuted)}", flush=True)
         if not unexecuted and candidate.get("content"):
@@ -1012,6 +1081,8 @@ def run_turn(messages: list[dict[str, object]],
                     result = {"ok": True}
             else:
                 result = desktop(name, arguments)
+            if result.get("ok") and name.startswith("screenshot_"):
+                result = register_screenshot(result)
             duration = arguments.get("duration", 0)
         details = tool_details(name, arguments, result) if arguments_valid else ""
         suffix = f" — {details}" if details else ""
@@ -1033,7 +1104,8 @@ def run_turn(messages: list[dict[str, object]],
                     f"Screenshot captured by {name}, mode={result.get('mode', arguments.get('mode', 'desktop'))}, "
                     f"monitor={result.get('monitor')}, region={result.get('region')} "
                     f"({result.get('width')}x{result.get('height')}). Screenshot pixels use native resolution; "
-                    "add the region origin to image pixel positions before clicking or drawing.",
+                    f"use click_in_screenshot with capture_id={result.get('capture_id')} and image coordinates "
+                    "without adding the region origin. This capture-time observation may become stale.",
                 )
                 if deepseek_screenshots:
                     tool_message["content"] = json.dumps(
@@ -1043,8 +1115,9 @@ def run_turn(messages: list[dict[str, object]],
                     screenshot["role"] = "user"
                     screenshot["content"][0]["text"] = (
                         f"Screenshot returned by {name}: monitor={result.get('monitor')}, "
-                        f"monitor-relative region={result.get('region')}. Image pixels use native resolution; "
-                        "add the region origin to image positions before clicking or drawing."
+                        f"monitor-relative region={result.get('region')}, capture_id={result.get('capture_id')}. "
+                        "Use click_in_screenshot with image pixel positions without adding the region origin; "
+                        "this capture-time observation may become stale."
                     )
                     pending_screenshots.append(screenshot)
                 else:

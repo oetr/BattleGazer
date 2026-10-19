@@ -83,6 +83,97 @@ class QwenAgentTests(unittest.TestCase):
         self.assertIn("monitor", schemas["screenshot_monitor"]["properties"])
         self.assertNotIn("move_pointer_relative", schemas)
 
+    def test_screenshot_clicks_use_recent_capture_metadata_and_validate_coordinates(self) -> None:
+        capture_store = qwen_agent._screenshot_captures
+        requests = []
+        desktop_commands = []
+        responses = iter((
+            {"tool_calls": [
+                {"id": "monitor", "function": {"name": "screenshot_monitor", "arguments": '{"monitor":1,"x":474,"y":54,"width":936,"height":976}'}},
+                {"id": "gaze", "function": {"name": "screenshot_gaze", "arguments": "{}"}},
+                {"id": "pointer", "function": {"name": "screenshot_pointer", "arguments": "{}"}},
+                {"id": "full-monitor", "function": {"name": "screenshot_monitor", "arguments": '{"monitor":1}'}},
+                {"id": "click", "function": {"name": "click_in_screenshot", "arguments": '{"capture_id":1,"x":756,"y":866,"button":"left"}'}},
+            ]},
+            {"content": "Clicked."},
+        ))
+
+        def send(command):
+            desktop_commands.append(command)
+            return {"ok": True, "mouse": {"monitor": command.get("monitor", 1),
+                                            "x": command.get("x", 1230), "y": command.get("y", 920)}}
+
+        def desktop(name, arguments):
+            if name.startswith("screenshot_"):
+                region = ({"x": 474, "y": 54, "width": 936, "height": 976}
+                          if name == "screenshot_monitor" and "x" in arguments else
+                          {"x": 0, "y": 0, "width": 1920, "height": 1080}
+                          if name == "screenshot_monitor" else
+                          {"x": 20, "y": 30, "width": 100, "height": 80})
+                return {"ok": True, "image": "aW1hZ2U=", "mime_type": "image/png",
+                        "monitor": 1, "region": region,
+                        "width": region["width"], "height": region["height"], "mode": "desktop"}
+            return qwen_agent.call_desktop(name, arguments, send)
+
+        with patch.dict(capture_store, {}, clear=True), patch.object(qwen_agent, "_next_capture_id", 1):
+            answer = run_turn([], lambda messages, tools: (requests.append(list(messages)), next(responses))[1], desktop)
+            self.assertEqual(answer, "Clicked.")
+            self.assertEqual([command["command"] for command in desktop_commands], ["move", "click"])
+            self.assertEqual(desktop_commands[0], {"command": "move", "monitor": 1,
+                                                   "x": 1230, "y": 920})
+            screenshot_metadata = [message["content"][0]["text"]
+                                  for message in requests[1]
+                                  if message.get("name") in ("screenshot_monitor", "screenshot_gaze", "screenshot_pointer")]
+            self.assertEqual(len(screenshot_metadata), 4)
+            for capture_id, metadata in enumerate(screenshot_metadata, 1):
+                self.assertIn(f'"capture_id": {capture_id}', metadata)
+
+            self.assertFalse(qwen_agent.call_desktop("click_in_screenshot", {
+                "capture_id": 999, "x": 0, "y": 0, "button": "left"}, send)["ok"])
+            self.assertFalse(qwen_agent.call_desktop("click_in_screenshot", {
+                "capture_id": 1, "x": 936, "y": 0, "button": "left"}, send)["ok"])
+            self.assertEqual(len(desktop_commands), 2)
+            failed_move = qwen_agent.call_desktop("click_in_screenshot", {
+                "capture_id": 2, "x": 1, "y": 1, "button": "left"},
+                lambda command: (desktop_commands.append(command), {"ok": False, "error": "no pointer"})[1])
+            self.assertFalse(failed_move["ok"])
+            self.assertEqual(desktop_commands[-1]["command"], "move")
+
+            for index in range(8):
+                qwen_agent.register_screenshot({
+                    "ok": True, "monitor": 0, "region": {"x": index, "y": 0},
+                    "width": 10, "height": 10,
+                })
+            self.assertEqual(len(capture_store), qwen_agent.MAX_SCREENSHOT_CAPTURES)
+            self.assertFalse(qwen_agent.call_desktop("click_in_screenshot", {
+                "capture_id": 1, "x": 0, "y": 0, "button": "left"}, send)["ok"])
+
+    def test_correction_replaces_pending_click_with_screenshot(self) -> None:
+        voice = FakeVoice()
+        requests = []
+        actions = []
+
+        def ask(messages, tools):
+            requests.append(list(messages))
+            if len(requests) == 1:
+                voice.add("That is not the right target.")
+                return {"tool_calls": [{"id": "wrong-click", "function": {
+                    "name": "click", "arguments": '{"button":"left"}'}}]}
+            if len(requests) == 2:
+                return {"tool_calls": [{"id": "inspect", "function": {
+                    "name": "screenshot_monitor", "arguments": '{"monitor":0}'}}]}
+            return {"content": "I inspected the screen."}
+
+        def desktop(name, arguments):
+            actions.append(name)
+            return {"ok": True, "image": "aW1hZ2U=", "mime_type": "image/png",
+                    "monitor": 0, "region": {"x": 0, "y": 0, "width": 20, "height": 10},
+                    "width": 20, "height": 10} if name.startswith("screenshot_") else {"ok": True}
+
+        run_turn([], ask, desktop, voice=voice)
+        self.assertEqual(actions, ["screenshot_monitor"])
+        self.assertIn("capture_id", requests[2][-1]["content"][0]["text"])
+
     def test_speech_during_inference_reconsiders_before_candidate_action(self) -> None:
         voice = FakeVoice()
         requests = []
@@ -330,7 +421,7 @@ class QwenAgentTests(unittest.TestCase):
         move_tool = next(item["function"] for item in qwen_agent.TOOLS
                          if item["function"]["name"] == "move_pointer")
         self.assertEqual(move_tool["parameters"]["required"], ["monitor", "x", "y"])
-        self.assertIn("For cropped screenshots, add the region origin", qwen_agent.SYSTEM_PROMPT)
+        self.assertIn("without manually adding the region origin", qwen_agent.SYSTEM_PROMPT)
 
     def test_speech_metadata_is_monitor_relative_and_explicit_when_unavailable(self) -> None:
         messages = []
@@ -756,6 +847,7 @@ class QwenAgentTests(unittest.TestCase):
             lambda messages, tools: (requests.append(list(messages)), next(responses))[1],
             lambda name, args: {
                 "ok": True, "image": "c21hbGwgdGVzdCBpbWFnZQ==", "mime_type": "image/png",
+                "monitor": 0, "region": {"x": 0, "y": 0, "width": 480, "height": 320},
                 "width": 480, "height": 320, "mode": "desktop",
             },
             deepseek_screenshots=True,
@@ -786,7 +878,9 @@ class QwenAgentTests(unittest.TestCase):
             lambda messages, tools: (requests.append(list(messages)), next(responses))[1],
             lambda name, args: {
                 "ok": True,
-                **({"image": "c21hbGwgdGVzdCBpbWFnZQ==", "mime_type": "image/png"}
+                **({"image": "c21hbGwgdGVzdCBpbWFnZQ==", "mime_type": "image/png",
+                    "monitor": 0, "region": {"x": 0, "y": 0, "width": 480, "height": 320},
+                    "width": 480, "height": 320}
                    if name.startswith("screenshot_") else {}),
             },
             deepseek_screenshots=True,
@@ -813,7 +907,7 @@ class QwenAgentTests(unittest.TestCase):
             answer = run_turn(
                 history,
                 lambda messages, tools: (requests.append(list(messages)), next(responses))[1],
-                lambda name, args: {"ok": True, "image": "c21hbGwgdGVzdCBpbWFnZQ==", "mime_type": "image/png", "width": 480, "height": 320, "mode": "overlays"},
+                lambda name, args: {"ok": True, "image": "c21hbGwgdGVzdCBpbWFnZQ==", "mime_type": "image/png", "monitor": 0, "region": {"x": 0, "y": 0, "width": 480, "height": 320}, "width": 480, "height": 320, "mode": "overlays"},
             )
         self.assertEqual(answer, "A desktop view.")
         tool_result = requests[1][-1]
