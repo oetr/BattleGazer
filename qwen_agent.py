@@ -668,10 +668,11 @@ def compact_history(messages: list[dict[str, object]], ask: Callable[..., dict[s
         }
         result_ids = {str(message.get("tool_call_id")) for message in segment
                       if message.get("role") == "tool" and message.get("tool_call_id") is not None}
-        if call_ids - result_ids or result_ids - call_ids:
+        incomplete = bool(call_ids - result_ids or result_ids - call_ids)
+        if incomplete:
             retained.add(index)
         failed = any(tool_failed(message) for message in segment)
-        if failed and index < task_start:
+        if failed and index < task_start and not incomplete:
             retained.discard(index)
         elif failed and index >= task_start:
             retained.add(index)

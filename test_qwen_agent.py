@@ -709,6 +709,77 @@ class QwenAgentTests(unittest.TestCase):
         ))
         self.assertIn("active permission failure", json.dumps(messages, ensure_ascii=False))
 
+    def test_old_failed_batch_with_unanswered_call_is_preserved(self) -> None:
+        messages = [
+            {"role": "system", "content": "keep this prompt exactly"},
+            {"role": "user", "content": "Old completed task."},
+            {"role": "assistant", "content": "The old task ended. " + "Completed notes. " * 1000},
+            {"role": "user", "content": "A newer task is underway."},
+            {"role": "assistant", "tool_calls": [
+                {"id": "finished-call", "function": {"name": "click", "arguments": "{}"}},
+                {"id": "pending-call", "function": {"name": "desktop_state", "arguments": "{}"}},
+            ]},
+            {"role": "tool", "tool_call_id": "finished-call", "name": "click",
+             "content": '{"ok":false,"error":"the first call failed"}'},
+        ]
+        calls = []
+        original_system = dict(messages[0])
+        self.assertTrue(compact_history(
+            messages, lambda prompt, tools: (calls.append(prompt), {"content": json.dumps({
+                "durable_additions": [], "durable_updates": [], "durable_removals": [],
+                "working_summary": "An older task ended; the newer task remains active.",
+            })})[1], self._context_size, compact_when=1,
+        ))
+        self.assertEqual(messages[0], original_system)
+        serialized = json.dumps(messages, ensure_ascii=False)
+        self.assertIn("finished-call", serialized)
+        self.assertIn("pending-call", serialized)
+        self.assertIn("the first call failed", serialized)
+
+    def test_mixed_completed_failure_and_unfinished_batch_retain_only_unfinished(self) -> None:
+        messages = [
+            {"role": "system", "content": "original"},
+            {"role": "user", "content": "A completed older task."},
+            {"role": "assistant", "tool_calls": [{"id": "old-failure", "function": {
+                "name": "click", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "old-failure", "name": "click",
+             "content": '{"ok":false,"error":"old completed error"}'},
+            {"role": "assistant", "content": "That task is finished."},
+            {"role": "user", "content": "Continue with the current task."},
+            {"role": "assistant", "tool_calls": [
+                {"id": "mixed-failure", "function": {"name": "click", "arguments": "{}"}},
+                {"id": "mixed-pending", "function": {"name": "desktop_state", "arguments": "{}"}},
+            ]},
+            {"role": "tool", "tool_call_id": "mixed-failure", "name": "click",
+             "content": '{"ok":false,"error":"active batch failure"}'},
+        ]
+        prompts = []
+        self.assertTrue(compact_history(
+            messages, lambda prompt, tools: (prompts.append(prompt), {"content": json.dumps({
+                "durable_additions": [], "durable_updates": [], "durable_removals": [],
+                "working_summary": "The old task ended; current action is pending.",
+            })})[1], self._context_size, compact_when=1,
+        ))
+        history = json.dumps(messages, ensure_ascii=False)
+        summary_input = json.dumps(prompts[0], ensure_ascii=False)
+        self.assertNotIn("old-failure", history)
+        self.assertNotIn("old completed error", history)
+        self.assertIn("old-failure", summary_input)
+        self.assertIn("mixed-failure", history)
+        self.assertIn("mixed-pending", history)
+        self.assertIn("active batch failure", history)
+
+    def test_summarization_failure_preserves_history_and_original_system_prompt(self) -> None:
+        messages = self._large_history()
+        original_system = dict(messages[0])
+        original_history = json.loads(json.dumps(messages))
+        self.assertFalse(compact_history(
+            messages, lambda prompt, tools: {"content": "not valid JSON"},
+            self._context_size, compact_when=1,
+        ))
+        self.assertEqual(messages[0], original_system)
+        self.assertEqual(messages, original_history)
+
     def test_compaction_requires_ten_percent_context_reduction(self) -> None:
         messages = self._large_history()
         original = json.loads(json.dumps(messages))
