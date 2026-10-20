@@ -22,6 +22,7 @@ from desktop_control import send_command
 DEFAULT_ASR_URL = "ws://127.0.0.1:8081/v1/audio/transcriptions/realtime"
 VOICE_RMS_THRESHOLD = 500
 VOICE_SILENCE_BYTES = 16000 * 2 * 12 // 10
+VOICE_ENDPOINTING_MS = 800
 
 
 @dataclass(frozen=True)
@@ -43,8 +44,12 @@ class VoiceInput:
                  on_state: object | None = None,
                  muted: bool = False,
                  event_sender: object | None = None,
-                 request_generation: int = 0) -> None:
+                 request_generation: int = 0,
+                 endpointing_mode: str = "client") -> None:
+        if endpointing_mode not in ("client", "server"):
+            raise ValueError("endpointing_mode must be client or server")
         self.debug = debug
+        self.endpointing_mode = endpointing_mode
         self.socket = socket
         self.audio_device: str | None = os.environ.get("BATTLEGAZER_AUDIO_DEVICE")
         self.url = url or os.environ.get("BATTLEGAZER_NEMOTRON_URL", DEFAULT_ASR_URL)
@@ -74,10 +79,10 @@ class VoiceInput:
         self._generation = 0
         self._request_generation = request_generation
         self._discarded_transcription_ids: set[str] = set()
-        self._active_transcription_id: str | None = None
-        self._partial_text = ""
+        self._transcription_drafts: dict[str, tuple[str, str]] = {}
+        self._completed_transcription_ids: deque[str] = deque(maxlen=256)
         self._utterance_number = 0
-        self._draft_id = "voice-draft-0"
+        self._legacy_transcription_id: str | None = None
         self._audio_generation = -1
         if muted:
             self._muted.set()
@@ -137,15 +142,17 @@ class VoiceInput:
             unchanged = muted == self._muted.is_set()
             if unchanged:
                 connection = self._connection
+                cleared_drafts = []
             else:
                 self._generation += 1
-                self._partial_text = ""
                 self._audio_generation = -1
-                if muted and self._active_transcription_id:
-                    self._discarded_transcription_ids.add(self._active_transcription_id)
-                self._active_transcription_id = None
-                if not muted:
-                    self._draft_id = f"voice-draft-{self._utterance_number}"
+                cleared_drafts = []
+                if muted:
+                    for item_id, (draft_id, _) in self._transcription_drafts.items():
+                        self._discarded_transcription_ids.add(item_id)
+                        cleared_drafts.append(draft_id)
+                    self._transcription_drafts.clear()
+                    self._legacy_transcription_id = None
                 if muted:
                     self._muted.set()
                 else:
@@ -161,7 +168,18 @@ class VoiceInput:
                 self._log(f"could not clear muted audio buffer: {exc}")
         self._notify_state()
         if muted:
-            self._notify_transcription({"type": "speech", "id": self._draft_id, "status": "clear", "text": ""})
+            for draft_id in cleared_drafts:
+                self._notify_transcription({"type": "speech", "id": draft_id, "status": "clear", "text": ""})
+
+    def _clear_transcription_drafts(self) -> None:
+        with self._lock:
+            drafts = list(self._transcription_drafts.items())
+            self._transcription_drafts.clear()
+            self._legacy_transcription_id = None
+            self._audio_generation = -1
+            self._discarded_transcription_ids.update(item_id for item_id, _ in drafts)
+        for _, (draft_id, _) in drafts:
+            self._notify_transcription({"type": "speech", "id": draft_id, "status": "clear", "text": ""})
 
     def _notify_state(self, status: str | None = None, available: bool | None = None) -> None:
         with self._lock:
@@ -318,24 +336,23 @@ class VoiceInput:
         return gaze, pointer
 
     def _finalize(self, text: object, generation: int | None = None,
-                  timing: tuple[int, int, int] | None = None) -> None:
+                  timing: tuple[int, int, int] | None = None,
+                  event_id: str | None = None) -> bool:
         with self._lock:
             if self._muted.is_set() or (generation is not None and generation != self._generation):
                 self._log("stale or muted final transcript ignored")
-                return
+                return False
         if not isinstance(text, str) or not text.strip():
             self._log(f"final transcript was empty or invalid; ignored ({text!r})")
-            return
+            return False
         text = text.strip()
         self._log(f"final transcript: {text!r}")
         gaze, pointer = self._snapshot()
         with self._speech_condition:
             if self._muted.is_set() or (generation is not None and generation != self._generation):
-                return
-            self._partial_text = ""
-            self._active_transcription_id = None
+                return False
             self._revision += 1
-            event_id = self._draft_id
+            event_id = event_id or f"voice-draft-{self._utterance_number + 1}"
             start_ms, end_ms, silence_before_ms = timing or (None, None, None)
             self._events.append(SpeechEvent(
                 self._revision, text, gaze, pointer, event_id,
@@ -347,10 +364,8 @@ class VoiceInput:
             "type": "speech", "id": event_id,
             "status": "final", "text": text, "revision": revision,
         })
-        with self._lock:
-            self._utterance_number += 1
-            self._draft_id = f"voice-draft-{self._utterance_number}"
         self._log(f"queued speech event revision={revision}")
+        return True
 
     def _listen(self) -> None:
         while not self._stop.is_set():
@@ -370,6 +385,11 @@ class VoiceInput:
         try:
             import websocket
 
+            with self._lock:
+                self._completed_transcription_ids.clear()
+                self._discarded_transcription_ids.clear()
+                self._legacy_transcription_id = None
+                self._audio_generation = -1
             self._log("connecting to Nemotron WebSocket")
             connection = websocket.WebSocket(enable_multithread=True)
             connection.connect(self.url, timeout=5)
@@ -391,12 +411,14 @@ class VoiceInput:
                     continue
                 event = json.loads(payload)
                 event_type = event.get("type")
-                self._log(f"ASR event: {event_type or 'unknown'}")
+                if event_type != "conversation.item.input_audio_transcription.delta" or event.get("delta"):
+                    self._log(f"ASR event: {event_type or 'unknown'}")
                 if event_type == "session.created":
                     self._log(f"ASR session created: {json.dumps(event.get('session', {}), ensure_ascii=False)}")
-                    connection.send(json.dumps({"type": "session.update", "session": {
-                        "sample_rate": 16000, "automatic_punctuation": True,
-                    }}))
+                    session = {"sample_rate": 16000, "automatic_punctuation": True}
+                    if self.endpointing_mode == "server":
+                        session["endpointing_ms"] = VOICE_ENDPOINTING_MS
+                    connection.send(json.dumps({"type": "session.update", "session": session}))
                 elif event_type == "session.updated" and not capture_started:
                     try:
                         recorder, sender = self._start_capture(connection, websocket)
@@ -410,53 +432,97 @@ class VoiceInput:
                 elif event_type == "conversation.item.input_audio_transcription.delta":
                     delta = event.get("delta", "")
                     item_id = event.get("item_id")
+                    item_id = item_id if isinstance(item_id, str) and item_id else None
+                    key = item_id or self._legacy_transcription_id or "legacy"
+                    full_transcript = event.get("transcript")
                     with self._lock:
                         generation = self._generation
-                        stale_item = isinstance(item_id, str) and item_id in self._discarded_transcription_ids
+                        stale_item = (key in self._discarded_transcription_ids
+                                      or key in self._completed_transcription_ids)
                         accepting = (not stale_item and not self._muted.is_set()
                                      and self._audio_generation == generation)
                         if not accepting and self._muted.is_set() and isinstance(item_id, str):
                             self._discarded_transcription_ids.add(item_id)
-                        if delta and accepting:
-                            if isinstance(item_id, str) and item_id != self._active_transcription_id:
-                                self._partial_text = ""
-                                self._active_transcription_id = item_id
-                            if not self._partial_text:
-                                self._draft_id = f"voice-draft-{self._utterance_number}"
-                            self._partial_text += delta
-                            transcript = self._partial_text
-                            draft_id = self._draft_id
+                        previous = self._transcription_drafts.get(key)
+                        if accepting and (isinstance(full_transcript, str) or isinstance(delta, str) and delta):
+                            if previous is None:
+                                self._utterance_number += 1
+                                draft_id = f"voice-draft-{self._utterance_number}"
+                                if not isinstance(item_id, str):
+                                    self._legacy_transcription_id = key
+                                previous_text = ""
+                            else:
+                                draft_id, previous_text = previous
+                            transcript = (full_transcript if isinstance(full_transcript, str)
+                                          else previous_text + delta)
+                            changed = transcript != previous_text
+                            if transcript:
+                                self._transcription_drafts[key] = (draft_id, transcript)
+                            elif previous is not None:
+                                self._transcription_drafts.pop(key, None)
                         else:
                             transcript = ""
-                            draft_id = self._draft_id
-                    if transcript:
-                        self._notify_transcription({
-                            "type": "speech", "id": draft_id, "status": "draft",
-                            "text": transcript,
-                        })
-                        self._log(f"partial transcript delta: {delta!r}")
+                            draft_id = ""
+                            changed = False
+                    if accepting and (isinstance(full_transcript, str)
+                                      or isinstance(delta, str) and delta) and changed:
+                        if transcript:
+                            self._notify_transcription({
+                                "type": "speech", "id": draft_id, "status": "draft",
+                                "text": transcript,
+                            })
+                        elif previous is not None:
+                            self._notify_transcription({
+                                "type": "speech", "id": draft_id, "status": "clear", "text": "",
+                            })
+                        if transcript:
+                            if isinstance(full_transcript, str) and previous is not None and transcript != previous[1]:
+                                self._log(f"partial transcript revised: {transcript!r}")
+                            else:
+                                self._log(f"partial transcript delta: {delta!r}")
                 elif event_type == "conversation.item.input_audio_transcription.completed":
                     item_id = event.get("item_id")
+                    item_id = item_id if isinstance(item_id, str) and item_id else None
                     timing = None
                     with self._lock:
+                        key = item_id or self._legacy_transcription_id or "legacy"
                         generation = self._generation
-                        stale_item = isinstance(item_id, str) and (
-                            item_id in self._discarded_transcription_ids
-                            or (self._active_transcription_id is not None
-                                and item_id != self._active_transcription_id)
-                        )
+                        stale_item = (key in self._discarded_transcription_ids
+                                      or key in self._completed_transcription_ids)
                         accepting = (not stale_item and not self._muted.is_set()
                                      and self._audio_generation == generation)
                         if not accepting and self._muted.is_set() and isinstance(item_id, str):
                             self._discarded_transcription_ids.add(item_id)
                         if accepting:
+                            draft = self._transcription_drafts.pop(key, None)
+                            if not isinstance(item_id, str):
+                                self._legacy_transcription_id = None
+                            if isinstance(item_id, str):
+                                self._completed_transcription_ids.append(item_id)
                             while self._pending_timings and self._pending_timings[0][0] < generation:
                                 self._pending_timings.popleft()
                             if self._pending_timings and self._pending_timings[0][0] == generation:
                                 _, start_ms, end_ms, silence_before_ms = self._pending_timings.popleft()
                                 timing = (start_ms, end_ms, silence_before_ms)
                     if accepting:
-                        self._finalize(event.get("transcript"), generation, timing)
+                        transcript = event.get("transcript")
+                        if isinstance(transcript, str) and transcript.strip():
+                            if draft is None:
+                                with self._lock:
+                                    self._utterance_number += 1
+                                    draft_id = f"voice-draft-{self._utterance_number}"
+                            else:
+                                draft_id = draft[0]
+                            finalized = self._finalize(transcript, generation, timing, draft_id)
+                            if not finalized and draft is not None:
+                                self._notify_transcription({
+                                    "type": "speech", "id": draft[0], "status": "clear", "text": "",
+                                })
+                        elif draft is not None:
+                            self._notify_transcription({
+                                "type": "speech", "id": draft[0], "status": "clear", "text": "",
+                            })
+                            self._log("empty final transcript; cleared unfinished draft")
                 elif event_type == "input_audio_buffer.committed":
                     self._log("Nemotron committed the audio buffer; waiting for final transcript")
                 elif event_type == "error":
@@ -472,6 +538,7 @@ class VoiceInput:
         finally:
             with self._lock:
                 self._available = False
+            self._clear_transcription_drafts()
             if not self._stop.is_set():
                 self._notify_state(failure_status, available=False)
             self._log("voice worker shutting down")
@@ -553,9 +620,17 @@ class VoiceInput:
                     if self._muted.is_set() or chunk_generation != self._generation:
                         total_bytes += len(chunk)
                         continue
+                    if self._audio_generation != chunk_generation:
+                        self._discarded_transcription_ids.discard("legacy")
                     connection.send(chunk, opcode=websocket.ABNF.OPCODE_BINARY)
                     self._audio_generation = chunk_generation
                 total_bytes += len(chunk)
+                now = time.monotonic()
+                if self.endpointing_mode == "server":
+                    if total_bytes == len(chunk) or now - last_report >= 5:
+                        self._log(f"audio streaming: {total_bytes} bytes sent; server endpointing active")
+                        last_report = now
+                    continue
                 sample_count = len(chunk) // 2
                 samples = struct.unpack(f"<{sample_count}h", chunk[:sample_count * 2]) if sample_count else ()
                 rms = (sum(sample * sample for sample in samples) / max(1, sample_count)) ** 0.5
@@ -588,7 +663,6 @@ class VoiceInput:
                         silence_bytes = 0
                         speech_start_ms = None
                         speech_end_ms = None
-                now = time.monotonic()
                 if total_bytes == len(chunk) or now - last_report >= 5:
                     self._log(f"audio streaming: {total_bytes} bytes sent; current RMS={rms:.0f}, "
                               f"speech_active={speech_active}, silence_bytes={silence_bytes}")

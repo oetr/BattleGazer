@@ -15,6 +15,62 @@ from voice_input import VOICE_SILENCE_BYTES, VoiceInput
 
 
 class VoiceInputTests(unittest.TestCase):
+    def run_websocket_events(self, events, endpointing_mode="client"):
+        class FakeWebSocket:
+            class WebSocketTimeoutException(Exception):
+                pass
+
+            class ABNF:
+                OPCODE_BINARY = 2
+
+            WebSocket = None
+            instances = []
+
+            def __init__(self, **kwargs):
+                self.events = iter([
+                    {"type": "session.created", "session": {"id": "session"}},
+                    {"type": "session.updated"},
+                    *events,
+                ])
+                self.sent = []
+                self.__class__.instances.append(self)
+
+            def connect(self, url, timeout):
+                return None
+
+            def settimeout(self, timeout):
+                return None
+
+            def recv(self):
+                try:
+                    return json.dumps(next(self.events))
+                except StopIteration:
+                    voice._stop.set()
+                    return None
+
+            def send(self, payload, opcode=None):
+                self.sent.append((payload, opcode))
+
+            def close(self):
+                return None
+
+        FakeWebSocket.WebSocket = FakeWebSocket
+        updates = []
+        voice = VoiceInput(on_transcription=updates.append, endpointing_mode=endpointing_mode)
+        recorder = type("Recorder", (), {"poll": staticmethod(lambda: 0), "stdout": None})()
+        sender = threading.Thread(target=lambda: None)
+        sender.start()
+
+        def start_capture(connection, websocket):
+            voice._audio_generation = voice._generation
+            return recorder, sender
+
+        with patch.dict("sys.modules", {"websocket": FakeWebSocket}), patch.object(
+            voice, "_snapshot", return_value=(None, None)
+        ), patch.object(voice, "_start_capture", side_effect=start_capture):
+            voice._listen_session()
+        return voice, updates, FakeWebSocket.instances[-1]
+
     def test_detailed_voice_logs_are_opt_in(self) -> None:
         voice = VoiceInput(debug=False)
         output = StringIO()
@@ -71,6 +127,53 @@ class VoiceInputTests(unittest.TestCase):
         self.assertGreaterEqual(timings[1][3], 900)
         self.assertTrue(all(opcode == fake_websocket.ABNF.OPCODE_BINARY
                             for _, opcode in connection.sent if isinstance(_, bytes)))
+
+    def test_server_endpointing_forwards_audio_without_client_commits(self) -> None:
+        silence = b"\0" * VOICE_SILENCE_BYTES
+        speech = struct.pack("<1600h", *([2000, -2000] * 800))
+        audio = speech + silence
+
+        class Recorder:
+            stdout = io.BytesIO(audio)
+
+            @staticmethod
+            def poll() -> int:
+                return 0
+
+        class Connection:
+            def __init__(self) -> None:
+                self.sent = []
+
+            def send(self, payload, opcode=None) -> None:
+                self.sent.append((payload, opcode))
+
+        websocket = SimpleNamespace(ABNF=SimpleNamespace(OPCODE_BINARY=2))
+        connection = Connection()
+        voice = VoiceInput(endpointing_mode="server")
+        voice._send_audio(Recorder(), connection, websocket)
+
+        audio_frames = [payload for payload, opcode in connection.sent
+                        if opcode == websocket.ABNF.OPCODE_BINARY]
+        controls = [json.loads(payload) for payload, opcode in connection.sent
+                    if opcode is None]
+        self.assertEqual(b"".join(audio_frames), audio)
+        self.assertEqual(controls, [])
+
+    def test_server_endpointing_sets_session_threshold_and_keeps_final_delivery(self) -> None:
+        voice, updates, connection = self.run_websocket_events([
+            {"type": "conversation.item.input_audio_transcription.completed",
+             "item_id": "server-item", "transcript": "Server finalized this."},
+        ], endpointing_mode="server")
+
+        self.assertEqual(json.loads(connection.sent[0][0]), {
+            "type": "session.update", "session": {
+                "sample_rate": 16000, "automatic_punctuation": True, "endpointing_ms": 800,
+            },
+        })
+        self.assertEqual([(event["status"], event["text"]) for event in updates], [
+            ("final", "Server finalized this."),
+        ])
+        self.assertEqual(voice.events_since(0)[0].text, "Server finalized this.")
 
     def test_wait_for_finalized_speech_and_timeout(self) -> None:
         voice = VoiceInput()
@@ -191,7 +294,7 @@ class VoiceInputTests(unittest.TestCase):
         updates = []
         voice._transcription_callback = updates.append
         voice._audio_generation = voice._generation
-        voice._partial_text = "unfinished"
+        voice._transcription_drafts["old-item"] = ("voice-draft-1", "unfinished")
         voice.set_muted(True, 1)
         voice.set_muted(False, 2)
         voice._audio_generation = voice._generation
@@ -218,23 +321,27 @@ class VoiceInputTests(unittest.TestCase):
             def send(self, payload, opcode=None):
                 self.sent.append((payload, opcode))
 
-        recorder = Recorder()
-        original_read = recorder.stdout.read
-        voice = VoiceInput()
-        voice._stop.clear()
-        voice._generation = 0
-        connection = Connection()
+        for endpointing_mode in ("client", "server"):
+            with self.subTest(endpointing_mode=endpointing_mode):
+                recorder = Recorder()
+                original_read = recorder.stdout.read
+                voice = VoiceInput(endpointing_mode=endpointing_mode)
+                voice._stop.clear()
+                voice._generation = 0
+                connection = Connection()
 
-        def read_then_toggle(size):
-            chunk = original_read(size)
-            voice.set_muted(True, 1)
-            voice.set_muted(False, 2)
-            voice._stop.set()
-            return chunk
+                def read_then_toggle(size):
+                    chunk = original_read(size)
+                    voice.set_muted(True, 1)
+                    voice.set_muted(False, 2)
+                    voice._stop.set()
+                    return chunk
 
-        recorder.stdout.read = read_then_toggle
-        voice._send_audio(recorder, connection, type("WS", (), {"ABNF": type("ABNF", (), {"OPCODE_BINARY": 2})}))
-        self.assertFalse(any(isinstance(payload, bytes) for payload, _ in connection.sent))
+                recorder.stdout.read = read_then_toggle
+                voice._send_audio(recorder, connection, type(
+                    "WS", (), {"ABNF": type("ABNF", (), {"OPCODE_BINARY": 2})},
+                ))
+                self.assertFalse(any(isinstance(payload, bytes) for payload, _ in connection.sent))
 
     def test_older_socket_request_generation_cannot_unmute_newer_mute(self) -> None:
         updates = []
@@ -353,9 +460,73 @@ class VoiceInputTests(unittest.TestCase):
             voice._listen_session()
 
         self.assertEqual([event["status"] for event in updates], ["draft", "draft", "final"])
-        self.assertEqual([event["id"] for event in updates], ["voice-draft-0"] * 3)
+        self.assertEqual([event["id"] for event in updates], ["voice-draft-1"] * 3)
         self.assertEqual([event["text"] for event in updates], ["Open", "Open the app", "Open the app"])
         self.assertEqual([event.text for event in voice.events_since(0)], ["Open the app"])
+
+    def test_full_hypotheses_replace_revisions_and_keep_utterances_independent(self) -> None:
+        voice, updates, _ = self.run_websocket_events([
+            {"type": "conversation.item.input_audio_transcription.delta",
+             "item_id": "first", "delta": "I scream", "transcript": "I scream"},
+            {"type": "conversation.item.input_audio_transcription.delta",
+             "item_id": "first", "delta": "Ice cream", "transcript": "Ice cream"},
+            {"type": "conversation.item.input_audio_transcription.completed",
+             "item_id": "first", "transcript": "Ice cream is good."},
+            {"type": "conversation.item.input_audio_transcription.delta",
+             "item_id": "second", "delta": "Next one", "transcript": "Next one"},
+            {"type": "conversation.item.input_audio_transcription.completed",
+             "item_id": "second", "transcript": "Next one."},
+        ])
+
+        drafts = [event for event in updates if event["status"] == "draft"]
+        self.assertEqual([event["text"] for event in drafts], ["I scream", "Ice cream", "Next one"])
+        self.assertEqual(drafts[0]["id"], drafts[1]["id"])
+        self.assertNotEqual(drafts[1]["id"], drafts[2]["id"])
+        self.assertEqual([event.text for event in voice.events_since(0)], [
+            "Ice cream is good.", "Next one.",
+        ])
+
+    def test_legacy_server_deltas_without_item_ids_keep_sequential_utterances_separate(self) -> None:
+        voice, updates, _ = self.run_websocket_events([
+            {"type": "conversation.item.input_audio_transcription.delta", "delta": "Hello"},
+            {"type": "conversation.item.input_audio_transcription.delta", "delta": ""},
+            {"type": "conversation.item.input_audio_transcription.delta", "delta": " world"},
+            {"type": "conversation.item.input_audio_transcription.completed",
+             "transcript": "Hello world"},
+            {"type": "conversation.item.input_audio_transcription.delta", "delta": "Next"},
+            {"type": "conversation.item.input_audio_transcription.completed", "transcript": "Next"},
+        ])
+
+        drafts = [event for event in updates if event["status"] == "draft"]
+        finals = [event for event in updates if event["status"] == "final"]
+        self.assertEqual([event["text"] for event in drafts], ["Hello", "Hello world", "Next"])
+        self.assertNotEqual(drafts[0]["id"], drafts[-1]["id"])
+        self.assertEqual([event["id"] for event in finals], [drafts[0]["id"], drafts[-1]["id"]])
+        self.assertEqual([event.text for event in voice.events_since(0)], ["Hello world", "Next"])
+
+    def test_empty_completion_clears_draft_without_queueing_speech(self) -> None:
+        voice, updates, _ = self.run_websocket_events([
+            {"type": "conversation.item.input_audio_transcription.delta",
+             "item_id": "empty", "delta": "Something...", "transcript": "Something..."},
+            {"type": "conversation.item.input_audio_transcription.completed",
+             "item_id": "empty", "transcript": ""},
+        ])
+
+        self.assertEqual([event["status"] for event in updates], ["draft", "clear"])
+        self.assertEqual(voice.events_since(0), [])
+
+    def test_reconnect_clears_unfinished_drafts_without_clearing_final_items(self) -> None:
+        voice, updates, _ = self.run_websocket_events([
+            {"type": "conversation.item.input_audio_transcription.delta",
+             "item_id": "unfinished", "delta": "Draft", "transcript": "Draft"},
+            {"type": "conversation.item.input_audio_transcription.completed",
+             "item_id": "finished", "transcript": "Final"},
+            {"type": "error", "error": {"message": "disconnect"}},
+        ])
+
+        self.assertEqual([event["status"] for event in updates], ["draft", "final", "clear"])
+        self.assertEqual(updates[-1]["id"], updates[0]["id"])
+        self.assertEqual(voice.events_since(0)[0].text, "Final")
 
 
 if __name__ == "__main__":

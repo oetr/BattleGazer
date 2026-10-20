@@ -1366,6 +1366,8 @@ def main() -> None:
     parser.add_argument("--model", default=None, help="override the backend's model")
     parser.add_argument("--voice-debug", action="store_true",
                         help="show detailed Nemotron, microphone, and transcript diagnostics")
+    parser.add_argument("--voice-endpointing", choices=("client", "server"), default="client",
+                        help="choose client RMS (default) or server endpointing (enable it in NeMo startup config)")
     parser.add_argument("--socket", type=Path, default=socket_path())
     parser.add_argument("--compact-when", type=int, default=DEFAULT_COMPACT_WHEN,
                         help="compact conversation history before this many tokens (default: 42000)")
@@ -1443,6 +1445,7 @@ def main() -> None:
     voice = VoiceInput(
         args.socket, debug=args.voice_debug, event_sender=relay_voice_event, muted=initial_muted,
         request_generation=initial_generation if isinstance(initial_generation, int) else 0,
+        endpointing_mode=args.voice_endpointing,
     )
     speech_cursor = [voice.revision]
     typed_messages: list[str] = []

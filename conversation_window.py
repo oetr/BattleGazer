@@ -50,6 +50,9 @@ class ConversationHistory:
             normalized.update(name=name, description=description)
         with self._lock:
             if kind == "speech" and status == "clear":
+                index = self._by_id.get(identifier)
+                if index is not None and self._items[index].get("status") in ("final", "sent"):
+                    return dict(self._items[index])
                 index = self._by_id.pop(identifier, None)
                 if index is not None:
                     self._items.pop(index)

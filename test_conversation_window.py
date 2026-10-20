@@ -52,15 +52,33 @@ class ConversationWindowTests(unittest.TestCase):
         self.assertEqual(items[0]["text"], "Open the correct page")
         self.assertEqual(items[0]["status"], "sent")
 
+        self.assertEqual(history.apply({
+            "type": "speech", "id": "voice-draft-1", "status": "clear", "text": "",
+        })["status"], "sent")
+        self.assertEqual(len(history), 1)
+
+    def test_clear_removes_only_unfinished_speech_draft(self) -> None:
+        history = ConversationHistory()
+        history.apply({"type": "speech", "id": "unfinished", "status": "draft", "text": "partial"})
+        history.apply({"type": "speech", "id": "finalized", "status": "final", "text": "complete"})
+        history.apply({"type": "speech", "id": "sent", "status": "sent", "text": "delivered"})
+
+        history.apply({"type": "speech", "id": "unfinished", "status": "clear", "text": ""})
+        history.apply({"type": "speech", "id": "finalized", "status": "clear", "text": ""})
+        history.apply({"type": "speech", "id": "sent", "status": "clear", "text": ""})
+        items, _ = history.latest()
+
+        self.assertEqual([(item["id"], item["status"]) for item in items], [
+            ("finalized", "final"), ("sent", "sent"),
+        ])
+
         voice = VoiceInput()
         updates = []
         voice._transcription_callback = updates.append
         voice._audio_generation = voice._generation
-        voice._draft_id = "voice-draft-1"
-        voice._utterance_number = 1
         voice._notify_transcription({"type": "speech", "id": "voice-draft-1", "status": "draft", "text": "Open"})
         with patch.object(voice, "_snapshot", return_value=(None, None)):
-            voice._finalize("Open the correct page", voice._generation)
+            voice._finalize("Open the correct page", voice._generation, event_id="voice-draft-1")
         self.assertEqual(updates[-1]["status"], "final")
         self.assertEqual(updates[-1]["text"], "Open the correct page")
         self.assertEqual(voice.events_since(0)[0].event_id, "voice-draft-1")
@@ -69,6 +87,7 @@ class ConversationWindowTests(unittest.TestCase):
         updates = []
         voice = VoiceInput(on_transcription=updates.append)
         voice._audio_generation = voice._generation
+        voice._transcription_drafts["item-1"] = ("voice-draft-1", "partial")
         voice._notify_transcription({"type": "speech", "id": "voice-draft-1", "status": "draft", "text": "partial"})
         stale_generation = voice._generation
         voice.set_muted(True)
