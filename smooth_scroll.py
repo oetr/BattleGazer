@@ -54,6 +54,7 @@ class ScrollOutput:
                 self.close()
                 self._remainder_x = self._total_x - self._sent_x * PIXELS_PER_DETENT
                 self._remainder_y = self._total_y - self._sent_y * PIXELS_PER_DETENT
+                dx = dy = 0
 
         self._remainder_x += dx
         self._remainder_y += dy
