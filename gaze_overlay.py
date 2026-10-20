@@ -24,6 +24,7 @@ import tempfile
 from typing import Sequence
 
 import numpy as np
+from gaze_filter import OneEuroGazeFilter
 import torch
 from torch import nn
 from PySide6.QtCore import Qt, QThread, QTimer, Signal, QObject, Slot, QBuffer, QIODevice
@@ -844,6 +845,7 @@ class OverlayApplication:
         self.latest: dict[str, tuple[np.ndarray, np.ndarray, float]] = {}
         self.last_pair: tuple[float, float] | None = None
         self.timed_scroller = TimedScroller(self._emit_scroll)
+        self.gaze_filter = OneEuroGazeFilter()
         self.filtered_point: tuple[float, float] | None = None
         self.last_prediction_log = 0.0
         cameras = discover_cameras()
@@ -1296,6 +1298,7 @@ class OverlayApplication:
         if any(now - row[2] > 0.3 for row in rows):
             self.latest.clear()
             self.last_pair = None
+            self.gaze_filter.reset()
             self.filtered_point = None
             self.overlay.set_gaze(None)
             return
@@ -1326,14 +1329,8 @@ class OverlayApplication:
             + (candidates[index][1] - point[1]) ** 2,
         )
         point = candidates[selected_screen]
-        if self.filtered_point is None:
-            self.filtered_point = point
-        else:
-            alpha = 0.35
-            self.filtered_point = (
-                self.filtered_point[0] + alpha * (point[0] - self.filtered_point[0]),
-                self.filtered_point[1] + alpha * (point[1] - self.filtered_point[1]),
-            )
+        sample_time = sum(timestamps) / len(timestamps)
+        self.filtered_point = self.gaze_filter.filter(point, sample_time)
         self.overlay.set_gaze(self.filtered_point)
         if now - self.last_prediction_log >= 1.0:
             self.last_prediction_log = now
