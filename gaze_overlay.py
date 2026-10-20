@@ -276,7 +276,9 @@ class DesktopController:
             if command == "take_typed_messages":
                 return {"ok": True, "messages": self.desktop.take_typed_messages()}
             if command == "set_microphone_muted":
-                return {"ok": True, **self.desktop.set_microphone_muted(request.get("muted"))}
+                return {"ok": True, **self.desktop.set_microphone_muted(
+                    request.get("muted"), request.get("request_generation")
+                )}
             if command == "microphone_ack":
                 self.desktop.microphone_acknowledged()
                 return {"ok": True}
@@ -822,6 +824,9 @@ class OverlayApplication:
         self.microphone_muted = False
         self.microphone_available = False
         self.microphone_status = "Voice starting"
+        self.microphone_request_generation = 0
+        self.microphone_pending = False
+        self._microphone_requested_muted = False
         self.pending_typed_messages: list[str] = []
         self.pending_typed_ids: list[str] = []
         self.conversation_settings = QSettings("BattleGazer", "Conversation")
@@ -830,7 +835,6 @@ class OverlayApplication:
             self.current_microphone_state, self.set_microphone_muted,
             self.submit_typed_message,
         )
-        self.conversation_window.closed.connect(self._conversation_closed)
         self.conversation_window.show()
         self.camera_threads: list[CameraThread] = []
         self.desktop_controller = DesktopController(self)
@@ -898,18 +902,32 @@ class OverlayApplication:
             "muted": self.microphone_muted,
             "available": self.microphone_available,
             "status": self.microphone_status,
+            "requested_muted": self.microphone_requested_muted,
+            "acknowledged_muted": self.microphone_muted,
+            "request_generation": self.microphone_request_generation,
+            "pending": self.microphone_pending,
         }
 
-    def set_microphone_muted(self, muted: bool) -> dict[str, object]:
+    @property
+    def microphone_requested_muted(self) -> bool:
+        return getattr(self, "_microphone_requested_muted", self.microphone_muted)
+
+    def set_microphone_muted(self, muted: bool, generation: int | None = None) -> dict[str, object]:
         if not isinstance(muted, bool):
             raise ValueError("muted must be a boolean")
-        if self.microphone_muted == muted:
+        if generation is None:
+            generation = self.microphone_request_generation + 1
+        if isinstance(generation, bool) or not isinstance(generation, int) or generation < 0:
+            raise ValueError("microphone generation must be a non-negative integer")
+        if generation < self.microphone_request_generation:
             return self.current_microphone_state()
-        self.microphone_muted = muted
-        self.microphone_acknowledged()
-        self.microphone_status = "Muted" if muted else (
-            "Listening" if self.microphone_available else "Voice unavailable"
-        )
+        self.microphone_request_generation = generation
+        self._microphone_requested_muted = muted
+        self.microphone_pending = self.microphone_muted != muted
+        if not self.microphone_pending:
+            self.microphone_status = "Muted" if muted else (
+                "Listening" if self.microphone_available else "Voice unavailable"
+            )
         self.conversation_window.set_microphone_state(self.current_microphone_state())
         return self.current_microphone_state()
 
@@ -945,12 +963,27 @@ class OverlayApplication:
         self.voice_state_event.clear()
 
     def set_voice_state(self, state: dict[str, object]) -> dict[str, object]:
+        generation = state.get("request_generation", 0)
+        if isinstance(generation, bool) or not isinstance(generation, int):
+            generation = 0
         self.microphone_available = state.get("available") is True
-        if isinstance(state.get("muted"), bool):
-            self.microphone_muted = state["muted"]
+        if generation >= self.microphone_request_generation:
+            if isinstance(state.get("muted"), bool):
+                self.microphone_muted = state["muted"]
+            if generation == self.microphone_request_generation:
+                if state.get("acknowledged_muted") is True or state.get("acknowledged_muted") is False:
+                    self.microphone_muted = state["acknowledged_muted"]
+                self.microphone_pending = self.microphone_muted != self.microphone_requested_muted
+                if not self.microphone_pending:
+                    self._microphone_requested_muted = self.microphone_muted
         status = state.get("status")
         if isinstance(status, str) and status:
-            self.microphone_status = status
+            if generation >= self.microphone_request_generation:
+                self.microphone_status = status
+            elif not self.microphone_available:
+                self.microphone_status = "Voice error" if status == "Voice error" else "Voice unavailable"
+            elif status not in ("Listening", "Muted"):
+                self.microphone_status = status
         if self.microphone_muted:
             self.microphone_status = "Muted"
         self.conversation_window.set_microphone_state(self.current_microphone_state())
@@ -961,9 +994,6 @@ class OverlayApplication:
             self.conversation_window.show()
         self.conversation_window.raise_()
         return {"visible": True}
-
-    def _conversation_closed(self) -> None:
-        pass
 
     def desktop_state(self) -> dict[str, object]:
         gaze = None if self.filtered_point is None else global_to_monitor_local(

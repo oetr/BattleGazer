@@ -1414,8 +1414,16 @@ def main() -> None:
             show_status(agent="tool error", action=str(result.get("error", "failed"))[:64])
         return result
 
+    try:
+        initial_microphone_state = send({"command": "microphone_state"})
+        initial_muted = bool(initial_microphone_state.get("requested_muted", initial_microphone_state.get("muted", False)))
+        initial_generation = initial_microphone_state.get("request_generation", 0)
+    except (OSError, RuntimeError, ValueError):
+        initial_muted, initial_generation = False, 0
+
     voice = VoiceInput(
-        args.socket, debug=args.voice_debug, event_sender=relay_voice_event,
+        args.socket, debug=args.voice_debug, event_sender=relay_voice_event, muted=initial_muted,
+        request_generation=initial_generation if isinstance(initial_generation, int) else 0,
     )
     speech_cursor = [voice.revision]
     typed_messages: list[str] = []

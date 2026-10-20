@@ -72,7 +72,6 @@ class VoiceInputTests(unittest.TestCase):
         self.assertTrue(all(opcode == fake_websocket.ABNF.OPCODE_BINARY
                             for _, opcode in connection.sent if isinstance(_, bytes)))
 
-
     def test_wait_for_finalized_speech_and_timeout(self) -> None:
         voice = VoiceInput()
         result = []
@@ -121,6 +120,242 @@ class VoiceInputTests(unittest.TestCase):
                 listener.join(0.5)
                 self.assertFalse(listener.is_alive())
                 self.assertEqual(result[0], (expected, []))
+
+    def test_muted_startup_processes_nemotron_handshake_and_starts_capture_once(self) -> None:
+        import json
+
+        class FakeWebSocket:
+            class WebSocketTimeoutException(Exception):
+                pass
+
+            class ABNF:
+                OPCODE_BINARY = 2
+
+            instances = []
+            WebSocket = None
+
+            def __init__(self, **kwargs):
+                self.events = iter((
+                    json.dumps({"type": "session.created", "session": {"id": "s"}}),
+                    json.dumps({"type": "session.updated"}),
+                ))
+                self.sent = []
+                self.closed = False
+                self.__class__.instances.append(self)
+
+            def connect(self, url, timeout):
+                self.url = url
+
+            def settimeout(self, timeout):
+                self.timeout = timeout
+
+            def recv(self):
+                try:
+                    return next(self.events)
+                except StopIteration:
+                    voice._stop.set()
+                    return json.dumps({"type": "stop"})
+
+            def send(self, payload, opcode=None):
+                self.sent.append((payload, opcode))
+
+            def close(self):
+                self.closed = True
+
+        FakeWebSocket.WebSocket = FakeWebSocket
+        voice = VoiceInput(muted=True)
+        capture_calls = []
+        fake_recorder = type("Recorder", (), {"poll": staticmethod(lambda: 0), "stdout": None})()
+        fake_sender = threading.Thread(target=lambda: None)
+        fake_sender.start()
+
+        def start_capture(connection, websocket):
+            capture_calls.append((connection, websocket))
+            return fake_recorder, fake_sender
+
+        with patch.dict("sys.modules", {"websocket": FakeWebSocket}), \
+                patch.object(voice, "_start_capture", side_effect=start_capture), \
+                patch.object(voice, "_notify_state"):
+            voice._stop.clear()
+            voice._listen()
+
+        connection = FakeWebSocket.instances[-1]
+        self.assertEqual(len(capture_calls), 1)
+        self.assertEqual(json.loads(connection.sent[0][0]), {
+            "type": "session.update", "session": {"sample_rate": 16000, "automatic_punctuation": True},
+        })
+        self.assertTrue(connection.closed)
+
+    def test_stale_muted_fragment_is_rejected_after_unmute_and_new_audio(self) -> None:
+        voice = VoiceInput()
+        updates = []
+        voice._transcription_callback = updates.append
+        voice._audio_generation = voice._generation
+        voice._partial_text = "unfinished"
+        voice.set_muted(True, 1)
+        voice.set_muted(False, 2)
+        voice._audio_generation = voice._generation
+        voice._finalize("old utterance", generation=0)
+        voice._finalize("new utterance", generation=voice._generation)
+
+        self.assertEqual([event["status"] for event in updates], ["clear", "final"])
+        self.assertEqual(updates[-1]["text"], "new utterance")
+        self.assertEqual([event.text for event in voice.events_since(0)], ["new utterance"])
+
+    def test_audio_chunk_read_before_mute_is_not_forwarded_after_unmute(self) -> None:
+        class Recorder:
+            def __init__(self):
+                self.stdout = io.BytesIO(b"\x01\0" * 1600)
+
+            @staticmethod
+            def poll():
+                return 0
+
+        class Connection:
+            def __init__(self):
+                self.sent = []
+
+            def send(self, payload, opcode=None):
+                self.sent.append((payload, opcode))
+
+        recorder = Recorder()
+        original_read = recorder.stdout.read
+        voice = VoiceInput()
+        voice._stop.clear()
+        voice._generation = 0
+        connection = Connection()
+
+        def read_then_toggle(size):
+            chunk = original_read(size)
+            voice.set_muted(True, 1)
+            voice.set_muted(False, 2)
+            voice._stop.set()
+            return chunk
+
+        recorder.stdout.read = read_then_toggle
+        voice._send_audio(recorder, connection, type("WS", (), {"ABNF": type("ABNF", (), {"OPCODE_BINARY": 2})}))
+        self.assertFalse(any(isinstance(payload, bytes) for payload, _ in connection.sent))
+
+    def test_older_socket_request_generation_cannot_unmute_newer_mute(self) -> None:
+        updates = []
+        voice = VoiceInput(on_state=updates.append, muted=True, request_generation=8)
+        voice.set_muted(False, 7)
+        self.assertTrue(voice.muted)
+        self.assertEqual(voice._request_generation, 8)
+        voice.set_muted(False, 9)
+        self.assertFalse(voice.muted)
+        self.assertEqual(updates[-1]["request_generation"], 9)
+
+    def test_connection_readiness_and_failure_are_reported_without_stopping_reconnect_loop(self) -> None:
+        voice = VoiceInput()
+        states = []
+        voice._state_callback = states.append
+
+        class FakeWebSocket:
+            class WebSocketTimeoutException(Exception):
+                pass
+
+            class ABNF:
+                OPCODE_BINARY = 2
+
+            WebSocket = None
+
+            def __init__(self, **kwargs):
+                self.events = iter((
+                    json.dumps({"type": "session.created", "session": {"id": "session"}}),
+                    json.dumps({"type": "session.updated"}),
+                    json.dumps({"type": "error", "error": {"message": "ASR failed"}}),
+                ))
+
+            def connect(self, url, timeout):
+                return None
+
+            def settimeout(self, timeout):
+                return None
+
+            def recv(self):
+                return next(self.events)
+
+            def send(self, payload, opcode=None):
+                return None
+
+            def close(self):
+                return None
+
+        FakeWebSocket.WebSocket = FakeWebSocket
+        sender = threading.Thread(target=lambda: None)
+        sender.start()
+        with patch.dict("sys.modules", {"websocket": FakeWebSocket}), \
+                patch.object(voice, "_start_capture", return_value=(
+                    type("Recorder", (), {"poll": staticmethod(lambda: 0), "stdout": None})(), sender
+                )):
+            voice._listen_session()
+
+        self.assertEqual([state["status"] for state in states], ["Listening", "Voice error"])
+        self.assertEqual([state["available"] for state in states], [True, False])
+        self.assertFalse(voice._stop.is_set())
+
+    def test_websocket_partial_updates_finalize_one_stable_draft(self) -> None:
+        class FakeWebSocket:
+            class WebSocketTimeoutException(Exception):
+                pass
+
+            class ABNF:
+                OPCODE_BINARY = 2
+
+            WebSocket = None
+
+            def __init__(self, **kwargs):
+                self.events = iter([
+                    {"type": "session.created", "session": {"id": "session"}},
+                    {"type": "session.updated"},
+                    {"type": "conversation.item.input_audio_transcription.delta",
+                     "item_id": "utterance", "delta": "Open"},
+                    {"type": "conversation.item.input_audio_transcription.delta",
+                     "item_id": "utterance", "delta": " the app"},
+                    {"type": "conversation.item.input_audio_transcription.completed",
+                     "item_id": "utterance", "transcript": "Open the app"},
+                ])
+
+            def connect(self, url, timeout):
+                return None
+
+            def settimeout(self, timeout):
+                return None
+
+            def recv(self):
+                try:
+                    return json.dumps(next(self.events))
+                except StopIteration:
+                    voice._stop.set()
+                    return None
+
+            def send(self, payload, opcode=None):
+                return None
+
+            def close(self):
+                return None
+
+        FakeWebSocket.WebSocket = FakeWebSocket
+        voice = VoiceInput(on_transcription=lambda event: updates.append(dict(event)))
+        updates = []
+        recorder = type("Recorder", (), {"poll": staticmethod(lambda: 0), "stdout": None})()
+        sender = threading.Thread(target=lambda: None)
+        sender.start()
+
+        def start_capture(connection, websocket):
+            voice._audio_generation = voice._generation
+            return recorder, sender
+
+        with patch.dict("sys.modules", {"websocket": FakeWebSocket}), \
+                patch.object(voice, "_snapshot", return_value=(None, None)), \
+                patch.object(voice, "_start_capture", side_effect=start_capture):
+            voice._listen_session()
+
+        self.assertEqual([event["status"] for event in updates], ["draft", "draft", "final"])
+        self.assertEqual([event["id"] for event in updates], ["voice-draft-0"] * 3)
+        self.assertEqual([event["text"] for event in updates], ["Open", "Open the app", "Open the app"])
+        self.assertEqual([event.text for event in voice.events_since(0)], ["Open the app"])
 
 
 if __name__ == "__main__":
