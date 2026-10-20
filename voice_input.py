@@ -31,6 +31,9 @@ class SpeechEvent:
     gaze: dict[str, int] | None = None
     pointer: dict[str, int] | None = None
     event_id: str | None = None
+    start_ms: int | None = None
+    end_ms: int | None = None
+    silence_before_ms: int | None = None
 
 
 class VoiceInput:
@@ -50,8 +53,10 @@ class VoiceInput:
             query = f"{parts.query}&{urlencode({'api_key': api_key})}" if parts.query else urlencode({"api_key": api_key})
             self.url = urlunsplit((parts.scheme, parts.netloc, parts.path, query, parts.fragment))
         self._lock = threading.Lock()
+        self._speech_condition = threading.Condition(self._lock)
         self._stop = threading.Event()
         self._events: list[SpeechEvent] = []
+        self._pending_timings: deque[tuple[int, int, int, int]] = deque()
         self._revision = 0
         self._thread: threading.Thread | None = None
         self._state_thread: threading.Thread | None = None
@@ -79,6 +84,25 @@ class VoiceInput:
     def events_since(self, revision: int) -> list[SpeechEvent]:
         with self._lock:
             return [event for event in self._events if event.revision > revision]
+
+    def wait_for_events_since(self, revision: int, timeout_ms: int) -> tuple[str, list[SpeechEvent]]:
+        if (isinstance(timeout_ms, bool) or not isinstance(timeout_ms, int)
+                or not 0 <= timeout_ms <= 1000):
+            raise ValueError("timeout_ms must be an integer from 0 to 1000")
+        deadline = time.monotonic() + timeout_ms / 1000
+        with self._speech_condition:
+            while True:
+                events = [event for event in self._events if event.revision > revision]
+                if events:
+                    return "speech", events
+                if self._stop.is_set():
+                    return "stopped", []
+                if self._muted.is_set():
+                    return "muted", []
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return "timeout", []
+                self._speech_condition.wait(min(remaining, 0.1))
 
     def acknowledge(self, revision: int) -> None:
         with self._lock:
@@ -214,6 +238,8 @@ class VoiceInput:
     def stop(self) -> None:
         self._log("stop requested")
         self._stop.set()
+        with self._speech_condition:
+            self._speech_condition.notify_all()
         if self._thread is not None:
             self._thread.join(timeout=5)
             if self._thread.is_alive():
@@ -261,7 +287,8 @@ class VoiceInput:
         self._log(f"utterance-end desktop snapshot: gaze={gaze}, pointer={pointer}")
         return gaze, pointer
 
-    def _finalize(self, text: object, generation: int | None = None) -> None:
+    def _finalize(self, text: object, generation: int | None = None,
+                  timing: tuple[int, int, int] | None = None) -> None:
         with self._lock:
             if self._muted.is_set() or (generation is not None and generation != self._generation):
                 self._log("stale or muted final transcript ignored")
@@ -272,14 +299,19 @@ class VoiceInput:
         text = text.strip()
         self._log(f"final transcript: {text!r}")
         gaze, pointer = self._snapshot()
-        with self._lock:
+        with self._speech_condition:
             if self._muted.is_set() or (generation is not None and generation != self._generation):
                 return
             self._partial_text = ""
             self._revision += 1
             event_id = self._draft_id
-            self._events.append(SpeechEvent(self._revision, text, gaze, pointer, event_id))
+            start_ms, end_ms, silence_before_ms = timing or (None, None, None)
+            self._events.append(SpeechEvent(
+                self._revision, text, gaze, pointer, event_id,
+                start_ms, end_ms, silence_before_ms,
+            ))
             revision = self._revision
+            self._speech_condition.notify_all()
         self._notify_transcription({
             "type": "speech", "id": event_id,
             "status": "final", "text": text, "revision": revision,
@@ -346,12 +378,19 @@ class VoiceInput:
                         })
                         self._log(f"partial transcript delta: {delta!r}")
                 elif event_type == "conversation.item.input_audio_transcription.completed":
+                    timing = None
                     with self._lock:
                         generation = self._generation
                         accepting = (not self._muted.is_set()
                                      and self._audio_generation == generation)
+                        if accepting:
+                            while self._pending_timings and self._pending_timings[0][0] < generation:
+                                self._pending_timings.popleft()
+                            if self._pending_timings and self._pending_timings[0][0] == generation:
+                                _, start_ms, end_ms, silence_before_ms = self._pending_timings.popleft()
+                                timing = (start_ms, end_ms, silence_before_ms)
                     if accepting:
-                        self._finalize(event.get("transcript"), generation)
+                        self._finalize(event.get("transcript"), generation, timing)
                 elif event_type == "input_audio_buffer.committed":
                     self._log("Nemotron committed the audio buffer; waiting for final transcript")
                 elif event_type == "error":
@@ -401,9 +440,13 @@ class VoiceInput:
         try:
             assert recorder.stdout is not None
             total_bytes = 0
-            last_report = time.monotonic()
+            timeline_origin = time.monotonic()
+            last_report = timeline_origin
             speech_active = False
             silence_bytes = 0
+            speech_start_ms: int | None = None
+            speech_end_ms: int | None = None
+            last_speech_end_ms = 0
             while not self._stop.is_set():
                 try:
                     ready, _, _ = select.select([recorder.stdout], [], [], 0.1)
@@ -418,7 +461,17 @@ class VoiceInput:
                         self._log(f"microphone capture ended (exit status {code})", always=code != 0)
                         self._stop.set()
                     break
+                chunk_end_time = max(
+                    time.monotonic(), timeline_origin + (total_bytes + len(chunk)) / 32000,
+                )
+                chunk_end_ms = round((chunk_end_time - timeline_origin) * 1000)
+                chunk_start_ms = max(0, chunk_end_ms - round(len(chunk) * 1000 / 32000))
                 if self._muted.is_set():
+                    speech_active = False
+                    silence_bytes = 0
+                    speech_start_ms = None
+                    speech_end_ms = None
+                    last_speech_end_ms = chunk_end_ms
                     total_bytes += len(chunk)
                     continue
                 connection.send(chunk, opcode=websocket.ABNF.OPCODE_BINARY)
@@ -430,20 +483,35 @@ class VoiceInput:
                 samples = struct.unpack(f"<{sample_count}h", chunk[:sample_count * 2]) if sample_count else ()
                 rms = (sum(sample * sample for sample in samples) / max(1, sample_count)) ** 0.5
                 if rms >= VOICE_RMS_THRESHOLD:
+                    if not speech_active:
+                        speech_start_ms = chunk_start_ms
                     speech_active = True
                     silence_bytes = 0
+                    speech_end_ms = chunk_end_ms
                 elif speech_active:
                     silence_bytes += len(chunk)
                     if silence_bytes >= VOICE_SILENCE_BYTES:
-                        if self._muted.is_set():
-                            connection.send(json.dumps({"type": "input_audio_buffer.clear"}))
-                            speech_active = False
-                            silence_bytes = 0
-                            continue
-                        connection.send(json.dumps({"type": "input_audio_buffer.commit"}))
+                        with self._lock:
+                            generation = self._generation
+                            current = (not self._muted.is_set()
+                                       and self._audio_generation == generation)
+                            if current:
+                                start_ms = speech_start_ms if speech_start_ms is not None else chunk_start_ms
+                                end_ms = speech_end_ms if speech_end_ms is not None else start_ms
+                                silence_before_ms = max(0, start_ms - last_speech_end_ms)
+                                self._pending_timings.append((
+                                    generation, start_ms, end_ms, silence_before_ms,
+                                ))
+                                connection.send(json.dumps({"type": "input_audio_buffer.commit"}))
+                            else:
+                                connection.send(json.dumps({"type": "input_audio_buffer.clear"}))
                         self._log("detected end of utterance; committed audio buffer")
+                        if current and speech_end_ms is not None:
+                            last_speech_end_ms = speech_end_ms
                         speech_active = False
                         silence_bytes = 0
+                        speech_start_ms = None
+                        speech_end_ms = None
                 now = time.monotonic()
                 if total_bytes == len(chunk) or now - last_report >= 5:
                     self._log(f"audio streaming: {total_bytes} bytes sent; current RMS={rms:.0f}, "

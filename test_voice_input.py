@@ -5,6 +5,8 @@ import json
 import struct
 import unittest
 import threading
+import time
+from unittest.mock import patch
 from contextlib import redirect_stderr
 from io import StringIO
 from types import SimpleNamespace
@@ -62,8 +64,63 @@ class VoiceInputTests(unittest.TestCase):
                 {"type": "input_audio_buffer.commit"},
             ],
         )
+        timings = list(voice._pending_timings)
+        self.assertEqual(len(timings), 2)
+        self.assertLessEqual(timings[0][1], timings[0][2])
+        self.assertLess(timings[0][1], timings[1][1])
+        self.assertGreaterEqual(timings[1][3], 900)
         self.assertTrue(all(opcode == fake_websocket.ABNF.OPCODE_BINARY
                             for _, opcode in connection.sent if isinstance(_, bytes)))
+
+
+    def test_wait_for_finalized_speech_and_timeout(self) -> None:
+        voice = VoiceInput()
+        result = []
+        waiting = threading.Event()
+
+        def wait_for_speech():
+            waiting.set()
+            result.append(voice.wait_for_events_since(0, 500))
+
+        with patch.object(voice, "_snapshot", return_value=(None, None)):
+            listener = threading.Thread(target=wait_for_speech)
+            listener.start()
+            self.assertTrue(waiting.wait(0.5))
+            voice._finalize("continue the request", timing=(1200, 1700, 800))
+            listener.join(0.5)
+
+        self.assertFalse(listener.is_alive())
+        self.assertEqual(result[0][0], "speech")
+        event = result[0][1][0]
+        self.assertEqual((event.start_ms, event.end_ms, event.silence_before_ms),
+                         (1200, 1700, 800))
+
+        started = time.monotonic()
+        status, events = voice.wait_for_events_since(1, 80)
+        elapsed = time.monotonic() - started
+        self.assertEqual((status, events), ("timeout", []))
+        self.assertGreaterEqual(elapsed, 0.04)
+        self.assertLess(elapsed, 0.5)
+
+    def test_muting_and_stopping_wake_a_blocked_speech_listener(self) -> None:
+        for action, expected in ((lambda voice: voice.set_muted(True), "muted"),
+                                 (lambda voice: voice.stop(), "stopped")):
+            with self.subTest(expected=expected):
+                voice = VoiceInput()
+                result = []
+                ready = threading.Event()
+
+                def wait_for_speech():
+                    ready.set()
+                    result.append(voice.wait_for_events_since(0, 1000))
+
+                listener = threading.Thread(target=wait_for_speech)
+                listener.start()
+                self.assertTrue(ready.wait(0.5))
+                action(voice)
+                listener.join(0.5)
+                self.assertFalse(listener.is_alive())
+                self.assertEqual(result[0], (expected, []))
 
 
 if __name__ == "__main__":

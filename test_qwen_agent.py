@@ -25,6 +25,10 @@ class FakeVoice:
     def events_since(self, revision: int) -> list[SpeechEvent]:
         return [event for event in self.events if event.revision > revision]
 
+    def wait_for_events_since(self, revision: int, timeout_ms: int):
+        events = self.events_since(revision)
+        return ("speech", events) if events else ("timeout", [])
+
     def add(self, text: str) -> None:
         self.events.append(SpeechEvent(len(self.events) + 1, text,
                                        {"monitor": 0, "x": 10, "y": 20},
@@ -194,8 +198,12 @@ class QwenAgentTests(unittest.TestCase):
 
         self.assertEqual(actions, [])
         self.assertEqual(len(requests), 2)
-        self.assertTrue(any("LIVE USER SPEECH" in message.get("content", "")
-                            for message in requests[1] if message["role"] == "user"))
+        self.assertTrue(any(
+            message["role"] == "user"
+            and message.get("content", "").startswith('{"type":"speech"')
+            and json.loads(message.get("content", "{}")).get("type") == "speech"
+            for message in requests[1]
+        ))
         self.assertIn("UNEXECUTED CANDIDATE RESPONSE JSON", requests[1][-1]["content"])
         self.assertFalse(any(message.get("tool_calls") == candidate["tool_calls"]
                              for message in history))
@@ -274,10 +282,12 @@ class QwenAgentTests(unittest.TestCase):
             return {"content": "Understood."}
 
         run_turn([], ask, lambda name, args: {"ok": True}, voice=voice)
-        live_speech = [message for message in requests[1]
+        live_speech = [json.loads(message["content"]) for message in requests[1]
                        if message["role"] == "user"
-                       and message.get("content", "").startswith("LIVE USER SPEECH:")]
-        self.assertEqual(len(live_speech), 2)
+                       and message.get("content", "").startswith('{"type":"speech"')]
+        self.assertEqual(len(live_speech), 1)
+        self.assertEqual([utterance["text"] for utterance in live_speech[0]["utterances"]],
+                         ["great job", "open Firefox next"])
         self.assertEqual(len(requests), 2)
 
     def test_no_new_speech_leaves_candidate_execution_unchanged(self) -> None:
@@ -428,13 +438,158 @@ class QwenAgentTests(unittest.TestCase):
         messages = []
         append_speech_events(messages, [
             SpeechEvent(1, "look there", {"monitor": 1, "x": 893, "y": 501},
-                        {"monitor": 0, "x": 992, "y": 812}),
-            SpeechEvent(2, "no gaze", None, None),
+                        {"monitor": 0, "x": 992, "y": 812}, start_ms=12500, end_ms=13900,
+                        silence_before_ms=1800),
+            SpeechEvent(2, "no gaze", None, None, start_ms=15500, end_ms=16000,
+                        silence_before_ms=1600),
         ])
-        self.assertIn('"monitor": 1', messages[0]["content"])
-        self.assertIn("gaze_at_end_monitor_relative", messages[0]["content"])
-        self.assertIn("gaze_at_end_monitor_relative: null", messages[1]["content"])
-        self.assertIn("pointer_at_end_monitor_relative: null", messages[1]["content"])
+        payload = json.loads(messages[0]["content"])
+        self.assertEqual(payload["type"], "speech")
+        self.assertEqual(payload["utterances"], [
+            {"id": 1, "text": "look there", "start_ms": 12500, "end_ms": 13900,
+             "silence_before_ms": 1800,
+             "gaze": {"monitor": 1, "x": 893, "y": 501},
+             "pointer": {"monitor": 0, "x": 992, "y": 812}},
+            {"id": 2, "text": "no gaze", "start_ms": 15500, "end_ms": 16000,
+             "silence_before_ms": 1600, "gaze": None, "pointer": None},
+        ])
+
+    def test_listen_returns_and_consumes_finalized_speech_without_a_ui_tool_event(self) -> None:
+        voice = FakeVoice()
+        requests = []
+        ui_events = []
+        wait_timeouts = []
+
+        def wait_for_speech(revision, timeout_ms):
+            wait_timeouts.append(timeout_ms)
+            voice.events.append(SpeechEvent(
+                1, "The Python file we worked on", {"monitor": 0, "x": 10, "y": 20},
+                {"monitor": 0, "x": 30, "y": 40}, "speech-1", 1200, 2600, 800,
+            ))
+            return "speech", voice.events_since(revision)
+
+        voice.wait_for_events_since = wait_for_speech
+
+        def ask(messages, tools):
+            requests.append(list(messages))
+            if len(requests) == 1:
+                self.assertIn("listen", {item["function"]["name"] for item in tools})
+                return {"tool_calls": [{"id": "listen-1", "function": {
+                    "name": "listen", "arguments": '{"silence_timeout_ms":800}'}}]}
+            return {"content": "I found the Python file."}
+
+        history = []
+        cursor = [0]
+        answer = run_turn(history, ask, voice=voice, speech_cursor=cursor,
+                          on_conversation_event=ui_events.append)
+
+        self.assertEqual(answer, "I found the Python file.")
+        self.assertEqual(wait_timeouts, [800])
+        self.assertEqual(cursor, [1])
+        tool_output = next(message for message in requests[1]
+                           if message.get("role") == "tool" and message.get("name") == "listen")
+        self.assertEqual(json.loads(tool_output["content"]), {
+            "status": "speech", "utterances": [{
+                "id": 1, "text": "The Python file we worked on", "start_ms": 1200,
+                "end_ms": 2600, "silence_before_ms": 800,
+                "gaze": {"monitor": 0, "x": 10, "y": 20},
+                "pointer": {"monitor": 0, "x": 30, "y": 40},
+            }],
+        })
+        self.assertFalse(any(event.get("type") == "tool" and event.get("name") == "listen"
+                             for event in ui_events))
+        self.assertFalse(any(
+            message.get("role") == "user"
+            and message.get("content", "").startswith('{"type":"speech"')
+            for message in history
+        ))
+        self.assertEqual(voice.events_since(cursor[0]), [])
+
+    def test_listen_timeout_is_returned_as_a_tool_result_without_a_reply(self) -> None:
+        voice = FakeVoice()
+        requests = []
+        ui_events = []
+        timeouts = []
+
+        def wait_for_speech(revision, timeout_ms):
+            timeouts.append(timeout_ms)
+            return "timeout", []
+
+        voice.wait_for_events_since = wait_for_speech
+        responses = iter((
+            {"tool_calls": [{"id": "listen-1", "function": {
+                "name": "listen", "arguments": '{"silence_timeout_ms":0}'}}]},
+            {"content": ""},
+        ))
+        answer = run_turn(
+            [], lambda messages, tools: (requests.append(list(messages)), next(responses))[1],
+            voice=voice, on_conversation_event=ui_events.append,
+        )
+
+        self.assertIsNone(answer)
+        self.assertEqual(timeouts, [0])
+        tool_result = next(message for message in requests[1]
+                           if message.get("role") == "tool" and message.get("name") == "listen")
+        self.assertEqual(json.loads(tool_result["content"]), {"status": "timeout", "utterances": []})
+        self.assertFalse(any(event.get("type") == "tool" and event.get("name") == "listen"
+                             for event in ui_events))
+        self.assertFalse(any(event.get("type") == "message" and event.get("role") == "assistant"
+                             for event in ui_events))
+
+    def test_incomplete_voice_yields_silently_and_followup_completes_the_request(self) -> None:
+        voice = FakeVoice()
+        voice.add("Could you open...")
+        cursor = [0]
+        history = []
+        first_requests = []
+        first_ui_events = []
+
+        answer = run_turn(
+            history,
+            lambda messages, tools: (first_requests.append(list(messages)), {"content": ""})[1],
+            voice=voice, speech_cursor=cursor,
+            on_conversation_event=first_ui_events.append,
+        )
+
+        self.assertIsNone(answer)
+        self.assertEqual(len(first_requests), 1)
+        self.assertFalse(any(event.get("type") == "message" and event.get("role") == "assistant"
+                             for event in first_ui_events))
+        self.assertFalse(any(message.get("role") == "assistant" and not message.get("content")
+                             for message in history))
+        first_payload = next(json.loads(message["content"]) for message in history
+                             if message.get("role") == "user"
+                             and message.get("content", "").startswith('{"type":"speech"'))
+        self.assertEqual(first_payload["utterances"][0]["text"], "Could you open...")
+
+        voice.add("The Python file we worked on yesterday.")
+        requests = []
+        actions = []
+        responses = iter((
+            {"tool_calls": [{"id": "open-file", "function": {
+                "name": "click", "arguments": '{"button":"left"}'}}]},
+            {"content": "I opened the Python file."},
+        ))
+        final_answer = run_turn(
+            history,
+            lambda messages, tools: (requests.append(list(messages)), next(responses))[1],
+            lambda name, arguments: (actions.append((name, arguments)), {"ok": True})[1],
+            voice=voice, speech_cursor=cursor,
+        )
+
+        self.assertEqual(final_answer, "I opened the Python file.")
+        self.assertEqual([name for name, _ in actions], ["click"])
+        self.assertEqual(cursor, [2])
+        utterances = [
+            utterance
+            for message in requests[0]
+            if message.get("role") == "user"
+            and message.get("content", "").startswith('{"type":"speech"')
+            for utterance in json.loads(message["content"])["utterances"]
+        ]
+        self.assertEqual([utterance["text"] for utterance in utterances], [
+            "Could you open...", "The Python file we worked on yesterday.",
+        ])
 
     def test_progress_update_reaches_user_before_desktop_action(self) -> None:
         responses = iter((

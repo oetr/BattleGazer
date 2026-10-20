@@ -57,7 +57,19 @@ SYSTEM_PROMPT = (
     "For live speech, use gaze and pointer coordinates attached to that specific utterance when resolving "
     "references such as this, that, there, or the one I'm looking at; do not substitute the later gaze. "
     "Use press_keys for chords such as Ctrl+C. "
-    "Do not claim success unless tool results support it. Keep replies concise."
+    "Do not claim success unless tool results support it. Keep replies concise. "
+    "You are participating in a continuous spoken conversation. A recognized utterance is not "
+    "necessarily a completed request: the user may pause for several seconds while thinking, and "
+    "incomplete sentences, fillers, hesitation, and corrections are normal. When the user's intention "
+    "is unclear, prefer listening over asking questions. Never respond merely to acknowledge hearing "
+    "something. Do not say 'Okay', 'I'm listening', 'Go ahead', 'What would you like me to do?', or "
+    "similar filler. A standalone 'yes' or 'no' without an obvious question or pending decision usually "
+    "requires no response. When additional information may arrive naturally, use listen or yield silently; "
+    "the listen timeout is only a listening interval, not a deadline for the user to finish speaking. "
+    "When enough information exists to act, act normally. Ask a clarifying question only when genuinely "
+    "necessary to proceed, not whenever information is temporarily incomplete, and do not repeatedly ask "
+    "the same question. Silence is a valid and often preferable outcome. Do not call thinking_about merely "
+    "to enter listening mode."
 )
 MAX_TOOL_CALLS = 100
 MAX_SCREENSHOT_CAPTURES = 10
@@ -93,6 +105,9 @@ def tool(name: str, description: str, properties: dict[str, object] | None = Non
 
 
 TOOLS = [
+    tool("listen", "Listen briefly for new finalized speech. The timeout is a listening interval, not a deadline for the user to finish speaking.", {
+        "silence_timeout_ms": {"type": "integer", "minimum": 0, "maximum": 1000}},
+        ["silence_timeout_ms"]),
     tool("thinking_about", "Tell the user briefly what you are doing or what you will do next; share progress, not private reasoning.", {
         "message": {"type": "string", "minLength": 1}}, ["message"]),
     tool("desktop_state", "Get monitor-relative gaze and pointer positions, plus monitor IDs and sizes."),
@@ -938,21 +953,23 @@ def describe_tool_calls(calls: list[dict[str, object]]) -> str:
 
 
 def append_speech_events(messages: list[dict[str, object]], events: list[SpeechEvent]) -> None:
-    for event in events:
-        metadata = []
-        if event.gaze is not None:
-            metadata.append(f"gaze_at_end_monitor_relative: {json.dumps(event.gaze)}")
-        else:
-            metadata.append("gaze_at_end_monitor_relative: null")
-        if event.pointer is not None:
-            metadata.append(f"pointer_at_end_monitor_relative: {json.dumps(event.pointer)}")
-        else:
-            metadata.append("pointer_at_end_monitor_relative: null")
-        suffix = "\n" + "\n".join(metadata) if metadata else ""
-        messages.append({
-            "role": "user",
-            "content": f'LIVE USER SPEECH:\n"{event.text}"{suffix}',
-        })
+    if events:
+        messages.append({"role": "user", "content": json.dumps(
+            {"type": "speech", "utterances": speech_utterances(events)},
+            ensure_ascii=False, separators=(",", ":"),
+        )})
+
+
+def speech_utterances(events: list[SpeechEvent]) -> list[dict[str, object]]:
+    return [{
+        "id": event.revision,
+        "text": event.text,
+        "start_ms": event.start_ms,
+        "end_ms": event.end_ms,
+        "silence_before_ms": event.silence_before_ms,
+        "gaze": event.gaze,
+        "pointer": event.pointer,
+    } for event in events]
 
 
 def publish_conversation_event(event: dict[str, object],
@@ -982,8 +999,10 @@ def run_turn(messages: list[dict[str, object]],
              deepseek_screenshots: bool = False,
              voice: VoiceInput | None = None,
              speech_cursor: list[int] | None = None,
-             on_conversation_event: Callable[[dict[str, object]], None] | None = None) -> str:
+             on_conversation_event: Callable[[dict[str, object]], None] | None = None) -> str | None:
     def emit(event: dict[str, object]) -> None:
+        if event.get("type") == "tool" and event.get("name") == "listen":
+            return
         if on_conversation_event is not None:
             on_conversation_event(event)
         else:
@@ -1004,13 +1023,11 @@ def run_turn(messages: list[dict[str, object]],
         if logger is not None:
             logger(message)
 
-    def collect_speech() -> bool:
-        if voice is None:
-            return False
-        events = voice.events_since(speech_cursor[0])
+    def consume_speech(events: list[SpeechEvent], append_to_messages: bool = True) -> None:
         if not events:
-            return False
-        append_speech_events(messages, events)
+            return
+        if append_to_messages:
+            append_speech_events(messages, events)
         for event in events:
             voice_event_id = event.event_id or f"voice-{event.revision}"
             emit({
@@ -1032,7 +1049,31 @@ def run_turn(messages: list[dict[str, object]],
             f"delivered finalized speech revision {events[0].revision}..{events[-1].revision} "
             f"({len(events)} utterance(s)) to the agent conversation"
         )
+
+    def collect_speech() -> bool:
+        if voice is None:
+            return False
+        events = voice.events_since(speech_cursor[0])
+        if not events:
+            return False
+        consume_speech(events)
         return True
+
+    def listen(arguments: dict[str, object]) -> dict[str, object]:
+        timeout_ms = arguments.get("silence_timeout_ms")
+        if (isinstance(timeout_ms, bool) or not isinstance(timeout_ms, int)
+                or not 0 <= timeout_ms <= 1000):
+            return {"status": "invalid_timeout", "utterances": []}
+        if voice is None:
+            return {"status": "unavailable", "utterances": []}
+        try:
+            status, events = voice.wait_for_events_since(speech_cursor[0], timeout_ms)
+        except (AttributeError, ValueError):
+            return {"status": "unavailable", "utterances": []}
+        if status == "speech":
+            consume_speech(events, append_to_messages=False)
+            return {"status": "speech", "utterances": speech_utterances(events)}
+        return {"status": status, "utterances": []}
 
     def flush_screenshots() -> None:
         if pending_screenshots:
@@ -1130,12 +1171,14 @@ def run_turn(messages: list[dict[str, object]],
                 pending_response = reconsider(pending_response, pending_calls)
                 pending_calls = list(pending_response.get("tool_calls") or [])
                 continue
-            answer = pending_response.get("content") or ""
+            answer = pending_response.get("content")
+            if not isinstance(answer, str) or not answer.strip():
+                return None
+            answer = answer.strip()
             messages.append(pending_response)
-            if answer:
-                emit({"type": "message", "id": f"agent-{time.time_ns()}",
-                      "role": "assistant", "text": str(answer), "status": "sent"})
-            return str(answer)
+            emit({"type": "message", "id": f"agent-{time.time_ns()}",
+                  "role": "assistant", "text": answer, "status": "sent"})
+            return answer
 
         if collect_speech():
             pending_response = reconsider(pending_response, pending_calls)
@@ -1174,14 +1217,17 @@ def run_turn(messages: list[dict[str, object]],
             "type": "tool", "id": tool_event_id, "name": str(name),
             "description": event_tool_description(str(name), arguments), "status": "running",
         })
-        print(f"[tool] ABOUT TO EXECUTE {describe_tool_calls([call])} ({gate_result})", flush=True)
+        if name != "listen":
+            print(f"[tool] ABOUT TO EXECUTE {describe_tool_calls([call])} ({gate_result})", flush=True)
         if last_reconsideration_calls:
             last_reconsideration_calls.remove(signature)
         if not last_reconsideration_calls:
             last_reconsideration = None
         messages.append({"role": "assistant", "tool_calls": [call]})
         if arguments_valid:
-            if name == "thinking_about":
+            if name == "listen":
+                result = listen(arguments)
+            elif name == "thinking_about":
                 message = arguments.get("message")
                 if not isinstance(message, str) or not message.strip():
                     result = {"ok": False, "error": "message must be a non-empty string"}
@@ -1201,7 +1247,8 @@ def run_turn(messages: list[dict[str, object]],
             "description": event_tool_description(str(name), arguments, result),
             "status": "completed" if result.get("ok") else "failed",
         })
-        print(f"Tool {name}: {'OK' if result.get('ok') else 'FAILED'}{suffix}")
+        if name != "listen":
+            print(f"Tool {name}: {'OK' if result.get('ok') else 'FAILED'}{suffix}")
         if (result.get("ok") and name == "scroll"
                 and isinstance(duration, (int, float)) and not isinstance(duration, bool)
                 and duration > 0):
@@ -1246,6 +1293,8 @@ def run_turn(messages: list[dict[str, object]],
             except (KeyError, OSError, ValueError) as exc:
                 tool_message["content"] = json.dumps({"ok": False, "error": f"Could not load screenshot: {exc}"})
         messages.append(tool_message)
+        if name == "listen" and result.get("status") == "stopped":
+            return None
         if not pending_calls:
             pending_response = None
 
@@ -1468,8 +1517,11 @@ def main() -> None:
                 print(f"AI error: {exc}", file=sys.stderr)
                 show_status(agent="error", action=str(exc)[:72])
                 continue
-            print(f"AI> {answer}")
-            show_status(agent="done", action="")
+            if answer is None:
+                show_status(agent="listening" if voice is not None else "ready", action="")
+            else:
+                print(f"AI> {answer}")
+                show_status(agent="done", action="")
     finally:
         if voice is not None:
             voice.stop()
