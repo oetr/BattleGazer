@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import os
+import json
+import time
 import unittest
 from unittest.mock import patch
 
@@ -220,6 +222,7 @@ class ConversationWindowTests(unittest.TestCase):
         from PySide6.QtWidgets import QApplication
 
         app = QApplication.instance() or QApplication([])
+        app.setQuitOnLastWindowClosed(False)
         history = ConversationHistory()
         for index in range(2500):
             history.apply({"type": "message", "id": f"m{index}", "role": "assistant", "text": f"line {index}"})
@@ -229,10 +232,15 @@ class ConversationWindowTests(unittest.TestCase):
         self.assertEqual(len(older), 40)
         self.assertEqual(next_before, 2410)
         settings = QSettings("BattleGazerTests", "ConversationWindow")
+        mute_requests = []
         window = create_conversation_window(
             history, settings,
             lambda: {"muted": False, "available": True, "status": "Listening"},
-            lambda muted: None,
+            lambda muted, generation: (mute_requests.append((muted, generation)) or {
+                "muted": muted, "requested_muted": muted,
+                "request_generation": generation, "pending": False,
+                "available": True, "status": "Listening",
+            }),
             lambda text: None,
         )
         window.resize(740, 520)
@@ -246,9 +254,386 @@ class ConversationWindowTests(unittest.TestCase):
         self.assertTrue(window.isVisible())
         self.assertIn("textContent", __import__("conversation_window").HTML)
         self.assertNotIn("innerHTML", __import__("conversation_window").HTML)
+        self.assertIn("var QWebChannel", __import__("conversation_window").HTML)
+        window.close()
+        app.processEvents()
+        self.assertFalse(app.quitOnLastWindowClosed())
+
+    def test_requested_mute_generation_ignores_delayed_voice_ack(self) -> None:
+        from gaze_overlay import OverlayApplication
+
+        class Window:
+            def __init__(self):
+                self.states = []
+
+            def set_microphone_state(self, state):
+                self.states.append(dict(state))
+
+        controller = object.__new__(OverlayApplication)
+        controller.microphone_muted = False
+        controller.microphone_available = True
+        controller.microphone_status = "Listening"
+        controller.microphone_request_generation = 0
+        controller.microphone_pending = False
+        controller.args = type("Args", (), {"socket": None})()
+        controller.conversation_window = Window()
+
+        with patch("desktop_control.send_command") as socket_command:
+            requested = controller.set_microphone_muted(True, 4)
+        socket_command.assert_not_called()
+
+        self.assertTrue(requested["pending"])
+        self.assertFalse(requested["acknowledged_muted"])
+        controller.set_voice_state({
+            "muted": True, "available": True, "status": "Muted", "request_generation": 3,
+        })
+        self.assertTrue(controller.microphone_pending)
+        self.assertFalse(controller.microphone_muted)
+        controller.set_voice_state({
+            "muted": True, "available": True, "status": "Muted", "request_generation": 4,
+        })
+        self.assertFalse(controller.microphone_pending)
+        self.assertTrue(controller.microphone_muted)
+        controller.set_voice_state({
+            "muted": False, "available": True, "status": "Listening", "request_generation": 4,
+        })
+        controller.set_microphone_muted(True, 5)
+        controller.set_voice_state({
+            "muted": False, "available": True, "status": "Listening", "request_generation": 4,
+        })
+        self.assertTrue(controller.microphone_pending)
+        self.assertFalse(controller.microphone_muted)
+        controller.set_voice_state({
+            "muted": True, "available": True, "status": "Muted", "request_generation": 5,
+        })
+        self.assertFalse(controller.microphone_pending)
+        self.assertTrue(controller.microphone_muted)
+        self.assertTrue(controller.current_microphone_state()["acknowledged_muted"])
+
+    def test_real_webengine_webchannel_loads_history_events_and_mic_commands(self) -> None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        os.environ.setdefault("QTWEBENGINE_DISABLE_SANDBOX", "1")
+        from PySide6.QtCore import QEventLoop, QSettings, QTimer
+        from PySide6.QtWidgets import QApplication
+
+        app = QApplication.instance() or QApplication([])
+        history = ConversationHistory()
+        history.apply({"type": "message", "id": "initial", "role": "assistant", "text": "Initial <safe>"})
+        microphone = {"muted": False, "available": False, "status": "Connecting to voice service"}
+        microphone_requests = []
+        submitted = []
+        window = create_conversation_window(
+            history, QSettings("BattleGazerTests", "WebChannel"),
+            lambda: dict(microphone),
+            lambda muted, generation: (
+                microphone_requests.append((muted, generation)) or {
+                    "muted": False, "requested_muted": muted,
+                    "request_generation": generation, "pending": True,
+                    "available": True, "status": "Listening",
+                }
+            ),
+            submitted.append,
+        )
+        window.publish({"type": "message", "id": "early", "role": "assistant", "text": "Worker started early"})
+        microphone.update(available=True, status="Listening")
+        window.show()
+
+        def javascript(script: str, predicate, timeout: float = 8.0):
+            result: list[object] = []
+            loop = QEventLoop()
+            deadline = time.monotonic() + timeout
+
+            def poll() -> None:
+                window.view.page().runJavaScript(script, check)
+
+            def check(value: object) -> None:
+                if predicate(value):
+                    result.append(value)
+                    loop.quit()
+                elif time.monotonic() >= deadline:
+                    result.append(value)
+                    loop.quit()
+                else:
+                    QTimer.singleShot(50, poll)
+
+            QTimer.singleShot(0, poll)
+            loop.exec()
+            self.assertTrue(predicate(result[0]), f"JavaScript condition timed out: {result[0]!r}")
+            return result[0]
+
+        javascript(
+            "JSON.stringify({channel: typeof QWebChannel, content: document.getElementById('stream')?.innerText || ''})",
+            lambda value: isinstance(value, str) and "Initial <safe>" in value
+            and "Worker started early" in value and '"channel":"function"' in value,
+        )
+        javascript("document.getElementById('voice-label').textContent",
+                   lambda value: value == "Listening")
+        window.set_microphone_state({"muted": False, "available": False, "status": "Voice error"})
+        javascript("document.getElementById('voice-label').textContent",
+                   lambda value: value == "Voice error")
+        window.set_microphone_state({"muted": False, "available": False, "status": "Voice unavailable"})
+        javascript("document.getElementById('voice-label').textContent",
+                   lambda value: value == "Voice unavailable")
+        window.set_microphone_state({"muted": False, "available": True, "status": "Listening"})
+        javascript("document.getElementById('voice-label').textContent",
+                   lambda value: value == "Listening")
+        window.publish({"type": "message", "id": "incremental", "role": "user", "text": "Socket update"})
+        javascript(
+            "document.getElementById('stream').innerText",
+            lambda value: isinstance(value, str) and "Socket update" in value,
+        )
+        for status, text in (("draft", "Open"), ("draft", "Open the"),
+                             ("final", "Open the app"), ("sent", "Open the app")):
+            window.publish({"type": "speech", "id": "speech-one", "status": status, "text": text})
+        javascript("document.querySelectorAll('[data-id=\"speech-one\"]').length",
+                   lambda value: value == 1)
+        javascript("document.querySelector('[data-id=\"speech-one\"] .bubble').innerText",
+                   lambda value: value == "Open the appsent")
+        javascript("document.querySelector('[data-id=\"speech-one\"]').className",
+                   lambda value: value == "entry user")
+        window.publish({"type": "message", "id": "agent-check", "role": "assistant", "text": "Reply"})
+        javascript("document.querySelector('[data-id=\"agent-check\"]').className",
+                   lambda value: value == "entry agent")
+        window.view.page().runJavaScript("document.getElementById('mic').click()")
+        javascript(
+            "document.getElementById('mic').classList.contains('pending')",
+            lambda value: value is True,
+        )
+        self.assertEqual(microphone_requests, [(True, 1)])
+        javascript("document.getElementById('mic').classList.contains('muted')",
+                   lambda value: value is False)
+        window.set_microphone_state({"muted": True, "acknowledged_muted": True,
+                                     "requested_muted": True, "request_generation": 1,
+                                     "pending": False, "available": True, "status": "Muted"})
+        javascript(
+            "document.getElementById('mic-label').textContent",
+            lambda value: value == "Microphone muted",
+        )
+        window.view.page().runJavaScript("document.getElementById('mic').click()")
+        javascript("document.getElementById('mic-label').textContent",
+                   lambda value: value == "Unmuting…")
+        self.assertEqual(microphone_requests[-1], (False, 2))
+        javascript("document.getElementById('mic-label').textContent",
+                   lambda value: value == "Unmuting…")
+        window.set_microphone_state({"muted": True, "acknowledged_muted": True,
+                                     "requested_muted": True, "request_generation": 1,
+                                     "pending": False, "available": True, "status": "Muted"})
+        javascript("document.getElementById('mic-label').textContent",
+                   lambda value: value == "Unmuting…")
+        window.set_microphone_state({"muted": False, "acknowledged_muted": False,
+                                     "requested_muted": False, "request_generation": 2,
+                                     "pending": False, "available": True, "status": "Listening"})
+        javascript("document.getElementById('mic-label').textContent",
+                   lambda value: value == "Microphone on")
+        window.set_microphone_state({"muted": True, "acknowledged_muted": True,
+                                     "requested_muted": True, "request_generation": 3,
+                                     "pending": False, "available": True, "status": "Muted"})
+        javascript("document.getElementById('mic').classList.contains('muted')",
+                   lambda value: value is True)
+        window.set_microphone_state({"muted": False, "acknowledged_muted": False,
+                                     "requested_muted": False, "request_generation": 4,
+                                     "pending": False, "available": True, "status": "Listening"})
+        javascript("document.getElementById('mic-label').textContent",
+                   lambda value: value == "Microphone on")
+        window.set_agent_status("done")
+        javascript("document.getElementById('agent-status').textContent",
+                   lambda value: value == "Ready")
+        window.view.page().runJavaScript(
+            "document.getElementById('message-input').value='hello from JS';"
+            "document.getElementById('composer').requestSubmit()"
+        )
+        javascript("document.readyState", lambda value: value == "complete")
+        self.assertEqual(submitted, ["hello from JS"])
         window.close()
         app.processEvents()
 
+    def test_webengine_history_window_stays_bounded_with_live_messages(self) -> None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        os.environ.setdefault("QTWEBENGINE_DISABLE_SANDBOX", "1")
+        from PySide6.QtCore import QEventLoop, QSettings, QTimer
+        from PySide6.QtWidgets import QApplication
+
+        app = QApplication.instance() or QApplication([])
+        history = ConversationHistory()
+        total = 5000
+        for index in range(total):
+            identifier = f"history-{index:04d}"
+            if index == 20:
+                history.apply({"type": "tool", "id": identifier, "name": "click",
+                               "description": "Old click", "status": "proposed"})
+            else:
+                history.apply({"type": "message", "id": identifier,
+                               "role": "assistant", "text": f"history item {index}"})
+        window = create_conversation_window(
+            history, QSettings("BattleGazerTests", "LongConversation"),
+            lambda: {"muted": False, "available": True, "status": "Listening"},
+            lambda muted, generation: {"muted": muted, "requested_muted": muted,
+                                       "request_generation": generation, "pending": False,
+                                       "available": True, "status": "Listening"},
+            lambda text: None,
+        )
+        window.resize(760, 520)
+        window.show()
+
+        def wait_for(script, expected, timeout=10):
+            result = []
+            loop = QEventLoop()
+            deadline = time.monotonic() + timeout
+
+            def poll():
+                window.view.page().runJavaScript(script, checked)
+
+            def checked(value):
+                if expected(value) or time.monotonic() >= deadline:
+                    result.append(value)
+                    loop.quit()
+                else:
+                    QTimer.singleShot(50, poll)
+
+            QTimer.singleShot(0, poll)
+            loop.exec()
+            self.assertTrue(expected(result[0]), f"WebEngine condition timed out: {result[0]!r}")
+            return result[0]
+
+        ready_deadline = time.monotonic() + 8
+        while not window.is_ready() and time.monotonic() < ready_deadline:
+            app.processEvents()
+            time.sleep(0.01)
+        wait_for("document.getElementById('stream')?.innerText || ''",
+                 lambda value: isinstance(value, str) and "history item 4999" in value)
+        self.assertLessEqual(wait_for("document.getElementById('stream').children.length",
+                                      lambda value: isinstance(value, (int, float))), 180)
+
+        def first_id():
+            return wait_for("document.getElementById('stream').firstElementChild?.dataset.id || ''",
+                            lambda value: isinstance(value, str) and bool(value))
+
+        def load_older_once():
+            previous = first_id()
+            window.view.page().runJavaScript(
+                "document.getElementById('feed').scrollTop=0;"
+                "document.getElementById('feed').dispatchEvent(new Event('scroll'))"
+            )
+            current = wait_for("document.getElementById('stream').firstElementChild?.dataset.id || ''",
+                               lambda value: isinstance(value, str) and value != previous)
+            count = wait_for("document.getElementById('stream').children.length",
+                             lambda value: isinstance(value, (int, float)))
+            self.assertLessEqual(count, 180)
+            return current
+
+        for _ in range(130):
+            if first_id() == "history-0000":
+                break
+            load_older_once()
+        self.assertEqual(first_id(), "history-0000")
+        self.assertEqual(history.apply({"type": "tool", "id": "history-0020", "name": "click",
+                                        "description": "Old click", "status": "completed"})["status"], "completed")
+        window.publish(history.apply({"type": "tool", "id": "history-0020", "name": "click",
+                                      "description": "Old click", "status": "completed"}))
+        wait_for("document.querySelector('[data-id=\"history-0020\"]')?.className || ''",
+                 lambda value: isinstance(value, str) and "completed" in value)
+
+        initial_view = wait_for("JSON.stringify({id:document.getElementById('stream').firstElementChild.dataset.id,top:document.getElementById('stream').firstElementChild.getBoundingClientRect().top})",
+                                lambda value: isinstance(value, str))
+        for index in range(100):
+            item = history.apply({"type": "message", "id": f"live-{index:03d}", "role": "user",
+                                  "text": f"live item {index}"})
+            window.publish(item)
+        current_view = wait_for("JSON.stringify({id:document.getElementById('stream').firstElementChild.dataset.id,top:document.getElementById('stream').firstElementChild.getBoundingClientRect().top})",
+                                lambda value: isinstance(value, str))
+        self.assertEqual(json.loads(current_view)["id"], json.loads(initial_view)["id"])
+        self.assertAlmostEqual(json.loads(current_view)["top"], json.loads(initial_view)["top"], delta=1)
+        self.assertNotIn("live item 99", wait_for("document.getElementById('stream').innerText",
+                                                    lambda value: isinstance(value, str)))
+
+        for _ in range(140):
+            last_id = wait_for("document.getElementById('stream').lastElementChild?.dataset.id || ''",
+                               lambda value: isinstance(value, str) and bool(value))
+            if last_id == "live-099":
+                break
+            window.view.page().runJavaScript(
+                "(function(){const feed=document.getElementById('feed');feed.scrollTop=feed.scrollHeight;"
+                "feed.dispatchEvent(new Event('scroll'))})()"
+            )
+            wait_for("document.getElementById('stream').lastElementChild?.dataset.id || ''",
+                     lambda value: isinstance(value, str) and value != last_id)
+            count = wait_for("document.getElementById('stream').children.length",
+                             lambda value: isinstance(value, (int, float)))
+            self.assertLessEqual(count, 180)
+        self.assertEqual(wait_for("document.getElementById('stream').lastElementChild?.dataset.id || ''",
+                                  lambda value: isinstance(value, str)), "live-099")
+        ids = wait_for("JSON.stringify(Array.from(document.getElementById('stream').children, e=>e.dataset.id))",
+                       lambda value: isinstance(value, str))
+        ids = json.loads(ids)
+        self.assertEqual(len(ids), len(set(ids)))
+        window.view.page().runJavaScript("document.getElementById('jump').click()")
+        wait_for("document.getElementById('stream').lastElementChild?.dataset.id || ''",
+                 lambda value: value == "live-099")
+        window.close()
+        app.processEvents()
+
+
+    def test_reopening_window_restores_history_and_persisted_geometry(self) -> None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        os.environ.setdefault("QTWEBENGINE_DISABLE_SANDBOX", "1")
+        from PySide6.QtCore import QEventLoop, QSettings, QTimer
+        from PySide6.QtWidgets import QApplication
+
+        app = QApplication.instance() or QApplication([])
+        app.setQuitOnLastWindowClosed(False)
+        history = ConversationHistory()
+        history.apply({"type": "message", "id": "persisted", "role": "assistant", "text": "Restored conversation"})
+        settings = QSettings("BattleGazerTests", "ReopenConversation")
+        settings.remove("geometry")
+
+        def make_window():
+            return create_conversation_window(
+                history, settings,
+                lambda: {"muted": False, "available": True, "status": "Listening"},
+                lambda muted, generation: {"muted": muted, "available": True, "status": "Listening"},
+                lambda text: None,
+            )
+
+        def wait_for_history(window):
+            result = []
+            loop = QEventLoop()
+            deadline = time.monotonic() + 8
+
+            def poll():
+                window.view.page().runJavaScript(
+                    "document.getElementById('stream')?.innerText || ''", check,
+                )
+
+            def check(value):
+                if isinstance(value, str) and "Restored conversation" in value:
+                    result.append(value)
+                    loop.quit()
+                elif time.monotonic() >= deadline:
+                    result.append(value)
+                    loop.quit()
+                else:
+                    QTimer.singleShot(50, poll)
+
+            QTimer.singleShot(0, poll)
+            loop.exec()
+            self.assertTrue(result and "Restored conversation" in result[0])
+
+        first = make_window()
+        first.resize(810, 610)
+        first.show()
+        wait_for_history(first)
+        expected_size = first.size()
+        first.close()
+        app.processEvents()
+        self.assertFalse(first.isVisible())
+
+        second = make_window()
+        second.show()
+        wait_for_history(second)
+        self.assertEqual(second.size().height(), expected_size.height())
+        self.assertGreaterEqual(second.size().width(), 480)
+        second.close()
+        app.processEvents()
 
 if __name__ == "__main__":
     unittest.main()
