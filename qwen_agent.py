@@ -1014,6 +1014,36 @@ def run_turn(messages: list[dict[str, object]],
     pending_screenshots: list[dict[str, object]] = []
     last_reconsideration: str | None = None
     last_reconsideration_calls: list[tuple[str, str]] = []
+    proposed_event_ids: set[str] = set()
+    anonymous_call_number = 0
+    anonymous_event_ids: dict[int, str] = {}
+
+    def event_identity(call: dict[str, object]) -> str:
+        nonlocal anonymous_call_number
+        call_id = call.get("id")
+        if call_id:
+            return f"tool-{call_id}"
+        identity = id(call)
+        if identity not in anonymous_event_ids:
+            anonymous_call_number += 1
+            anonymous_event_ids[identity] = f"tool-anonymous-{anonymous_call_number}"
+        return anonymous_event_ids[identity]
+
+    def emit_proposal(call: dict[str, object]) -> None:
+        function = call.get("function", {})
+        name = str(function.get("name", "tool"))
+        event_id = event_identity(call)
+        if event_id in proposed_event_ids:
+            return
+        try:
+            arguments = json.loads(function.get("arguments") or "{}")
+            if not isinstance(arguments, dict):
+                arguments = {}
+        except (TypeError, json.JSONDecodeError):
+            arguments = {}
+        emit({"type": "tool", "id": event_id, "name": name,
+              "description": event_tool_description(name, arguments), "status": "proposed"})
+        proposed_event_ids.add(event_id)
 
     if speech_cursor is None:
         speech_cursor = [0]
@@ -1118,20 +1148,22 @@ def run_turn(messages: list[dict[str, object]],
         print(f"[reconsider] returned calls: {describe_tool_calls(returned_calls)}", flush=True)
         if response.get("content"):
             print(f"[reconsider] returned text: {str(response['content'])[:300]!r}", flush=True)
-        returned_signatures = set(after_signature)
+        returned_ids = {event_identity(call) for call in returned_calls}
         for pending in unexecuted:
-            if tool_call_signature(pending) not in returned_signatures:
+            event_id = event_identity(pending)
+            if event_id not in returned_ids:
                 pending_name = str(pending.get("function", {}).get("name", "tool"))
                 try:
                     pending_args = json.loads(pending.get("function", {}).get("arguments") or "{}")
+                    if not isinstance(pending_args, dict):
+                        pending_args = {}
                 except (TypeError, json.JSONDecodeError):
                     pending_args = {}
-                emit({
-                    "type": "tool", "id": f"tool-{pending.get('id', tool_call_signature(pending))}",
-                    "name": pending_name,
-                    "description": event_tool_description(pending_name, pending_args),
-                    "status": "cancelled",
-                })
+                emit({"type": "tool", "id": event_id, "name": pending_name,
+                      "description": event_tool_description(pending_name, pending_args),
+                      "status": "cancelled"})
+        for replacement in returned_calls:
+            emit_proposal(replacement)
         debug_voice("sent a speech reconsideration request to the LLM")
         return response
 
@@ -1146,20 +1178,7 @@ def run_turn(messages: list[dict[str, object]],
             pending_response = ask(messages, TOOLS)
             pending_calls = list(pending_response.get("tool_calls") or [])
             for pending in pending_calls:
-                function = pending.get("function", {})
-                tool_name = str(function.get("name", "tool"))
-                try:
-                    arguments = json.loads(function.get("arguments") or "{}")
-                    if not isinstance(arguments, dict):
-                        arguments = {}
-                except (TypeError, json.JSONDecodeError):
-                    arguments = {}
-                emit({
-                    "type": "tool", "id": f"tool-{pending.get('id', tool_call_signature(pending))}",
-                    "name": tool_name,
-                    "description": event_tool_description(tool_name, arguments),
-                    "status": "proposed",
-                })
+                emit_proposal(pending)
 
         if collect_speech():
             pending_response = reconsider(pending_response, pending_calls)
@@ -1212,7 +1231,7 @@ def run_turn(messages: list[dict[str, object]],
             gate_result = "this call was not in the reconsideration response"
         else:
             gate_result = "no new finalized speech observed at the execution gate"
-        tool_event_id = f"tool-{call_id or calls}"
+        tool_event_id = event_identity(call)
         emit({
             "type": "tool", "id": tool_event_id, "name": str(name),
             "description": event_tool_description(str(name), arguments), "status": "running",

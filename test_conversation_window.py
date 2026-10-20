@@ -164,6 +164,55 @@ class ConversationWindowTests(unittest.TestCase):
         cancelled = [event for event in events if event.get("status") == "cancelled"]
         self.assertEqual([event["id"] for event in cancelled], ["tool-pending"])
 
+    def test_equivalent_replacement_tool_call_has_a_new_proposal_identity(self) -> None:
+        events = []
+        equivalent = '{"button":"left"}'
+        responses = iter((
+            {"tool_calls": [{"id": "first-id", "function": {"name": "click", "arguments": equivalent}}]},
+            {"tool_calls": [{"id": "replacement-id", "function": {"name": "click", "arguments": equivalent}}]},
+            {"content": "Done."},
+        ))
+
+        class FakeVoice:
+            delivered = False
+            ready = False
+
+            def events_since(self, revision):
+                if self.ready and not self.delivered:
+                    self.delivered = True
+                    return [SpeechEvent(1, "continue", event_id="speech-1")]
+                return []
+
+            @staticmethod
+            def debug_log(message):
+                return None
+
+        actions = []
+        fake_voice = FakeVoice()
+
+        def ask(messages, tools):
+            response = next(responses)
+            if response.get("tool_calls") and response["tool_calls"][0]["id"] == "first-id":
+                fake_voice.ready = True
+            return response
+
+        result = run_turn(
+            [{"role": "user", "content": "Click."}],
+            ask,
+            lambda name, arguments: actions.append((name, arguments)) or {"ok": True},
+            voice=fake_voice, speech_cursor=[0], on_conversation_event=events.append,
+        )
+
+        self.assertEqual(result, "Done.")
+        self.assertEqual(len(actions), 1)
+        self.assertEqual(actions[0][0], "click")
+        by_id = {}
+        for event in events:
+            if event.get("type") == "tool":
+                by_id.setdefault(event["id"], []).append(event["status"])
+        self.assertEqual(by_id["tool-first-id"], ["proposed", "cancelled"])
+        self.assertEqual(by_id["tool-replacement-id"], ["proposed", "running", "completed"])
+
     def test_offscreen_window_can_hide_reopen_and_handles_large_history(self) -> None:
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         os.environ.setdefault("QTWEBENGINE_DISABLE_SANDBOX", "1")
