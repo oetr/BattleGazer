@@ -23,6 +23,8 @@ from pathlib import Path
 import tempfile
 from typing import Sequence
 
+from smooth_scroll import ScrollOutput
+
 import numpy as np
 from gaze_filter import OneEuroGazeFilter
 import torch
@@ -312,25 +314,35 @@ class TimedScroller(QObject):
         self.emit_scroll = emit_scroll
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
-        self.deadline = 0.0
+        self.started_at = 0.0
+        self.duration = 0.0
         self.dx = self.dy = 0
+        self.sent_x = self.sent_y = 0
 
     def start(self, dx: int, dy: int, duration: float) -> None:
         self.timer.stop()
-        if duration <= 0:
-            self.emit_scroll(dx, dy)
-            return
         self.dx, self.dy = dx, dy
-        self.deadline = time.monotonic() + duration
-        self.emit_scroll(self.dx, self.dy)
-        self.timer.start(100)
+        self.sent_x = self.sent_y = 0
+        if duration <= 0:
+            self.emit_scroll(self.dx, self.dy)
+            return
+        self.started_at = time.monotonic()
+        self.duration = duration
+        self.timer.start(16)
 
     @Slot()
     def tick(self) -> None:
-        if time.monotonic() >= self.deadline:
+        fraction = min(1.0, max(0.0, (time.monotonic() - self.started_at) / self.duration))
+        eased = fraction * fraction * (3.0 - 2.0 * fraction)
+        target_x = round(self.dx * eased)
+        target_y = round(self.dy * eased)
+        next_x = target_x - self.sent_x
+        next_y = target_y - self.sent_y
+        self.sent_x, self.sent_y = target_x, target_y
+        if next_x or next_y:
+            self.emit_scroll(next_x, next_y)
+        if fraction >= 1.0:
             self.timer.stop()
-            return
-        self.emit_scroll(self.dx, self.dy)
 
 
 class DesktopSocketServer:
@@ -844,6 +856,7 @@ class OverlayApplication:
         self.control_server.start()
         self.latest: dict[str, tuple[np.ndarray, np.ndarray, float]] = {}
         self.last_pair: tuple[float, float] | None = None
+        self.scroll_output = ScrollOutput(self._emit_wheel_notches)
         self.timed_scroller = TimedScroller(self._emit_scroll)
         self.gaze_filter = OneEuroGazeFilter()
         self.filtered_point: tuple[float, float] | None = None
@@ -1047,22 +1060,28 @@ class OverlayApplication:
         return {"button": button, "count": count, "monitor": None if mouse_local is None else mouse_local["monitor"],
                 "mouse": mouse_local}
 
-    def _emit_scroll(self, dx: int, dy: int) -> None:
+    def _emit_wheel_notches(self, dx: int, dy: int) -> None:
         from pynput.mouse import Controller
         Controller().scroll(dx, dy)
 
-    def scroll(self, dx: object, dy: object, duration: object = 0) -> dict[str, object]:
+    def _emit_scroll(self, dx: int, dy: int) -> None:
+        self.scroll_output.emit(dx, dy)
+
+    def scroll(self, dx: object, dy: object, duration: object = 0.35) -> dict[str, object]:
         for value, name in ((dx, "dx"), (dy, "dy")):
             if isinstance(value, bool) or not isinstance(value, int):
                 raise ValueError(f"{name} must be an integer")
         if dx == 0 and dy == 0:
             raise ValueError("At least one scroll delta must be non-zero")
+        if max(abs(dx), abs(dy)) > 2400:
+            raise ValueError("Scroll distances must be within -2400..2400 nominal pixels")
         if isinstance(duration, bool) or not isinstance(duration, (int, float)) or not np.isfinite(duration):
             raise ValueError("duration must be a finite number of seconds")
         if not 0 <= duration <= 10:
             raise ValueError("duration must be between 0 and 10 seconds")
         self.timed_scroller.start(dx, dy, float(duration))
-        return {"dx": dx, "dy": dy, "duration": duration}
+        return {"dx": dx, "dy": dy, "duration": duration, "units": "nominal_pixels",
+                "high_resolution": self.scroll_output.high_resolution}
 
     def press_keys(self, keys: object) -> dict[str, object]:
         from pynput.keyboard import Controller, Key
@@ -1347,6 +1366,7 @@ class OverlayApplication:
         self.shutdown_complete = True
         self.timer.stop()
         self.timed_scroller.timer.stop()
+        self.scroll_output.close()
         self.bridge.stop()
         self.control_server.stop()
         for thread in self.camera_threads:

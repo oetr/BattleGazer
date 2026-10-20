@@ -18,12 +18,14 @@ class ScrollOutput:
         try:
             from evdev import UInput, ecodes
 
-            self._device = UInput({ecodes.EV_REL: [
-                ecodes.REL_HWHEEL, ecodes.REL_WHEEL,
-                ecodes.REL_HWHEEL_HI_RES, ecodes.REL_WHEEL_HI_RES,
-            ]}, name="BattleGazer Smooth Scroll")
+            self._device = UInput({
+                ecodes.EV_KEY: [ecodes.BTN_LEFT, ecodes.BTN_RIGHT],
+                ecodes.EV_REL: [ecodes.REL_X, ecodes.REL_Y, ecodes.REL_HWHEEL,
+                                ecodes.REL_WHEEL, ecodes.REL_HWHEEL_HI_RES,
+                                ecodes.REL_WHEEL_HI_RES],
+            }, name="BattleGazer Smooth Scroll")
             self._codes = ecodes
-        except (ImportError, OSError, RuntimeError, ValueError):
+        except (AttributeError, ImportError, OSError, RuntimeError, ValueError):
             self._device = self._codes = None
 
     @property

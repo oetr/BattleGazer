@@ -21,6 +21,7 @@ class ScrollOutputTests(unittest.TestCase):
 
     def test_high_resolution_backend_preserves_small_increments(self):
         codes = types.SimpleNamespace(
+            EV_KEY=1, BTN_LEFT=272, BTN_RIGHT=273, REL_X=0, REL_Y=1,
             EV_REL=2, REL_HWHEEL=6, REL_WHEEL=8,
             REL_HWHEEL_HI_RES=12, REL_WHEEL_HI_RES=11,
         )
@@ -50,6 +51,7 @@ class ScrollOutputTests(unittest.TestCase):
 
     def test_device_failure_switches_to_fallback_without_double_counting(self):
         codes = types.SimpleNamespace(
+            EV_KEY=1, BTN_LEFT=272, BTN_RIGHT=273, REL_X=0, REL_Y=1,
             EV_REL=2, REL_HWHEEL=6, REL_WHEEL=8,
             REL_HWHEEL_HI_RES=12, REL_WHEEL_HI_RES=11,
         )

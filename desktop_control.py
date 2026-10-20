@@ -70,9 +70,10 @@ def main() -> None:
     click.add_argument("button", choices=("left", "middle", "right"))
     click.add_argument("--count", type=int, default=1, choices=(1, 2, 3))
     scroll = add_command("scroll")
-    scroll.add_argument("dx", type=int)
-    scroll.add_argument("dy", type=int)
-    scroll.add_argument("--duration", type=float, default=0)
+    scroll.add_argument("dx", type=int, help="total horizontal distance in nominal pixels")
+    scroll.add_argument("dy", type=int, help="total vertical distance in nominal pixels; negative is down")
+    scroll.add_argument("--duration", type=float, default=0.35,
+                        help="animation length in seconds; 0 disables animation")
     keys = add_command("keys")
     keys.add_argument("keys", nargs="+", help="modifiers followed by the key to press")
     text = add_command("type")

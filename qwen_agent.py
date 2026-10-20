@@ -124,8 +124,12 @@ TOOLS = [
     tool("click", "Click at the pointer. The returned pointer position is monitor-relative. left, right, or middle; count=2 double-clicks.", {
         "button": {"type": "string", "enum": ["left", "right", "middle"]},
         "count": {"type": "integer", "minimum": 1, "maximum": 3}}, ["button"]),
-    tool("scroll", "Scroll at the pointer; positive dy is up, negative dy is down. Optional duration smoothly repeats for up to 10 seconds.", {
-        "dx": {"type": "integer"}, "dy": {"type": "integer"},
+    tool("scroll", "Scroll at the pointer by a total approximate pixel distance, not wheel steps. "
+         "Positive dy is up and negative dy is down. Start with 100-300 pixels, inspect the result, "
+         "and repeat only if needed. Default duration=0.35s animates the total distance once; "
+         "duration=0 is immediate. Small movements may be rounded on desktops without high-resolution scrolling.", {
+        "dx": {"type": "integer", "minimum": -2400, "maximum": 2400},
+        "dy": {"type": "integer", "minimum": -2400, "maximum": 2400},
         "duration": {"type": "number", "minimum": 0, "maximum": 10}}),
     tool("press_keys", "Press named keys or modifiers, e.g. [down], [ctrl, c], [shift, tab].", {
         "keys": {"type": "array", "items": {"type": "string"}, "minItems": 1}}, ["keys"]),
@@ -229,7 +233,7 @@ def call_desktop(name: str, arguments: dict[str, object],
         "move_pointer_delta": ("move_delta", {key: arguments.get(key) for key in ("dx", "dy")}),
         "click": ("click", {"button": arguments.get("button"), "count": arguments.get("count", 1)}),
         "scroll": ("scroll", {"dx": arguments.get("dx", 0), "dy": arguments.get("dy", 0),
-                                "duration": arguments.get("duration", 0)}),
+                                "duration": arguments.get("duration", 0.35)}),
         "press_keys": ("keys", {"keys": arguments.get("keys")}),
         "type_text": ("type", {"text": arguments.get("text")}),
         "screenshot_gaze": ("screenshot_gaze", {"mode": arguments.get("mode", "desktop")}),
@@ -880,8 +884,8 @@ def tool_details(name: str, arguments: dict[str, object], result: dict[str, obje
         delta = point([arguments.get("dx"), arguments.get("dy")])
         return f"by {delta}" + (f", now at {target}" if target else "")
     if name == "scroll":
-        duration = arguments.get("duration", 0)
-        return f"dx={arguments.get('dx', 0)}, dy={arguments.get('dy', 0)}, duration={duration}s"
+        duration = arguments.get("duration", 0.35)
+        return f"dx={arguments.get('dx', 0)}px, dy={arguments.get('dy', 0)}px, duration={duration}s"
     if name in ("screenshot_gaze", "screenshot_pointer"):
         center_name = "gaze" if name == "screenshot_gaze" else "pointer"
         gaze = point(result.get("gaze")) or "unavailable"
@@ -1258,7 +1262,7 @@ def run_turn(messages: list[dict[str, object]],
                 result = desktop(name, arguments)
             if result.get("ok") and name.startswith("screenshot_"):
                 result = register_screenshot(result)
-            duration = arguments.get("duration", 0)
+            duration = arguments.get("duration", 0.35) if name == "scroll" else 0
         details = tool_details(name, arguments, result) if arguments_valid else ""
         suffix = f" — {details}" if details else ""
         emit({
@@ -1343,8 +1347,8 @@ def short_action(name: str, arguments: dict[str, object]) -> str:
         dx, dy = arguments.get("dx", 0), arguments.get("dy", 0)
         direction = "down" if dy < 0 else "up" if dy > 0 else "right" if dx > 0 else "left"
         amount = abs(dy) if dy else abs(dx)
-        duration = arguments.get("duration", 0)
-        return f"scroll {direction} {amount}" + (f" for {duration:g}s" if duration else "")
+        duration = arguments.get("duration", 0.35)
+        return f"scroll {direction} {amount} px" + (f" over {duration:g}s" if duration else "")
     if name.startswith("screenshot_"):
         mode = arguments.get("mode", "desktop")
         if name == "screenshot_monitor":

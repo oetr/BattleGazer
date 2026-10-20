@@ -134,6 +134,7 @@ class DesktopControlTests(unittest.TestCase):
             desktop = object.__new__(OverlayApplication)
             desktop.screen_geometries = [(0, 0, 1920, 1080)]
             desktop.timed_scroller = types.SimpleNamespace(start=lambda dx, dy, duration: mouse.scroll(dx, dy))
+            desktop.scroll_output = types.SimpleNamespace(high_resolution=False)
             click_result = desktop.click("left")
             for button in ("right", "middle"):
                 desktop.click(button)
@@ -188,7 +189,7 @@ class DesktopControlTests(unittest.TestCase):
         self.assertEqual(order, ["overlay-hide", ("capture", (10, 20, 30, 40)),
                                  "overlay-show", "overlay-raise"])
 
-    def test_timed_scroll_repeats_and_is_replaced_by_a_new_command(self) -> None:
+    def test_timed_scroll_distributes_total_and_is_replaced_by_a_new_command(self) -> None:
         import time
         from PySide6.QtWidgets import QApplication
         from gaze_overlay import TimedScroller
@@ -196,25 +197,30 @@ class DesktopControlTests(unittest.TestCase):
         app = QApplication.instance() or QApplication([])
         events = []
         scroller = TimedScroller(lambda dx, dy: events.append((dx, dy)))
-        scroller.start(0, -1, 0.4)
-        deadline = time.monotonic() + 0.55
+        scroller.start(0, -140, 0.24)
+        self.assertEqual(events, [])
+        deadline = time.monotonic() + 0.36
         while time.monotonic() < deadline:
             app.processEvents()
-            time.sleep(0.01)
+            time.sleep(0.005)
         self.assertGreater(len(events), 1)
-        scroller.start(1, 0, 0.4)
+        self.assertEqual(sum(dx for dx, dy in events), 0)
+        self.assertEqual(sum(dy for dx, dy in events), -140)
+
+        scroller.start(300, 0, 0.4)
         deadline = time.monotonic() + 0.12
         while time.monotonic() < deadline:
             app.processEvents()
-            time.sleep(0.01)
-        scroller.start(-1, 0, 0)
+            time.sleep(0.005)
         count = len(events)
-        deadline = time.monotonic() + 0.15
+        scroller.start(-1, 0, 0)
+        deadline = time.monotonic() + 0.2
         while time.monotonic() < deadline:
             app.processEvents()
-            time.sleep(0.01)
-        self.assertEqual(len(events), count)
+            time.sleep(0.005)
+        self.assertEqual(len(events), count + 1)
         self.assertEqual(events[-1], (-1, 0))
+        self.assertLess(sum(dx for dx, dy in events), 300)
 
     def test_screenshot_encoding_precedes_flash_and_keeps_global_bounds(self) -> None:
         from unittest.mock import Mock
