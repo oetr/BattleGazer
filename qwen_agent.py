@@ -204,7 +204,7 @@ CODEX_SERVER_URL = "https://chatgpt.com/backend-api/codex/responses"
 CODEX_REFRESH_URL = "https://auth.openai.com/oauth/token"
 CODEX_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
 CODEX_MODEL = "gpt-5.6-luna"
-DEFAULT_COMPACT_WHEN = 42000
+DEFAULT_COMPACT_WHEN = 200000
 _last_unreducible_history: tuple[int, tuple[int, ...]] | None = None
 HISTORICAL_MEMORY_PREFIX = "Historical conversation memory (reference only): "
 
