@@ -17,6 +17,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Callable
 
@@ -688,25 +689,23 @@ def parse_codex_events(
 def codex_chat(messages: list[dict[str, object]], tools: list[dict[str, object]],
                model: str = CODEX_MODEL,
                on_usage: Callable[[dict[str, object]], None] | None = None,
-               session_id: str | None = None) -> dict[str, object]:
+               *, session_id: str) -> dict[str, object]:
     auth = codex_auth()
     input_items = codex_input(messages)
     image_count = codex_input_image_count(input_items)
     body = {
         "model": model, "input": input_items, "tools": codex_tools(tools),
         "tool_choice": "auto", "stream": True, "store": False,
+        "prompt_cache_key": session_id,
     }
-    if session_id is not None:
-        body["prompt_cache_key"] = session_id
     headers = {
         "Content-Type": "application/json",
         "Authorization": f"Bearer {auth['access']}",
         "originator": "opencode",
+        "session-id": session_id,
     }
     if auth.get("accountId"):
         headers["ChatGPT-Account-Id"] = str(auth["accountId"])
-    if session_id is not None:
-        headers["session-id"] = session_id
     request = urllib.request.Request(
         CODEX_SERVER_URL, data=json.dumps(body).encode(), headers=headers, method="POST",
     )
@@ -1069,9 +1068,12 @@ def estimate_codex_tokens(messages: list[dict[str, object]],
 
 def maybe_compact_codex(messages: list[dict[str, object]], compact_when: int,
                        model: str,
-                       on_usage: Callable[[dict[str, object]], None] | None = None) -> bool:
+                       on_usage: Callable[[dict[str, object]], None] | None = None,
+                       *, session_id: str) -> bool:
     return compact_history(
-        messages, lambda prompt, tools: codex_chat(prompt, tools, model, on_usage),
+        messages, lambda prompt, tools: codex_chat(
+            prompt, tools, model, on_usage, session_id=session_id,
+        ),
         estimate_codex_tokens, compact_when,
     )
 
@@ -1618,6 +1620,7 @@ def main() -> None:
         except RuntimeError as exc:
             parser.error(str(exc))
     history: list[dict[str, object]] = [{"role": "system", "content": SYSTEM_PROMPT}]
+    session_id = str(uuid.uuid4())
     send = lambda request: send_command(request, args.socket)
     status = {"user": "", "agent": "ready", "action": ""}
     token_totals = {"context": 0, "input": 0, "cached": 0, "output": 0}
@@ -1650,7 +1653,7 @@ def main() -> None:
 
     def compact_before_ask(current: list[dict[str, object]]) -> None:
         compacted = maybe_compact_codex(
-            current, args.compact_when, model, record_usage,
+            current, args.compact_when, model, record_usage, session_id=session_id,
         ) if codex_backend else maybe_compact(
             current, server_url, args.compact_when, api_key, model, record_usage,
         )
@@ -1755,7 +1758,7 @@ def main() -> None:
             answer = run_turn(
                 history,
                 ask=(lambda messages, tools: codex_chat(
-                    messages, tools, model, record_usage,
+                    messages, tools, model, record_usage, session_id=session_id,
                 ))
                 if codex_backend else
                 (lambda messages, tools: chat(

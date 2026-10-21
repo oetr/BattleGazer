@@ -1154,14 +1154,19 @@ class QwenAgentTests(unittest.TestCase):
                                           (captured.append((prompt, tools)), response)[1]):
                         success = qwen_agent.maybe_compact(messages, "http://local/chat", 1)
                 else:
-                    with patch.object(qwen_agent, "codex_chat", side_effect=lambda prompt, tools, *args:
-                                          (captured.append((prompt, tools)), response)[1]):
-                        success = qwen_agent.maybe_compact_codex(messages, 1, "test-model")
+                    session_id = "compaction-session"
+                    with patch.object(qwen_agent, "codex_chat", side_effect=lambda prompt, tools, *args, **kwargs:
+                                          (captured.append((prompt, tools, kwargs.get("session_id"))), response)[1]):
+                        success = qwen_agent.maybe_compact_codex(
+                            messages, 1, "test-model", session_id=session_id,
+                        )
                 self.assertTrue(success)
                 self.assertEqual(messages[0], original_system)
                 self.assertEqual(captured[0][0][0], original_system)
                 self.assertIn("Do not guess.", messages[1]["content"])
                 self.assertEqual(captured[0][1], [])
+                if backend == "codex":
+                    self.assertEqual(captured[0][2], session_id)
 
     def test_compaction_skips_small_context_and_keeps_pending_tool_call(self) -> None:
         small = [
@@ -1264,7 +1269,7 @@ class QwenAgentTests(unittest.TestCase):
         self.assertEqual(qwen_agent.codex_usage_line({}, 4),
                          "[codex] request=4 usage=unavailable")
 
-    def test_codex_session_id_sets_cache_key_and_header_only_when_requested(self) -> None:
+    def test_codex_requests_reuse_session_id_for_cache_key_and_header(self) -> None:
         events = [
             'data: {"type":"response.completed","response":{"usage":{"input_tokens":10,"output_tokens":1}}}',
         ]
@@ -1275,20 +1280,22 @@ class QwenAgentTests(unittest.TestCase):
             def __exit__(self, *args):
                 return None
 
-        def request_body_and_headers(session_id=None):
+        def request_body_and_headers(session_id):
             with patch.object(qwen_agent, "codex_auth", return_value={"access": "test"}), \
                     patch.object(qwen_agent.urllib.request, "urlopen", return_value=Response()) as urlopen:
                 qwen_agent.codex_chat([], [], "test-model", session_id=session_id)
-            request = urlopen.call_args.args[0]
-            return json.loads(request.data), request.headers
+                qwen_agent.codex_chat([], [], "test-model", session_id=session_id)
+            return [
+                (json.loads(call.args[0].data), call.args[0].headers)
+                for call in urlopen.call_args_list
+            ]
 
         session_id = "stable-session"
-        body, headers = request_body_and_headers(session_id)
-        self.assertEqual(body["prompt_cache_key"], session_id)
-        self.assertEqual(headers["Session-id"], session_id)
-        default_body, default_headers = request_body_and_headers()
-        self.assertNotIn("prompt_cache_key", default_body)
-        self.assertNotIn("Session-id", default_headers)
+        requests = request_body_and_headers(session_id)
+        self.assertEqual(len(requests), 2)
+        for body, headers in requests:
+            self.assertEqual(body["prompt_cache_key"], session_id)
+            self.assertEqual(headers["Session-id"], session_id)
 
     def test_codex_stream_becomes_battle_gazer_assistant_message(self) -> None:
         events = [
