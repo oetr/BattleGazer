@@ -21,9 +21,12 @@ def socket_path() -> Path:
     return Path(tempfile.gettempdir()) / f"battlegazer-{os.getuid()}.sock"
 
 
-def send_command(request: dict[str, object], path: Path | None = None) -> dict[str, object]:
+def send_command(request: dict[str, object], path: Path | None = None,
+                 timeout: float = 30) -> dict[str, object]:
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+        raise ValueError("timeout must be a positive number of seconds")
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-        client.settimeout(30)
+        client.settimeout(timeout)
         client.connect(str(path or socket_path()))
         client.sendall(json.dumps(request, separators=(",", ":")).encode() + b"\n")
         response = bytearray()

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from dataclasses import replace
 import json
 import os
 import select
@@ -21,7 +22,124 @@ from typing import Callable
 
 from desktop_control import send_command, socket_path
 from conversation_window import ConversationHistory
-from voice_input import SpeechEvent, VoiceInput
+from voice_input import SpeechEvent
+
+
+class RemoteVoice:
+    """Agent-side view of finalized speech owned by the Qt application."""
+
+    def __init__(self, socket: Path) -> None:
+        self.socket = socket
+        self._revision: int | None = None
+        self._remote_revision: int | None = None
+        self._revision_offset = 0
+        self._baseline_revision: int | None = None
+        self._instance_id: str | None = None
+        self._available = False
+        self._service_available = False
+        self._ever_connected = False
+        self.muted = False
+        try:
+            response = send_command({"command": "speech_events", "since": 0}, socket, timeout=0.5)
+            if response.get("ok"):
+                self._revision = self._remote_revision = int(response["revision"])
+                self._baseline_revision = self._revision
+                self._available = True
+                self._service_available = response.get("available") is True
+                self._ever_connected = True
+                self.muted = response.get("muted") is True
+                self._instance_id = response.get("instance_id")
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+            self._revision = None
+
+    @property
+    def revision(self) -> int:
+        return self._revision or 0
+
+    def events_since(self, revision: int) -> list[SpeechEvent]:
+        try:
+            if self._remote_revision is None:
+                since = 0
+            else:
+                logical_since = max(revision, self._baseline_revision or 0)
+                since = max(0, logical_since - self._revision_offset)
+            response = send_command({"command": "speech_events", "since": since}, self.socket, timeout=0.5)
+            if not response.get("ok"):
+                self._available = False
+                return []
+            self._available = True
+            self._service_available = response.get("available") is True
+            self.muted = response.get("muted") is True
+            instance_id = response.get("instance_id")
+            events = response.get("events", [])
+            remote_revision = response.get("revision")
+            if not isinstance(events, list) or isinstance(remote_revision, bool) or not isinstance(remote_revision, int):
+                return []
+            if isinstance(instance_id, str) and self._instance_id != instance_id:
+                if not self._ever_connected:
+                    self._instance_id = instance_id
+                    self._remote_revision = remote_revision
+                    self._revision_offset = 0
+                    self._revision = remote_revision
+                    self._baseline_revision = remote_revision
+                    self._ever_connected = True
+                    return []
+                self._instance_id = instance_id
+                self._remote_revision = remote_revision
+                self._revision_offset = self._revision or 0
+                self._baseline_revision = self._revision_offset + remote_revision
+                self._revision = self._baseline_revision
+                return []
+            if self._remote_revision is None:
+                self._remote_revision = remote_revision
+                self._revision_offset = 0
+                self._revision = remote_revision
+                self._baseline_revision = remote_revision
+                self._ever_connected = True
+                return []
+            result = []
+            for item in events:
+                if not isinstance(item, dict):
+                    continue
+                event = SpeechEvent(**item)
+                logical_revision = self._revision_offset + event.revision
+                if logical_revision > revision:
+                    result.append(replace(event, revision=logical_revision))
+            self._remote_revision = remote_revision
+            self._revision = max(self._revision or 0,
+                                 self._revision_offset + remote_revision)
+            if self.muted:
+                return []
+            return result
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+            self._available = False
+            return []
+
+    def wait_for_events_since(self, revision: int, timeout_ms: int) -> tuple[str, list[SpeechEvent]]:
+        if (isinstance(timeout_ms, bool) or not isinstance(timeout_ms, int)
+                or not 0 <= timeout_ms <= 1000):
+            raise ValueError("timeout_ms must be an integer from 0 to 1000")
+        deadline = time.monotonic() + timeout_ms / 1000
+        while True:
+            events = self.events_since(revision)
+            if events:
+                return "speech", events
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                if not self._available or not self._service_available:
+                    return "unavailable", []
+                return ("muted" if self.muted else "timeout"), []
+            time.sleep(min(0.1, remaining))
+
+    def acknowledge(self, revision: int) -> None:
+        try:
+            remote_revision = max(0, revision - self._revision_offset)
+            send_command({"command": "acknowledge_speech", "revision": remote_revision}, self.socket, timeout=0.5)
+        except (OSError, RuntimeError, ValueError):
+            pass
+
+    def debug_log(self, message: str) -> None:
+        return None
 
 SYSTEM_PROMPT = (
     "You are a desktop assistant sharing the user's desktop. Tools let you see what the user sees: "
@@ -1001,7 +1119,7 @@ def run_turn(messages: list[dict[str, object]],
              before_ask: Callable[[list[dict[str, object]]], None] | None = None,
              on_thinking: Callable[[str], None] | None = None,
              deepseek_screenshots: bool = False,
-             voice: VoiceInput | None = None,
+             voice: object | None = None,
              speech_cursor: list[int] | None = None,
              on_conversation_event: Callable[[dict[str, object]], None] | None = None) -> str | None:
     def emit(event: dict[str, object]) -> None:
@@ -1368,10 +1486,6 @@ def main() -> None:
     parser.add_argument("--backend", choices=("qwen", "deepseek", "codex"), default="qwen")
     parser.add_argument("--server", default=None, help="override the selected backend's chat-completions URL")
     parser.add_argument("--model", default=None, help="override the backend's model")
-    parser.add_argument("--voice-debug", action="store_true",
-                        help="show detailed Nemotron, microphone, and transcript diagnostics")
-    parser.add_argument("--voice-endpointing", choices=("client", "server"), default="client",
-                        help="choose client RMS (default) or server endpointing (enable it in NeMo startup config)")
     parser.add_argument("--socket", type=Path, default=socket_path())
     parser.add_argument("--compact-when", type=int, default=DEFAULT_COMPACT_WHEN,
                         help="compact conversation history before this many tokens (default: 42000)")
@@ -1406,15 +1520,6 @@ def main() -> None:
         except (OSError, RuntimeError, ValueError):
             pass
 
-    def relay_voice_event(event: dict[str, object]) -> None:
-        if event.get("type") == "voice_state":
-            try:
-                send({"command": "voice_status", **event})
-            except (OSError, RuntimeError, ValueError):
-                pass
-        else:
-            send_event(event)
-
     def show_status(user: str | None = None, agent: str | None = None,
                     action: str | None = None) -> None:
         if user is not None:
@@ -1439,126 +1544,98 @@ def main() -> None:
             show_status(agent="tool error", action=str(result.get("error", "failed"))[:64])
         return result
 
-    try:
-        initial_microphone_state = send({"command": "microphone_state"})
-        initial_muted = bool(initial_microphone_state.get("requested_muted", initial_microphone_state.get("muted", False)))
-        initial_generation = initial_microphone_state.get("request_generation", 0)
-    except (OSError, RuntimeError, ValueError):
-        initial_muted, initial_generation = False, 0
-
-    voice = VoiceInput(
-        args.socket, debug=args.voice_debug, event_sender=relay_voice_event, muted=initial_muted,
-        request_generation=initial_generation if isinstance(initial_generation, int) else 0,
-        endpointing_mode=args.voice_endpointing,
-    )
+    voice = RemoteVoice(args.socket)
     speech_cursor = [voice.revision]
     typed_messages: list[str] = []
-    try:
-        voice.start()
-        print("Nemotron voice listener starting.", file=sys.stderr, flush=True)
-    except RuntimeError as exc:
-        print(f"Voice input unavailable: {exc}", file=sys.stderr)
-        try:
-            send({"command": "voice_status", "muted": False,
-                  "available": False, "status": "Voice unavailable"})
-        except (OSError, RuntimeError, ValueError):
-            pass
-        voice = None
 
-    try:
-        while True:
-            try:
-                pending = send({"command": "take_typed_messages"}).get("messages", [])
-            except (OSError, RuntimeError, ValueError):
-                pending = []
-            if pending:
-                typed_messages.extend(pending)
-            if typed_messages:
-                typed_item = typed_messages.pop(0)
-                user = typed_item["text"]
-            else:
-                typed_item = None
-                print("You> ", end="", flush=True)
-                user = None
-            try:
-                while user is None:
-                    readable, _, _ = select.select([sys.stdin], [], [], 0.5)
-                    if readable:
-                        line = sys.stdin.readline()
-                        if not line:
-                            print()
-                            return
-                        user = line.strip()
-                        break
-                    if voice is not None and voice.events_since(speech_cursor[0]):
-                        user = ""
-                        break
-                    try:
-                        pending = send({"command": "take_typed_messages"}).get("messages", [])
-                    except (OSError, RuntimeError, ValueError):
-                        pending = []
-                    if pending:
-                        typed_messages.extend(pending)
-                        typed_item = typed_messages.pop(0)
-                        user = typed_item["text"]
-                        break
-            except (EOFError, KeyboardInterrupt):
-                print()
-                return
-            if user:
-                identifier = typed_item.get("id") if typed_item is not None else None
-                send_event({"type": "message", "id": identifier or f"typed-{time.time_ns()}",
-                            "role": "user", "text": user, "status": "sent"})
-                history.append({"role": "user", "content": user})
-            elif voice is None:
+    while True:
+        try:
+            pending = send({"command": "take_typed_messages"}).get("messages", [])
+        except (OSError, RuntimeError, ValueError):
+            pending = []
+        if pending:
+            typed_messages.extend(pending)
+        if typed_messages:
+            typed_item = typed_messages.pop(0)
+            user = typed_item["text"]
+        else:
+            typed_item = None
+            print("You> ", end="", flush=True)
+            user = None
+        try:
+            while user is None:
+                readable, _, _ = select.select([sys.stdin], [], [], 0.5)
+                if readable:
+                    line = sys.stdin.readline()
+                    if not line:
+                        print()
+                        return
+                    user = line.strip()
+                    break
+                if voice.events_since(speech_cursor[0]):
+                    user = ""
+                    break
+                try:
+                    pending = send({"command": "take_typed_messages"}).get("messages", [])
+                except (OSError, RuntimeError, ValueError):
+                    pending = []
+                if pending:
+                    typed_messages.extend(pending)
+                    typed_item = typed_messages.pop(0)
+                    user = typed_item["text"]
+                    break
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return
+        if user:
+            identifier = typed_item.get("id") if typed_item is not None else None
+            send_event({"type": "message", "id": identifier or f"typed-{time.time_ns()}",
+                        "role": "user", "text": user, "status": "sent"})
+            history.append({"role": "user", "content": user})
+        else:
+            speech = voice.events_since(speech_cursor[0])
+            if not speech:
                 continue
-            else:
-                speech = voice.events_since(speech_cursor[0])
-                if not speech:
-                    continue
-                user = " ".join(event.text for event in speech)
-            token_totals.update(context=0, input=0, cached=0, output=0)
-            show_status(user=user, agent="thinking", action="")
-            try:
-                answer = run_turn(
-                    history,
-                    ask=(lambda messages, tools: codex_chat(
-                        messages, tools, model, record_usage,
-                    ))
-                    if codex_backend else
-                    (lambda messages, tools: chat(
-                        messages, tools, server_url, api_key, model,
-                        {"thinking": {"type": "disabled"}} if deepseek_screenshots else None,
-                        record_usage,
-                    )),
-                    desktop=desktop,
-                    before_ask=(lambda current: maybe_compact_codex(
-                        current, args.compact_when, model, record_usage,
-                    )) if codex_backend else (lambda current: maybe_compact(
-                        current, server_url, args.compact_when, api_key, model, record_usage,
-                    )),
-                    on_thinking=lambda message: show_status(agent="thinking", action=message),
-                    deepseek_screenshots=deepseek_screenshots,
-                    voice=voice,
-                    speech_cursor=speech_cursor,
-                    on_conversation_event=send_event,
-                )
-            except RuntimeError as exc:
-                print(f"AI> I stopped this request: {exc}")
-                show_status(agent="stopped", action="tool-call limit")
-                continue
-            except (OSError, urllib.error.URLError, TimeoutError, RuntimeError, ValueError, KeyError) as exc:
-                print(f"AI error: {exc}", file=sys.stderr)
-                show_status(agent="error", action=str(exc)[:72])
-                continue
-            if answer is None:
-                show_status(agent="listening" if voice is not None else "ready", action="")
-            else:
-                print(f"AI> {answer}")
-                show_status(agent="done", action="")
-    finally:
-        if voice is not None:
-            voice.stop()
+            user = " ".join(event.text for event in speech)
+        token_totals.update(context=0, input=0, cached=0, output=0)
+        show_status(user=user, agent="thinking", action="")
+        try:
+            answer = run_turn(
+                history,
+                ask=(lambda messages, tools: codex_chat(
+                    messages, tools, model, record_usage,
+                ))
+                if codex_backend else
+                (lambda messages, tools: chat(
+                    messages, tools, server_url, api_key, model,
+                    {"thinking": {"type": "disabled"}} if deepseek_screenshots else None,
+                    record_usage,
+                )),
+                desktop=desktop,
+                before_ask=(lambda current: maybe_compact_codex(
+                    current, args.compact_when, model, record_usage,
+                )) if codex_backend else (lambda current: maybe_compact(
+                    current, server_url, args.compact_when, api_key, model, record_usage,
+                )),
+                on_thinking=lambda message: show_status(agent="thinking", action=message),
+                deepseek_screenshots=deepseek_screenshots,
+                voice=voice,
+                speech_cursor=speech_cursor,
+                on_conversation_event=send_event,
+            )
+        except RuntimeError as exc:
+            print(f"AI> I stopped this request: {exc}")
+            show_status(agent="stopped", action="tool-call limit")
+            continue
+        except (OSError, urllib.error.URLError, TimeoutError, RuntimeError, ValueError, KeyError) as exc:
+            print(f"AI error: {exc}", file=sys.stderr)
+            show_status(agent="error", action=str(exc)[:72])
+            continue
+        if answer is None:
+            show_status(agent="listening" if voice is not None else "ready", action="")
+        else:
+            print(f"AI> {answer}")
+            show_status(agent="done", action="")
 
 
 if __name__ == "__main__":

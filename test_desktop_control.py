@@ -9,9 +9,33 @@ from gaze_overlay import (
     DesktopController, OverlayApplication, overlay_local_rect, paint_annotation,
     global_to_monitor_local, monitor_local_to_global, screenshot_crop, screenshot_image,
 )
+from voice_input import SpeechEvent, VoiceInput
 
 
 class DesktopControlTests(unittest.TestCase):
+    def test_speech_event_dispatch_preserves_metadata_and_acknowledges(self) -> None:
+        voice = VoiceInput()
+        event = SpeechEvent(1, "open that", {"monitor": 1, "x": 4, "y": 6},
+                            {"monitor": 0, "x": 8, "y": 9}, "draft-1", 20, 80, 900)
+        with voice._lock:
+            voice._revision = 1
+            voice._events.append(event)
+        desktop = type("Desktop", (), {"voice": voice})()
+        controller = DesktopController(desktop)
+        response = controller.dispatch({"command": "speech_events", "since": 0})
+        self.assertTrue(response["ok"])
+        self.assertEqual(response["events"][0]["gaze"], {"monitor": 1, "x": 4, "y": 6})
+        self.assertEqual(response["events"][0]["silence_before_ms"], 900)
+        self.assertEqual(controller.dispatch({"command": "acknowledge_speech", "revision": 1}), {"ok": True})
+        self.assertEqual(voice.events_since(0), [])
+
+    def test_speech_event_commands_validate_revision_inputs(self) -> None:
+        controller = DesktopController(type("Desktop", (), {"voice": VoiceInput()})())
+        for command, key, invalid in (("speech_events", "since", True),
+                                      ("acknowledge_speech", "revision", -1)):
+            response = controller.dispatch({"command": command, key: invalid})
+            self.assertFalse(response["ok"])
+
     def test_annotation_canvas_draw_erase_and_clear(self) -> None:
         from PySide6.QtCore import Qt
         from PySide6.QtGui import QImage

@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import qwen_agent
-from qwen_agent import append_speech_events, compact_history, run_turn
+from qwen_agent import RemoteVoice, append_speech_events, compact_history, run_turn
 from voice_input import SpeechEvent
 from voice_input import VoiceInput
 
@@ -36,6 +36,55 @@ class FakeVoice:
 
 
 class QwenAgentTests(unittest.TestCase):
+    def test_remote_voice_baselines_after_temporarily_unavailable_qt_service(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            calls = []
+            responses = iter(({
+                "ok": True, "revision": 12, "muted": False, "available": False, "instance_id": "qt", "events": [
+                    {"revision": 12, "text": "old speech", "event_id": "old"},
+                ],
+            },))
+
+            def send(request, path=None, timeout=30):
+                calls.append(request)
+                if len(calls) == 1:
+                    raise OSError("Qt not started")
+                return next(responses)
+
+            with patch.object(qwen_agent, "send_command", side_effect=send):
+                voice = RemoteVoice(Path(directory) / "desktop.sock")
+                self.assertEqual(voice.events_since(0), [])
+                self.assertEqual(voice.revision, 12)
+            self.assertEqual(calls[1], {"command": "speech_events", "since": 0})
+
+    def test_remote_voice_preserves_metadata_and_acknowledges_revision(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            socket = Path(directory) / "desktop.sock"
+            responses = iter((
+                {"ok": True, "revision": 4, "muted": False, "available": True, "instance_id": "qt", "events": []},
+                {"ok": True, "revision": 5, "muted": False, "available": True, "instance_id": "qt", "events": [{
+                    "revision": 5, "text": "open that", "gaze": {"monitor": 1, "x": 4, "y": 6},
+                    "pointer": {"monitor": 0, "x": 8, "y": 9}, "event_id": "draft-7",
+                    "start_ms": 20, "end_ms": 80, "silence_before_ms": 900,
+                }]},
+                {"ok": True},
+            ))
+            requests = []
+
+            def send(request, path=None, timeout=30):
+                requests.append(request)
+                return next(responses)
+
+            with patch.object(qwen_agent, "send_command", side_effect=send):
+                voice = RemoteVoice(socket)
+                events = voice.events_since(voice.revision)
+                voice.acknowledge(events[0].revision)
+            self.assertEqual(voice.revision, 5)
+            self.assertEqual(events[0].gaze, {"monitor": 1, "x": 4, "y": 6})
+            self.assertEqual(events[0].pointer, {"monitor": 0, "x": 8, "y": 9})
+            self.assertEqual(events[0].event_id, "draft-7")
+            self.assertEqual(requests[-1], {"command": "acknowledge_speech", "revision": 5})
+
     @staticmethod
     def _context_size(messages):
         return sum(len(json.dumps(message, ensure_ascii=False)) for message in messages)

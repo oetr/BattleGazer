@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import io
 import json
 import struct
 import unittest
@@ -10,6 +9,7 @@ from unittest.mock import patch
 from contextlib import redirect_stderr
 from io import StringIO
 from types import SimpleNamespace
+from queue import Queue
 
 from voice_input import VOICE_SILENCE_BYTES, VoiceInput
 
@@ -43,7 +43,10 @@ class VoiceInputTests(unittest.TestCase):
 
             def recv(self):
                 try:
-                    return json.dumps(next(self.events))
+                    event = next(self.events)
+                    if event.get("type") not in ("session.created", "session.updated"):
+                        voice._audio_generation = voice._generation
+                    return json.dumps(event)
                 except StopIteration:
                     voice._stop.set()
                     return None
@@ -57,19 +60,32 @@ class VoiceInputTests(unittest.TestCase):
         FakeWebSocket.WebSocket = FakeWebSocket
         updates = []
         voice = VoiceInput(on_transcription=updates.append, endpointing_mode=endpointing_mode)
-        recorder = type("Recorder", (), {"poll": staticmethod(lambda: 0), "stdout": None})()
-        sender = threading.Thread(target=lambda: None)
-        sender.start()
-
-        def start_capture(connection, websocket):
-            voice._audio_generation = voice._generation
-            return recorder, sender
-
         with patch.dict("sys.modules", {"websocket": FakeWebSocket}), patch.object(
             voice, "_snapshot", return_value=(None, None)
-        ), patch.object(voice, "_start_capture", side_effect=start_capture):
+        ), patch.object(voice, "_send_audio"):
             voice._listen_session()
         return voice, updates, FakeWebSocket.instances[-1]
+
+    def test_audio_handoff_is_nonblocking_and_chunks_variable_qt_buffers(self) -> None:
+        voice = VoiceInput()
+        voice._session_ready.set()
+        voice.enqueue_audio(b"x" * 7000)
+        first = voice._audio_queue.get_nowait()[0]
+        second = voice._audio_queue.get_nowait()[0]
+        self.assertEqual((len(first), len(second)), (3200, 3200))
+        self.assertEqual(len(voice._audio_pending), 600)
+
+    def test_audio_queue_overrun_resets_stream_and_rejects_more_audio(self) -> None:
+        voice = VoiceInput()
+        voice._session_ready.set()
+        voice.enqueue_audio(b"x" * (3200 * 6))
+        self.assertTrue(voice._capture_failed.is_set())
+        self.assertEqual(voice._audio_queue.qsize(), 0)
+        self.assertEqual(voice._audio_pending, bytearray())
+        voice._session_ready.set()
+        voice.enqueue_audio(b"y" * 3200)
+        self.assertEqual(voice._audio_queue.qsize(), 0)
+        self.assertEqual(voice._overruns, 1)
 
     def test_detailed_voice_logs_are_opt_in(self) -> None:
         voice = VoiceInput(debug=False)
@@ -90,26 +106,28 @@ class VoiceInputTests(unittest.TestCase):
         audio = silence + speech + silence_run
         audio += speech + silence_run
 
-        class Recorder:
-            stdout = io.BytesIO(audio)
-
-            @staticmethod
-            def poll() -> int:
-                return 0
-
         class Connection:
-            def __init__(self) -> None:
+            def __init__(self, voice: VoiceInput) -> None:
                 self.sent = []
+                self.voice = voice
 
             def send(self, payload, opcode=None) -> None:
                 self.sent.append((payload, opcode))
+                if opcode is None and json.loads(payload).get("type") == "input_audio_buffer.commit":
+                    commits = [item for item, op in self.sent if op is None and
+                               json.loads(item).get("type") == "input_audio_buffer.commit"]
+                    if len(commits) == 2:
+                        self.voice._stop.set()
 
         fake_websocket = SimpleNamespace(ABNF=SimpleNamespace(OPCODE_BINARY=2))
-        connection = Connection()
         voice = VoiceInput(debug=False)
         voice._stop = threading.Event()
+        voice._session_ready.set()
+        voice._audio_queue = Queue(maxsize=100)
+        voice.enqueue_audio(audio)
+        connection = Connection(voice)
 
-        voice._send_audio(Recorder(), connection, fake_websocket)
+        voice._send_audio(connection, fake_websocket)
 
         commits = [json.loads(payload) for payload, opcode in connection.sent
                    if opcode is None]
@@ -133,24 +151,26 @@ class VoiceInputTests(unittest.TestCase):
         speech = struct.pack("<1600h", *([2000, -2000] * 800))
         audio = speech + silence
 
-        class Recorder:
-            stdout = io.BytesIO(audio)
-
-            @staticmethod
-            def poll() -> int:
-                return 0
-
+        websocket = SimpleNamespace(ABNF=SimpleNamespace(OPCODE_BINARY=2))
+        expected_frames = len(audio) // VoiceInput.AUDIO_CHUNK_BYTES
         class Connection:
-            def __init__(self) -> None:
+            def __init__(self, voice: VoiceInput) -> None:
                 self.sent = []
+                self.voice = voice
 
             def send(self, payload, opcode=None) -> None:
                 self.sent.append((payload, opcode))
+                frames = [item for item, op in self.sent if op == websocket.ABNF.OPCODE_BINARY]
+                if len(frames) == expected_frames:
+                    self.voice._stop.set()
 
-        websocket = SimpleNamespace(ABNF=SimpleNamespace(OPCODE_BINARY=2))
-        connection = Connection()
         voice = VoiceInput(endpointing_mode="server")
-        voice._send_audio(Recorder(), connection, websocket)
+        voice._stop = threading.Event()
+        voice._session_ready.set()
+        voice._audio_queue = Queue(maxsize=100)
+        voice.enqueue_audio(audio)
+        connection = Connection(voice)
+        voice._send_audio(connection, websocket)
 
         audio_frames = [payload for payload, opcode in connection.sent
                         if opcode == websocket.ABNF.OPCODE_BINARY]
@@ -224,7 +244,7 @@ class VoiceInputTests(unittest.TestCase):
                 self.assertFalse(listener.is_alive())
                 self.assertEqual(result[0], (expected, []))
 
-    def test_muted_startup_processes_nemotron_handshake_and_starts_capture_once(self) -> None:
+    def test_muted_startup_does_not_connect_or_forward_audio(self) -> None:
         import json
 
         class FakeWebSocket:
@@ -268,26 +288,18 @@ class VoiceInputTests(unittest.TestCase):
         FakeWebSocket.WebSocket = FakeWebSocket
         voice = VoiceInput(muted=True)
         capture_calls = []
-        fake_recorder = type("Recorder", (), {"poll": staticmethod(lambda: 0), "stdout": None})()
-        fake_sender = threading.Thread(target=lambda: None)
-        fake_sender.start()
 
-        def start_capture(connection, websocket):
+        def start_sender(connection, websocket):
             capture_calls.append((connection, websocket))
-            return fake_recorder, fake_sender
 
         with patch.dict("sys.modules", {"websocket": FakeWebSocket}), \
-                patch.object(voice, "_start_capture", side_effect=start_capture), \
+                patch.object(voice, "_send_audio", side_effect=start_sender), \
                 patch.object(voice, "_notify_state"):
-            voice._stop.clear()
+            voice._stop.set()
             voice._listen()
 
-        connection = FakeWebSocket.instances[-1]
-        self.assertEqual(len(capture_calls), 1)
-        self.assertEqual(json.loads(connection.sent[0][0]), {
-            "type": "session.update", "session": {"sample_rate": 16000, "automatic_punctuation": True},
-        })
-        self.assertTrue(connection.closed)
+        self.assertEqual(FakeWebSocket.instances, [])
+        self.assertEqual(capture_calls, [])
 
     def test_stale_muted_fragment_is_rejected_after_unmute_and_new_audio(self) -> None:
         voice = VoiceInput()
@@ -305,43 +317,18 @@ class VoiceInputTests(unittest.TestCase):
         self.assertEqual(updates[-1]["text"], "new utterance")
         self.assertEqual([event.text for event in voice.events_since(0)], ["new utterance"])
 
-    def test_audio_chunk_read_before_mute_is_not_forwarded_after_unmute(self) -> None:
-        class Recorder:
-            def __init__(self):
-                self.stdout = io.BytesIO(b"\x01\0" * 1600)
-
-            @staticmethod
-            def poll():
-                return 0
-
-        class Connection:
-            def __init__(self):
-                self.sent = []
-
-            def send(self, payload, opcode=None):
-                self.sent.append((payload, opcode))
-
-        for endpointing_mode in ("client", "server"):
-            with self.subTest(endpointing_mode=endpointing_mode):
-                recorder = Recorder()
-                original_read = recorder.stdout.read
-                voice = VoiceInput(endpointing_mode=endpointing_mode)
-                voice._stop.clear()
-                voice._generation = 0
-                connection = Connection()
-
-                def read_then_toggle(size):
-                    chunk = original_read(size)
-                    voice.set_muted(True, 1)
-                    voice.set_muted(False, 2)
-                    voice._stop.set()
-                    return chunk
-
-                recorder.stdout.read = read_then_toggle
-                voice._send_audio(recorder, connection, type(
-                    "WS", (), {"ABNF": type("ABNF", (), {"OPCODE_BINARY": 2})},
-                ))
-                self.assertFalse(any(isinstance(payload, bytes) for payload, _ in connection.sent))
+    def test_mute_discards_queued_and_partial_audio_without_socket_io(self) -> None:
+        voice = VoiceInput()
+        voice._session_ready.set()
+        voice.enqueue_audio(b"x" * 4000)
+        voice.set_muted(True, 1)
+        self.assertEqual(voice._audio_queue.qsize(), 0)
+        self.assertEqual(voice._audio_pending, bytearray())
+        self.assertTrue(voice.muted)
+        voice.set_muted(False, 2)
+        voice._session_ready.set()
+        voice.enqueue_audio(b"y" * 3200)
+        self.assertEqual(voice._audio_queue.qsize(), 1)
 
     def test_older_socket_request_generation_cannot_unmute_newer_mute(self) -> None:
         updates = []
@@ -390,12 +377,8 @@ class VoiceInputTests(unittest.TestCase):
                 return None
 
         FakeWebSocket.WebSocket = FakeWebSocket
-        sender = threading.Thread(target=lambda: None)
-        sender.start()
         with patch.dict("sys.modules", {"websocket": FakeWebSocket}), \
-                patch.object(voice, "_start_capture", return_value=(
-                    type("Recorder", (), {"poll": staticmethod(lambda: 0), "stdout": None})(), sender
-                )):
+                patch.object(voice, "_send_audio"):
             voice._listen_session()
 
         self.assertEqual([state["status"] for state in states], ["Listening", "Voice error"])
@@ -432,7 +415,10 @@ class VoiceInputTests(unittest.TestCase):
 
             def recv(self):
                 try:
-                    return json.dumps(next(self.events))
+                    event = next(self.events)
+                    if event.get("type") not in ("session.created", "session.updated"):
+                        voice._audio_generation = voice._generation
+                    return json.dumps(event)
                 except StopIteration:
                     voice._stop.set()
                     return None
@@ -446,17 +432,9 @@ class VoiceInputTests(unittest.TestCase):
         FakeWebSocket.WebSocket = FakeWebSocket
         voice = VoiceInput(on_transcription=lambda event: updates.append(dict(event)))
         updates = []
-        recorder = type("Recorder", (), {"poll": staticmethod(lambda: 0), "stdout": None})()
-        sender = threading.Thread(target=lambda: None)
-        sender.start()
-
-        def start_capture(connection, websocket):
-            voice._audio_generation = voice._generation
-            return recorder, sender
-
         with patch.dict("sys.modules", {"websocket": FakeWebSocket}), \
                 patch.object(voice, "_snapshot", return_value=(None, None)), \
-                patch.object(voice, "_start_capture", side_effect=start_capture):
+                patch.object(voice, "_send_audio"):
             voice._listen_session()
 
         self.assertEqual([event["status"] for event in updates], ["draft", "draft", "final"])

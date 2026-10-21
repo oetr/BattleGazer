@@ -96,51 +96,19 @@ class ConversationWindowTests(unittest.TestCase):
         self.assertEqual(updates[-1]["status"], "clear")
         self.assertEqual(voice.events_since(0), [])
 
-        class Recorder:
-            def __init__(self) -> None:
-                self.stdout = __import__("io").BytesIO(b"\x10\x00" * 1600)
-
-            @staticmethod
-            def poll() -> int:
-                return 0
-
-        class Connection:
-            def __init__(self) -> None:
-                self.sent = []
-
-            def send(self, payload, opcode=None) -> None:
-                self.sent.append((payload, opcode))
-
-        import threading
-        import time
-        recorder, connection = Recorder(), Connection()
-        voice._stop = threading.Event()
-        def stop_after_read(*args):
-            result = original_read(*args)
-            voice._stop.set()
-            return result
-        original_read = recorder.stdout.read
-        recorder.stdout.read = stop_after_read
-        voice._send_audio(recorder, connection, type("WS", (), {"ABNF": type("ABNF", (), {"OPCODE_BINARY": 2})}))
-        self.assertFalse(any(isinstance(payload, bytes) for payload, _ in connection.sent))
+        from queue import Queue
+        voice._session_ready.set()
+        voice.enqueue_audio(b"\x10\x00" * 1600)
+        voice.set_muted(True)
+        self.assertEqual(voice._audio_queue.qsize(), 0)
+        self.assertEqual(voice._audio_pending, bytearray())
         voice.set_muted(False)
         self.assertFalse(voice.muted)
 
-    def test_voice_worker_observes_socket_mute_state_independently(self) -> None:
+    def test_voice_mute_is_applied_locally_without_socket_polling(self) -> None:
         updates = []
         voice = VoiceInput(on_state=updates.append)
-        states = iter(({"muted": True, "available": True, "status": "Muted"},))
-        from unittest.mock import patch
-        import threading
-        voice._stop = threading.Event()
-        def read_state(request, path=None):
-            state = next(states)
-            voice._stop.set()
-            return state
-
-        with patch("voice_input.send_command", side_effect=read_state):
-            voice._stop.clear()
-            voice._watch_microphone_state()
+        voice.set_muted(True, 1)
         self.assertTrue(voice.muted)
         self.assertEqual(updates[-1]["status"], "Muted")
 
@@ -303,26 +271,26 @@ class ConversationWindowTests(unittest.TestCase):
 
         self.assertTrue(requested["pending"])
         self.assertFalse(requested["acknowledged_muted"])
-        controller.set_voice_state({
+        controller._apply_voice_update({
             "muted": True, "available": True, "status": "Muted", "request_generation": 3,
         })
         self.assertTrue(controller.microphone_pending)
         self.assertFalse(controller.microphone_muted)
-        controller.set_voice_state({
+        controller._apply_voice_update({
             "muted": True, "available": True, "status": "Muted", "request_generation": 4,
         })
         self.assertFalse(controller.microphone_pending)
         self.assertTrue(controller.microphone_muted)
-        controller.set_voice_state({
+        controller._apply_voice_update({
             "muted": False, "available": True, "status": "Listening", "request_generation": 4,
         })
         controller.set_microphone_muted(True, 5)
-        controller.set_voice_state({
+        controller._apply_voice_update({
             "muted": False, "available": True, "status": "Listening", "request_generation": 4,
         })
         self.assertTrue(controller.microphone_pending)
         self.assertFalse(controller.microphone_muted)
-        controller.set_voice_state({
+        controller._apply_voice_update({
             "muted": True, "available": True, "status": "Muted", "request_generation": 5,
         })
         self.assertFalse(controller.microphone_pending)

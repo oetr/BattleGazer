@@ -274,16 +274,38 @@ class DesktopController:
                 return {"ok": True, **self.desktop.conversation_event(request)}
             if command == "microphone_state":
                 return {"ok": True, **self.desktop.microphone_state()}
-            if command == "voice_status":
-                return {"ok": True, **self.desktop.set_voice_state(request)}
             if command == "take_typed_messages":
                 return {"ok": True, "messages": self.desktop.take_typed_messages()}
             if command == "set_microphone_muted":
                 return {"ok": True, **self.desktop.set_microphone_muted(
                     request.get("muted"), request.get("request_generation")
                 )}
-            if command == "microphone_ack":
-                self.desktop.microphone_acknowledged()
+            if command == "speech_events":
+                since = request.get("since")
+                if isinstance(since, bool) or not isinstance(since, int) or since < 0:
+                    raise ValueError("since must be a non-negative integer")
+                voice = getattr(self.desktop, "voice", None)
+                if voice is None:
+                    raise RuntimeError("Voice service is unavailable")
+                from dataclasses import asdict
+                with voice._lock:
+                    revision = voice._revision
+                    available = voice._available
+                    events = [asdict(event) for event in voice._events if event.revision > since]
+                return {"ok": True, "revision": revision, "events": events,
+                        "muted": voice.muted, "available": available,
+                        "instance_id": voice.instance_id}
+            if command == "acknowledge_speech":
+                revision = request.get("revision")
+                if isinstance(revision, bool) or not isinstance(revision, int) or revision < 0:
+                    raise ValueError("revision must be a non-negative integer")
+                voice = getattr(self.desktop, "voice", None)
+                if voice is None:
+                    raise RuntimeError("Voice service is unavailable")
+                with voice._lock:
+                    if revision > voice._revision:
+                        raise ValueError("revision exceeds the current speech revision")
+                    voice._events = [event for event in voice._events if event.revision > revision]
                 return {"ok": True}
             if command == "conversation_window":
                 return {"ok": True, **self.desktop.show_conversation_window()}
@@ -306,6 +328,19 @@ class DesktopControlBridge(QObject):
             envelope["response"] = self.controller.dispatch(envelope["request"])
         finally:
             envelope["done"].set()
+
+
+class VoiceUpdateBridge(QObject):
+    update = Signal(object)
+
+    def __init__(self, callback: object) -> None:
+        super().__init__()
+        self.callback = callback
+        self.update.connect(self.dispatch, Qt.ConnectionType.QueuedConnection)
+
+    @Slot(object)
+    def dispatch(self, update: object) -> None:
+        self.callback(update)
 
 
 class TimedScroller(QObject):
@@ -850,6 +885,37 @@ class OverlayApplication:
         )
         self.conversation_window.show()
         self.camera_threads: list[CameraThread] = []
+        self.voice_updates = VoiceUpdateBridge(self._apply_voice_update)
+        self._voice_snapshot: dict[str, object] = {"gaze": None, "mouse": None}
+        self.voice = None
+        self.microphone = None
+        try:
+            from microphone import MicrophoneCapture
+            from voice_input import VoiceInput
+
+            self.voice = VoiceInput(
+                debug=args.voice_debug,
+                endpointing_mode=args.voice_endpointing,
+                on_transcription=self.voice_updates.update.emit,
+                on_state=self.voice_updates.update.emit,
+                snapshot=self._voice_desktop_snapshot,
+            )
+            self.microphone = MicrophoneCapture(os.environ.get("BATTLEGAZER_AUDIO_DEVICE"))
+            self.microphone.audioData.connect(self.voice.enqueue_audio)
+            self.microphone.errorOccurred.connect(self._microphone_error)
+            self.microphone.stateChanged.connect(self._microphone_state_changed)
+            self.microphone.start()
+            self.voice.start()
+        except (ImportError, OSError, RuntimeError, ValueError) as exc:
+            if self.microphone is not None:
+                self.microphone.stop()
+            if self.voice is not None:
+                self.voice.set_microphone_available(False)
+                self.voice.stop()
+            self.microphone_available = False
+            self.microphone_status = "Voice unavailable"
+            self.conversation_window.set_microphone_state(self.current_microphone_state())
+            print(f"Voice input unavailable: {exc}", file=sys.stderr, flush=True)
         self.desktop_controller = DesktopController(self)
         self.control_bridge = DesktopControlBridge(self.desktop_controller)
         self.control_server = DesktopSocketServer(args.socket, self.control_bridge)
@@ -861,6 +927,7 @@ class OverlayApplication:
         self.gaze_filter = OneEuroGazeFilter()
         self.filtered_point: tuple[float, float] | None = None
         self.last_prediction_log = 0.0
+        self._voice_snapshot = self.desktop_state()
         cameras = discover_cameras()
         extra_cameras = sorted(set(cameras) - set(self.camera_ids))
         if extra_cameras:
@@ -889,6 +956,9 @@ class OverlayApplication:
         self.timer = QTimer()
         self.timer.timeout.connect(self.update_prediction)
         self.timer.start(30)
+        self.snapshot_timer = QTimer()
+        self.snapshot_timer.timeout.connect(self._refresh_voice_snapshot)
+        self.snapshot_timer.start(30)
         self.overlay.show()
         self.overlay.raise_()
         self.application.aboutToQuit.connect(self.shutdown)
@@ -923,6 +993,57 @@ class OverlayApplication:
             "pending": self.microphone_pending,
         }
 
+    def _apply_voice_update(self, update: object) -> None:
+        if not isinstance(update, dict):
+            return
+        if "available" in update:
+            generation = update.get("request_generation", self.microphone_request_generation)
+            if isinstance(generation, bool) or not isinstance(generation, int):
+                return
+            self.microphone_available = update.get("available") is True
+            if generation >= self.microphone_request_generation:
+                acknowledged = update.get("acknowledged_muted", update.get("muted"))
+                if isinstance(acknowledged, bool):
+                    self.microphone_muted = acknowledged
+                if generation == self.microphone_request_generation:
+                    self.microphone_pending = self.microphone_muted != self.microphone_requested_muted
+                    if not self.microphone_pending:
+                        self._microphone_requested_muted = self.microphone_muted
+            status = update.get("status")
+            if isinstance(status, str) and status:
+                self.microphone_status = "Muted" if self.microphone_muted else status
+            self.conversation_window.set_microphone_state(self.current_microphone_state())
+            return
+        self.conversation_event({"event": update})
+
+    def _microphone_state_changed(self, state: str) -> None:
+        if state not in ("ActiveState", "IdleState"):
+            return
+        if self.microphone is not None and self.microphone.audio_source is not None:
+            if self.microphone.audio_source.error().name != "NoError":
+                return
+            self.microphone_available = True
+            if self.voice is not None:
+                self.voice.set_microphone_available(True)
+            if self.microphone_status == "Voice unavailable":
+                self.microphone_status = "Connecting to voice service"
+            self.conversation_window.set_microphone_state(self.current_microphone_state())
+
+    def _microphone_error(self, error: str) -> None:
+        self.microphone_available = False
+        self.microphone_status = "Voice error"
+        if self.voice is not None:
+            self.voice.set_microphone_available(False)
+            self.voice.microphone_error(error)
+        self.conversation_window.set_microphone_state(self.current_microphone_state())
+        print(f"Microphone capture error: {error}", file=sys.stderr, flush=True)
+
+    def _voice_desktop_snapshot(self) -> dict[str, object]:
+        return dict(self._voice_snapshot)
+
+    def _refresh_voice_snapshot(self) -> None:
+        self._voice_snapshot = self.desktop_state()
+
     @property
     def microphone_requested_muted(self) -> bool:
         return getattr(self, "_microphone_requested_muted", self.microphone_muted)
@@ -938,6 +1059,9 @@ class OverlayApplication:
             return self.current_microphone_state()
         self.microphone_request_generation = generation
         self._microphone_requested_muted = muted
+        voice = getattr(self, "voice", None)
+        if voice is not None:
+            voice.set_muted(muted, generation)
         self.microphone_pending = self.microphone_muted != muted
         if not self.microphone_pending:
             self.microphone_status = "Muted" if muted else (
@@ -969,39 +1093,6 @@ class OverlayApplication:
         return {"id": item["id"]}
 
     def microphone_state(self) -> dict[str, object]:
-        return self.current_microphone_state()
-
-    def microphone_acknowledged(self) -> None:
-        if not getattr(self, "voice_state_event", None):
-            return
-        self.voice_state_event.set()
-        self.voice_state_event.clear()
-
-    def set_voice_state(self, state: dict[str, object]) -> dict[str, object]:
-        generation = state.get("request_generation", 0)
-        if isinstance(generation, bool) or not isinstance(generation, int):
-            generation = 0
-        self.microphone_available = state.get("available") is True
-        if generation >= self.microphone_request_generation:
-            if isinstance(state.get("muted"), bool):
-                self.microphone_muted = state["muted"]
-            if generation == self.microphone_request_generation:
-                if state.get("acknowledged_muted") is True or state.get("acknowledged_muted") is False:
-                    self.microphone_muted = state["acknowledged_muted"]
-                self.microphone_pending = self.microphone_muted != self.microphone_requested_muted
-                if not self.microphone_pending:
-                    self._microphone_requested_muted = self.microphone_muted
-        status = state.get("status")
-        if isinstance(status, str) and status:
-            if generation >= self.microphone_request_generation:
-                self.microphone_status = status
-            elif not self.microphone_available:
-                self.microphone_status = "Voice error" if status == "Voice error" else "Voice unavailable"
-            elif status not in ("Listening", "Muted"):
-                self.microphone_status = status
-        if self.microphone_muted:
-            self.microphone_status = "Muted"
-        self.conversation_window.set_microphone_state(self.current_microphone_state())
         return self.current_microphone_state()
 
     def show_conversation_window(self) -> dict[str, object]:
@@ -1351,6 +1442,7 @@ class OverlayApplication:
         sample_time = sum(timestamps) / len(timestamps)
         self.filtered_point = self.gaze_filter.filter(point, sample_time)
         self.overlay.set_gaze(self.filtered_point)
+        self._voice_snapshot = self.desktop_state()
         if now - self.last_prediction_log >= 1.0:
             self.last_prediction_log = now
             print(
@@ -1365,10 +1457,15 @@ class OverlayApplication:
             return
         self.shutdown_complete = True
         self.timer.stop()
+        self.snapshot_timer.stop()
         self.timed_scroller.timer.stop()
         self.scroll_output.close()
         self.bridge.stop()
         self.control_server.stop()
+        if self.voice is not None:
+            self.voice.stop()
+        if self.microphone is not None:
+            self.microphone.stop()
         for thread in self.camera_threads:
             thread.stop()
         self.conversation_window.close()
@@ -1380,6 +1477,10 @@ def main() -> None:
     parser.add_argument("--checkpoint", type=Path, default=DEFAULT_CHECKPOINT)
     parser.add_argument("--landmarker", type=Path, default=DEFAULT_LANDMARKER)
     parser.add_argument("--socket", type=Path, default=default_socket_path())
+    parser.add_argument("--voice-debug", action="store_true",
+                        help="show detailed Nemotron, microphone, and transcript diagnostics")
+    parser.add_argument("--voice-endpointing", choices=("client", "server"), default="client",
+                        help="choose client RMS (default) or server endpointing")
     args = parser.parse_args()
     if not args.checkpoint.is_file():
         parser.error(f"CNN checkpoint not found: {args.checkpoint}; run train_gaze_cnn.py first")
