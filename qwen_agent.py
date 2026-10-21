@@ -687,7 +687,8 @@ def parse_codex_events(
 
 def codex_chat(messages: list[dict[str, object]], tools: list[dict[str, object]],
                model: str = CODEX_MODEL,
-               on_usage: Callable[[dict[str, object]], None] | None = None) -> dict[str, object]:
+               on_usage: Callable[[dict[str, object]], None] | None = None,
+               session_id: str | None = None) -> dict[str, object]:
     auth = codex_auth()
     input_items = codex_input(messages)
     image_count = codex_input_image_count(input_items)
@@ -695,6 +696,8 @@ def codex_chat(messages: list[dict[str, object]], tools: list[dict[str, object]]
         "model": model, "input": input_items, "tools": codex_tools(tools),
         "tool_choice": "auto", "stream": True, "store": False,
     }
+    if session_id is not None:
+        body["prompt_cache_key"] = session_id
     headers = {
         "Content-Type": "application/json",
         "Authorization": f"Bearer {auth['access']}",
@@ -702,6 +705,8 @@ def codex_chat(messages: list[dict[str, object]], tools: list[dict[str, object]]
     }
     if auth.get("accountId"):
         headers["ChatGPT-Account-Id"] = str(auth["accountId"])
+    if session_id is not None:
+        headers["session-id"] = session_id
     request = urllib.request.Request(
         CODEX_SERVER_URL, data=json.dumps(body).encode(), headers=headers, method="POST",
     )

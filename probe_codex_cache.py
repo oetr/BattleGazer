@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -35,6 +36,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", default=qwen_agent.CODEX_MODEL)
     args = parser.parse_args()
+    session_id = str(uuid.uuid4())
 
     base = [
         {"role": "system", "content": stable_prompt()},
@@ -55,6 +57,7 @@ def main() -> int:
             usage_events: list[dict[str, object]] = []
             qwen_agent.codex_chat(
                 messages, qwen_agent.TOOLS, args.model, usage_events.append,
+                session_id=session_id,
             )
             usage = usage_events[-1] if usage_events else {}
             results.append((label, qwen_agent.codex_usage_values(usage)))

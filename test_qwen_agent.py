@@ -1264,6 +1264,32 @@ class QwenAgentTests(unittest.TestCase):
         self.assertEqual(qwen_agent.codex_usage_line({}, 4),
                          "[codex] request=4 usage=unavailable")
 
+    def test_codex_session_id_sets_cache_key_and_header_only_when_requested(self) -> None:
+        events = [
+            'data: {"type":"response.completed","response":{"usage":{"input_tokens":10,"output_tokens":1}}}',
+        ]
+
+        class Response:
+            def __enter__(self):
+                return iter(events)
+            def __exit__(self, *args):
+                return None
+
+        def request_body_and_headers(session_id=None):
+            with patch.object(qwen_agent, "codex_auth", return_value={"access": "test"}), \
+                    patch.object(qwen_agent.urllib.request, "urlopen", return_value=Response()) as urlopen:
+                qwen_agent.codex_chat([], [], "test-model", session_id=session_id)
+            request = urlopen.call_args.args[0]
+            return json.loads(request.data), request.headers
+
+        session_id = "stable-session"
+        body, headers = request_body_and_headers(session_id)
+        self.assertEqual(body["prompt_cache_key"], session_id)
+        self.assertEqual(headers["Session-id"], session_id)
+        default_body, default_headers = request_body_and_headers()
+        self.assertNotIn("prompt_cache_key", default_body)
+        self.assertNotIn("Session-id", default_headers)
+
     def test_codex_stream_becomes_battle_gazer_assistant_message(self) -> None:
         events = [
             'data: {"type":"response.output_text.delta","delta":"Checking."}',
