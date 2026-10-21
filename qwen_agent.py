@@ -674,7 +674,8 @@ def token_usage_text(total: dict[str, int]) -> str:
 
 def estimate_tokens(messages: list[dict[str, object]], server_url: str = SERVER_URL,
                     api_key: str | None = None,
-                    tools: list[dict[str, object]] | None = None) -> int:
+                    tools: list[dict[str, object]] | None = None,
+                    timeout: float = 30) -> int:
     def image_tokens(message: dict[str, object]) -> int:
         content = message.get("content")
         if not isinstance(content, list):
@@ -699,9 +700,23 @@ def estimate_tokens(messages: list[dict[str, object]], server_url: str = SERVER_
             data=json.dumps({"content": text}).encode(),
             headers={"Content-Type": "application/json"}, method="POST",
         )
-        with urllib.request.urlopen(request, timeout=30) as response:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             token_count = len(json.loads(response.read())["tokens"])
     return token_count + sum(image_tokens(message) for message in messages)
+
+
+def local_model_name(server_url: str) -> str:
+    models_url = server_url.removesuffix("/v1/chat/completions").removesuffix("/chat/completions") + "/v1/models"
+    try:
+        with urllib.request.urlopen(models_url, timeout=2) as response:
+            models = json.loads(response.read()).get("data", [])
+        if isinstance(models, list) and models and isinstance(models[0], dict):
+            identifier = models[0].get("id")
+            if isinstance(identifier, str) and identifier.strip():
+                return identifier.strip()
+    except (OSError, urllib.error.URLError, TimeoutError, ValueError, KeyError, AttributeError):
+        pass
+    return "Local model"
 
 
 def compact_history(messages: list[dict[str, object]], ask: Callable[..., dict[str, object]],
@@ -949,26 +964,28 @@ def maybe_compact(messages: list[dict[str, object]], server_url: str,
     )
 
 
+def estimate_codex_tokens(messages: list[dict[str, object]],
+                          tools: list[dict[str, object]] | None = None) -> int:
+    normalized = []
+    images = 0
+    for message in messages:
+        content = message.get("content")
+        if isinstance(content, list):
+            images += sum(part.get("type") == "image_url" for part in content)
+            content = " ".join(str(part.get("text", "[image]")) for part in content)
+        normalized.append({key: value for key, value in message.items() if key != "content"} |
+                          {"content": content})
+    text = json.dumps({"messages": normalized, "tools": codex_tools(tools or TOOLS)},
+                      ensure_ascii=False, separators=(",", ":"))
+    return max(1, len(text) // 4) + images * 2048
+
+
 def maybe_compact_codex(messages: list[dict[str, object]], compact_when: int,
                        model: str,
                        on_usage: Callable[[dict[str, object]], None] | None = None) -> bool:
-    def token_count(current: list[dict[str, object]]) -> int:
-        normalized = []
-        images = 0
-        for message in current:
-            content = message.get("content")
-            if isinstance(content, list):
-                images += sum(part.get("type") == "image_url" for part in content)
-                content = " ".join(str(part.get("text", "[image]")) for part in content)
-            normalized.append({key: value for key, value in message.items() if key != "content"} |
-                              {"content": content})
-        text = json.dumps({"messages": normalized, "tools": codex_tools(TOOLS)},
-                          ensure_ascii=False, separators=(",", ":"))
-        return max(1, len(text) // 4) + images * 2048
-
     return compact_history(
         messages, lambda prompt, tools: codex_chat(prompt, tools, model, on_usage),
-        token_count, compact_when,
+        estimate_codex_tokens, compact_when,
     )
 
 
@@ -1505,6 +1522,8 @@ def main() -> None:
     model = args.model or (
         DEEPSEEK_MODEL if deepseek_screenshots else CODEX_MODEL if codex_backend else None
     )
+    provider = {"qwen": "Local", "deepseek": "DeepSeek", "codex": "Codex"}[args.backend]
+    model_name = model or local_model_name(server_url)
     api_key = None
     if deepseek_screenshots:
         try:
@@ -1515,6 +1534,41 @@ def main() -> None:
     send = lambda request: send_command(request, args.socket)
     status = {"user": "", "agent": "ready", "action": ""}
     token_totals = {"context": 0, "input": 0, "cached": 0, "output": 0}
+    context_tokens = 0
+
+    def estimate_retained_context(messages: list[dict[str, object]] | None = None) -> int:
+        retained = history if messages is None else messages
+        if codex_backend:
+            return estimate_codex_tokens(retained)
+        try:
+            return estimate_tokens(retained, server_url, api_key, TOOLS, timeout=2)
+        except (OSError, urllib.error.URLError, TimeoutError, ValueError, KeyError):
+            return context_tokens
+
+    def send_metadata(messages: list[dict[str, object]] | None = None) -> None:
+        nonlocal context_tokens
+        context_tokens = estimate_retained_context(messages)
+        try:
+            send({
+                "command": "conversation_metadata",
+                "provider": provider,
+                "model": model_name,
+                "context_tokens": context_tokens,
+            })
+        except (OSError, RuntimeError, ValueError):
+            pass
+
+    send_metadata()
+
+    def compact_before_ask(current: list[dict[str, object]]) -> None:
+        compacted = maybe_compact_codex(
+            current, args.compact_when, model, record_usage,
+        ) if codex_backend else maybe_compact(
+            current, server_url, args.compact_when, api_key, model, record_usage,
+        )
+        if compacted:
+            retained = current[:-1] if current and current[-1].get("role") == "user" else current
+            send_metadata(retained)
 
     def record_usage(usage: dict[str, object]) -> None:
         update_token_usage(token_totals, usage)
@@ -1616,11 +1670,7 @@ def main() -> None:
                     record_usage,
                 )),
                 desktop=desktop,
-                before_ask=(lambda current: maybe_compact_codex(
-                    current, args.compact_when, model, record_usage,
-                )) if codex_backend else (lambda current: maybe_compact(
-                    current, server_url, args.compact_when, api_key, model, record_usage,
-                )),
+                before_ask=compact_before_ask,
                 on_thinking=lambda message: show_status(agent="thinking", action=message),
                 deepseek_screenshots=deepseek_screenshots,
                 voice=voice,
@@ -1628,13 +1678,16 @@ def main() -> None:
                 on_conversation_event=send_event,
             )
         except RuntimeError as exc:
+            send_metadata()
             print(f"AI> I stopped this request: {exc}")
             show_status(agent="stopped", action="tool-call limit")
             continue
         except (OSError, urllib.error.URLError, TimeoutError, RuntimeError, ValueError, KeyError) as exc:
+            send_metadata()
             print(f"AI error: {exc}", file=sys.stderr)
             show_status(agent="error", action=str(exc)[:72])
             continue
+        send_metadata()
         if answer is None:
             show_status(agent="listening" if voice is not None else "ready", action="")
         else:

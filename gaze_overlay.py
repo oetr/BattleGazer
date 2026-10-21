@@ -272,6 +272,8 @@ class DesktopController:
                 return {"ok": True, **self.desktop.set_status(request)}
             if command == "conversation_event":
                 return {"ok": True, **self.desktop.conversation_event(request)}
+            if command == "conversation_metadata":
+                return {"ok": True, **self.desktop.conversation_metadata(request)}
             if command == "microphone_state":
                 return {"ok": True, **self.desktop.microphone_state()}
             if command == "take_typed_messages":
@@ -881,11 +883,12 @@ class OverlayApplication:
         self._microphone_requested_muted = False
         self.pending_typed_messages: list[str] = []
         self.pending_typed_ids: list[str] = []
+        self.conversation_metadata_state: dict[str, object] = {}
         self.conversation_settings = QSettings("BattleGazer", "Conversation")
         self.conversation_window = create_conversation_window(
             self.conversation_history, self.conversation_settings,
             self.current_microphone_state, self.set_microphone_muted,
-            self.submit_typed_message,
+            self.submit_typed_message, lambda: dict(self.conversation_metadata_state),
         )
         self.conversation_window.show()
         self.camera_threads: list[CameraThread] = []
@@ -1095,6 +1098,22 @@ class OverlayApplication:
         item = self.conversation_history.apply(request.get("event", {}))
         self.conversation_window.publish(item)
         return {"id": item["id"]}
+
+    def conversation_metadata(self, request: dict[str, object]) -> dict[str, object]:
+        provider = request.get("provider")
+        model = request.get("model")
+        context_tokens = request.get("context_tokens")
+        if not isinstance(provider, str) or not provider.strip():
+            raise ValueError("provider must be a non-empty string")
+        if not isinstance(model, str) or not model.strip():
+            raise ValueError("model must be a non-empty string")
+        if isinstance(context_tokens, bool) or not isinstance(context_tokens, int) or context_tokens < 0:
+            raise ValueError("context_tokens must be a non-negative integer")
+        metadata = {"provider": provider.strip(), "model": model.strip(),
+                    "context_tokens": context_tokens}
+        self.conversation_metadata_state = metadata
+        self.conversation_window.set_conversation_metadata(metadata)
+        return {"metadata": metadata}
 
     def microphone_state(self) -> dict[str, object]:
         return self.current_microphone_state()

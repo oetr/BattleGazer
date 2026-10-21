@@ -101,7 +101,8 @@ class ConversationHistory:
 def create_conversation_window(history: ConversationHistory, settings: object,
                                microphone_state: object,
                                set_microphone_muted: object,
-                               submit_message: object) -> object:
+                               submit_message: object,
+                               conversation_metadata: object | None = None) -> object:
     from PySide6.QtCore import QObject, Qt, Signal, Slot
     from PySide6.QtWebChannel import QWebChannel
     from PySide6.QtWebEngineWidgets import QWebEngineView
@@ -115,6 +116,7 @@ def create_conversation_window(history: ConversationHistory, settings: object,
         eventReceived = Signal(str)
         microphoneState = Signal(str)
         agentStatus = Signal(str)
+        conversationMetadata = Signal(str)
         microphoneToggleRequested = Signal(bool, int)
         messageSubmitted = Signal(str)
 
@@ -123,6 +125,7 @@ def create_conversation_window(history: ConversationHistory, settings: object,
             self.ready_for_events = False
             self.pending_events: deque[dict[str, object]] = deque()
             self.agent_status = "ready"
+            self.conversation_metadata = dict(conversation_metadata() if conversation_metadata else {})
 
         @Slot(result=str)
         def getInitialHistory(self) -> str:
@@ -154,6 +157,10 @@ def create_conversation_window(history: ConversationHistory, settings: object,
         @Slot(result=str)
         def getAgentStatus(self) -> str:
             return self.agent_status
+
+        @Slot(result=str)
+        def getConversationMetadata(self) -> str:
+            return json.dumps(self.conversation_metadata, ensure_ascii=False)
 
         @Slot()
         def ready(self) -> None:
@@ -228,6 +235,12 @@ def create_conversation_window(history: ConversationHistory, settings: object,
         def set_agent_status(self, status: str) -> None:
             self.web_bridge.agent_status = status
             self.web_bridge.agentStatus.emit(status)
+
+        def set_conversation_metadata(self, metadata: Mapping[str, object]) -> None:
+            self.web_bridge.conversation_metadata = dict(metadata)
+            self.web_bridge.conversationMetadata.emit(
+                json.dumps(self.web_bridge.conversation_metadata, ensure_ascii=False)
+            )
 
         def closeEvent(self, event: object) -> None:
             settings.setValue("geometry", self.saveGeometry())

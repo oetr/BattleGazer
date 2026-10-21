@@ -1091,6 +1091,52 @@ class QwenAgentTests(unittest.TestCase):
         ))
         self.assertEqual(messages, original)
 
+    def test_codex_token_estimator_counts_tools_and_images(self) -> None:
+        messages = [
+            {"role": "system", "content": "system prompt"},
+            {"role": "user", "content": [
+                {"type": "text", "text": "inspect"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,abc"}},
+            ]},
+        ]
+        definitions = [{"function": {"name": "tool", "description": "desc", "parameters": {}}}]
+        estimate = qwen_agent.estimate_codex_tokens(messages, definitions)
+        normalized = [
+            {"role": "system", "content": "system prompt"},
+            {"role": "user", "content": "inspect [image]"},
+        ]
+        expected_text = json.dumps({"messages": normalized, "tools": qwen_agent.codex_tools(definitions)},
+                                   ensure_ascii=False, separators=(",", ":"))
+        self.assertEqual(estimate, max(1, len(expected_text) // 4) + 2048)
+
+    def test_context_estimate_tracks_retained_history(self) -> None:
+        messages = [{"role": "system", "content": "system prompt"}]
+        initial = qwen_agent.estimate_tokens(messages, api_key="test", tools=qwen_agent.TOOLS)
+        messages.extend([
+            {"role": "user", "content": "A retained request."},
+            {"role": "assistant", "content": "A retained answer."},
+        ])
+        after_turn = qwen_agent.estimate_tokens(messages, api_key="test", tools=qwen_agent.TOOLS)
+        self.assertGreater(after_turn, initial)
+
+    def test_local_model_name_uses_server_model_or_fallback(self) -> None:
+        class Response:
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return None
+            @staticmethod
+            def read():
+                return b'{"data":[{"id":"local-qwen"}]}'
+
+        with patch.object(qwen_agent.urllib.request, "urlopen", return_value=Response()) as open_url:
+            self.assertEqual(qwen_agent.local_model_name(
+                "http://127.0.0.1:9931/v1/chat/completions"), "local-qwen")
+            self.assertEqual(open_url.call_count, 1)
+        with patch.object(qwen_agent.urllib.request, "urlopen", side_effect=OSError):
+            self.assertEqual(qwen_agent.local_model_name(
+                "http://127.0.0.1:9931/v1/chat/completions"), "Local model")
+
     def test_backend_compaction_paths_preserve_system_message_and_tools(self) -> None:
         for backend in ("chat", "codex"):
             with self.subTest(backend=backend):

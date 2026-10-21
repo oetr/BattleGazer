@@ -232,7 +232,7 @@ class ConversationWindowTests(unittest.TestCase):
             }),
             lambda text: None,
         )
-        window.resize(740, 520)
+        window.resize(500, 520)
         window.show()
         app.processEvents()
         self.assertTrue(window.isVisible())
@@ -242,11 +242,33 @@ class ConversationWindowTests(unittest.TestCase):
         app.processEvents()
         self.assertTrue(window.isVisible())
         self.assertIn("textContent", __import__("conversation_window").HTML)
-        self.assertNotIn("innerHTML", __import__("conversation_window").HTML)
         self.assertIn("var QWebChannel", __import__("conversation_window").HTML)
         window.close()
         app.processEvents()
         self.assertFalse(app.quitOnLastWindowClosed())
+
+    def test_conversation_metadata_is_validated_and_forwarded(self) -> None:
+        from gaze_overlay import OverlayApplication
+
+        class Window:
+            def __init__(self):
+                self.metadata = []
+
+            def set_conversation_metadata(self, metadata):
+                self.metadata.append(dict(metadata))
+
+        controller = object.__new__(OverlayApplication)
+        controller.conversation_window = Window()
+        controller.conversation_metadata_state = {}
+        response = controller.conversation_metadata({
+            "provider": " Local ", "model": " Test Model ", "context_tokens": 1234,
+        })
+        expected = {"provider": "Local", "model": "Test Model", "context_tokens": 1234}
+        self.assertEqual(response, {"metadata": expected})
+        self.assertEqual(controller.conversation_metadata_state, expected)
+        self.assertEqual(controller.conversation_window.metadata, [expected])
+        with self.assertRaises(ValueError):
+            controller.conversation_metadata({"provider": "Local", "model": "x", "context_tokens": True})
 
     def test_requested_mute_generation_ignores_delayed_voice_ack(self) -> None:
         from gaze_overlay import OverlayApplication
@@ -307,7 +329,11 @@ class ConversationWindowTests(unittest.TestCase):
 
         app = QApplication.instance() or QApplication([])
         history = ConversationHistory()
-        history.apply({"type": "message", "id": "initial", "role": "assistant", "text": "Initial <safe>"})
+        history.apply({"type": "message", "id": "initial", "role": "assistant", "text": (
+            "## Initial heading\n\n**Bold** and *italic*.\n\n1. First item\n2. Second item\n\n"
+            "| Col | Val |\n| --- | --- |\n| A | B |\n\n```python\nprint(1)\n```\n\n"
+            "> Quote\n\n[Link](https://example.com) and `code`"
+        )})
         microphone = {"muted": False, "available": False, "status": "Connecting to voice service"}
         microphone_requests = []
         submitted = []
@@ -322,6 +348,7 @@ class ConversationWindowTests(unittest.TestCase):
                 }
             ),
             submitted.append,
+            lambda: {"provider": "Local", "model": "Test Model", "context_tokens": 1840},
         )
         window.publish({"type": "message", "id": "early", "role": "assistant", "text": "Worker started early"})
         microphone.update(available=True, status="Listening")
@@ -352,9 +379,44 @@ class ConversationWindowTests(unittest.TestCase):
 
         javascript(
             "JSON.stringify({channel: typeof QWebChannel, content: document.getElementById('stream')?.innerText || ''})",
-            lambda value: isinstance(value, str) and "Initial <safe>" in value
+            lambda value: isinstance(value, str) and "Initial heading" in value
+            and "Bold" in value and "First item" in value and "Quote" in value
             and "Worker started early" in value and '"channel":"function"' in value,
         )
+        javascript(
+            "JSON.stringify({heading: !!document.querySelector('#stream h2'), "
+            "bold: !!document.querySelector('#stream strong'), "
+            "ordered: !!document.querySelector('#stream ol'), "
+            "table: !!document.querySelector('#stream table'), "
+            "code: !!document.querySelector('#stream pre code'), "
+            "quote: !!document.querySelector('#stream blockquote'), "
+            "link: !!document.querySelector('#stream a')})",
+            lambda value: isinstance(value, str) and json.loads(value) == {
+                "heading": True, "bold": True, "ordered": True, "table": True,
+                "code": True, "quote": True, "link": True,
+            },
+        )
+        window.publish({"type": "message", "id": "unsafe-markdown", "role": "assistant",
+                        "text": '<img src=x onerror="window.__assistantXss = true">'})
+        javascript(
+            "JSON.stringify({handler: document.querySelector('[data-id=\\\"unsafe-markdown\\\"] img')?.getAttribute('onerror') || null, "
+            "executed: window.__assistantXss === true})",
+            lambda value: isinstance(value, str) and json.loads(value) == {
+                "handler": None, "executed": False,
+            },
+        )
+        javascript(
+            "JSON.stringify({provider: document.getElementById('metadata-provider').textContent, "
+            "model: document.getElementById('metadata-model').textContent, "
+            "context: document.getElementById('metadata-context').textContent})",
+            lambda value: isinstance(value, str) and json.loads(value) == {
+                "provider": "Local", "model": "Test Model", "context": "≈1.8k tokens",
+            },
+        )
+        window.set_conversation_metadata({"provider": "DeepSeek", "model": "deepseek-flash",
+                                          "context_tokens": 24100})
+        javascript("document.getElementById('metadata-context').textContent",
+                   lambda value: value == "≈24.1k tokens")
         javascript("document.getElementById('voice-label').textContent",
                    lambda value: value == "Listening")
         window.set_microphone_state({"muted": False, "available": False, "status": "Voice error"})
@@ -375,13 +437,54 @@ class ConversationWindowTests(unittest.TestCase):
             "document.getElementById('stream').innerText",
             lambda value: isinstance(value, str) and "Socket update" in value,
         )
+        window.publish({"type": "message", "id": "short-user", "role": "user", "text": "Hi"})
+        window.publish({"type": "message", "id": "long-user", "role": "user",
+                        "text": "Long user message " * 18})
+        javascript(
+            "JSON.stringify((() => {const feed=document.getElementById('feed').getBoundingClientRect(); "
+            "const short=document.querySelector('[data-id=\\\"short-user\\\"] .bubble').getBoundingClientRect(); "
+            "const long=document.querySelector('[data-id=\\\"long-user\\\"] .bubble').getBoundingClientRect(); "
+            "return {shortWidth:short.width,longWidth:long.width,feedWidth:feed.width,shortRight:short.right,longRight:long.right,feedRight:feed.right};})())",
+            lambda value: isinstance(value, str) and (lambda r: (
+                0 < r['shortWidth'] < r['feedWidth'] * 0.35
+                and r['longWidth'] <= r['feedWidth'] * 0.7
+                and abs(r['shortRight'] - r['longRight']) < 1
+                and r['shortRight'] < r['feedRight']
+            ))(json.loads(value)),
+        )
+        window.resize(920, 760)
+        app.processEvents()
+        javascript(
+            "JSON.stringify((() => {const feed=document.getElementById('feed').getBoundingClientRect(); "
+            "const short=document.querySelector('[data-id=\\\"short-user\\\"] .bubble').getBoundingClientRect(); "
+            "const long=document.querySelector('[data-id=\\\"long-user\\\"] .bubble').getBoundingClientRect(); "
+            "return {shortWidth:short.width,longWidth:long.width,feedWidth:feed.width,shortRight:short.right,longRight:long.right};})())",
+            lambda value: isinstance(value, str) and (lambda r: (
+                0 < r['shortWidth'] < r['feedWidth'] * 0.35
+                and r['longWidth'] <= r['feedWidth'] * 0.7
+                and abs(r['shortRight'] - r['longRight']) < 1
+            ))(json.loads(value)),
+        )
+        window.resize(500, 520)
+        app.processEvents()
+        window.publish({"type": "tool", "id": "gaze-icon", "name": "screenshot_gaze",
+                        "description": "hidden coordinates", "status": "completed"})
+        window.publish({"type": "tool", "id": "pointer-icon", "name": "screenshot_pointer",
+                        "description": "hidden coordinates", "status": "completed"})
+        window.publish({"type": "tool", "id": "monitor-icon", "name": "screenshot_monitor",
+                        "description": "hidden coordinates", "status": "completed"})
+        javascript(
+            "JSON.stringify(['gaze-icon','pointer-icon','monitor-icon'].map(id => "
+            "document.querySelector(`[data-id=\\\"${id}\\\"] svg`).innerHTML))",
+            lambda value: isinstance(value, str) and len(set(json.loads(value))) == 3,
+        )
         for status, text in (("draft", "Open"), ("draft", "Open the"),
                              ("final", "Open the app"), ("sent", "Open the app")):
             window.publish({"type": "speech", "id": "speech-one", "status": status, "text": text})
         javascript("document.querySelectorAll('[data-id=\"speech-one\"]').length",
                    lambda value: value == 1)
         javascript("document.querySelector('[data-id=\"speech-one\"] .bubble').innerText",
-                   lambda value: value == "Open the appsent")
+                   lambda value: value == "Open the app\nsent")
         javascript("document.querySelector('[data-id=\"speech-one\"]').className",
                    lambda value: value == "entry user")
         window.publish({"type": "message", "id": "agent-check", "role": "assistant", "text": "Reply"})
@@ -432,11 +535,14 @@ class ConversationWindowTests(unittest.TestCase):
         javascript("document.getElementById('agent-status').textContent",
                    lambda value: value == "Ready")
         window.view.page().runJavaScript(
-            "document.getElementById('message-input').value='hello from JS';"
-            "document.getElementById('composer').requestSubmit()"
+            "const input=document.getElementById('message-input');"
+            "input.value='first line\\nsecond line';"
+            "input.dispatchEvent(new Event('input'));"
+            "input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));"
         )
-        javascript("document.readyState", lambda value: value == "complete")
-        self.assertEqual(submitted, ["hello from JS"])
+        javascript("document.getElementById('message-input').value",
+                   lambda value: value == "")
+        self.assertEqual(submitted, ["first line\nsecond line"])
         window.close()
         app.processEvents()
 
