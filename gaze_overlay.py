@@ -418,24 +418,28 @@ class DesktopSocketServer:
                 continue
             except OSError:
                 break
-            with connection, connection.makefile("rwb") as stream:
-                while not self.stopping.is_set():
-                    line = stream.readline(MAX_CONTROL_LINE + 1)
-                    if not line:
-                        break
-                    try:
-                        if len(line) > MAX_CONTROL_LINE or not line.endswith(b"\n"):
-                            raise ValueError("Request line is too long")
-                        request = json.loads(line)
-                        envelope: dict[str, object] = {"request": request, "done": Event()}
-                        self.bridge.request.emit(envelope)
-                        if not envelope["done"].wait(30):
-                            raise TimeoutError("Desktop request timed out")
-                        response = envelope["response"]
-                    except Exception as exc:
-                        response = {"ok": False, "error": str(exc)}
-                    stream.write(json.dumps(response, separators=(",", ":")).encode() + b"\n")
-                    stream.flush()
+            try:
+                with connection, connection.makefile("rwb") as stream:
+                    while not self.stopping.is_set():
+                        line = stream.readline(MAX_CONTROL_LINE + 1)
+                        if not line:
+                            break
+                        try:
+                            if len(line) > MAX_CONTROL_LINE or not line.endswith(b"\n"):
+                                raise ValueError("Request line is too long")
+                            request = json.loads(line)
+                            envelope: dict[str, object] = {"request": request, "done": Event()}
+                            self.bridge.request.emit(envelope)
+                            if not envelope["done"].wait(30):
+                                raise TimeoutError("Desktop request timed out")
+                            response = envelope["response"]
+                        except Exception as exc:
+                            response = {"ok": False, "error": str(exc)}
+                        stream.write(json.dumps(response, separators=(",", ":")).encode() + b"\n")
+                        stream.flush()
+            except OSError:
+                # A client can disappear while a request is being handled or answered.
+                continue
 
     def stop(self) -> None:
         self.stopping.set()

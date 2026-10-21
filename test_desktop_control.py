@@ -3,16 +3,64 @@ from __future__ import annotations
 import sys
 import types
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from gaze_overlay import (
-    DesktopController, OverlayApplication, overlay_local_rect, paint_annotation,
+    DesktopController, DesktopSocketServer, OverlayApplication, overlay_local_rect, paint_annotation,
     global_to_monitor_local, monitor_local_to_global, screenshot_crop, screenshot_image,
 )
 from voice_input import SpeechEvent, VoiceInput
 
 
 class DesktopControlTests(unittest.TestCase):
+    def test_server_survives_client_disconnect_during_response(self) -> None:
+        class Stream:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                pass
+
+            def readline(self, size: int) -> bytes:
+                return b'{"command":"state"}\\n'
+
+            def write(self, data: bytes) -> int:
+                raise BrokenPipeError("client disconnected")
+
+            def flush(self) -> None:
+                pass
+
+        class Connection:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                pass
+
+            def makefile(self, mode: str) -> Stream:
+                return Stream()
+
+        class Listener:
+            accepts = 0
+
+            def accept(self):
+                self.accepts += 1
+                if self.accepts == 1:
+                    return Connection(), None
+                raise OSError("stop accepting")
+
+        class Signal:
+            def emit(self, envelope: dict[str, object]) -> None:
+                envelope["response"] = {"ok": True}
+                envelope["done"].set()
+
+        listener = Listener()
+        server = DesktopSocketServer(Path("unused"), types.SimpleNamespace(request=Signal()))
+        server.server = listener
+        server.serve()
+        self.assertEqual(listener.accepts, 2)
+
     def test_speech_event_dispatch_preserves_metadata_and_acknowledges(self) -> None:
         voice = VoiceInput()
         event = SpeechEvent(1, "open that", {"monitor": 1, "x": 4, "y": 6},
