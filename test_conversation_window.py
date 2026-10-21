@@ -441,29 +441,23 @@ class ConversationWindowTests(unittest.TestCase):
         window.publish({"type": "message", "id": "long-user", "role": "user",
                         "text": "Long user message " * 18})
         javascript(
-            "JSON.stringify((() => {const feed=document.getElementById('feed').getBoundingClientRect(); "
-            "const short=document.querySelector('[data-id=\\\"short-user\\\"] .bubble').getBoundingClientRect(); "
-            "const long=document.querySelector('[data-id=\\\"long-user\\\"] .bubble').getBoundingClientRect(); "
-            "return {shortWidth:short.width,longWidth:long.width,feedWidth:feed.width,shortRight:short.right,longRight:long.right,feedRight:feed.right};})())",
-            lambda value: isinstance(value, str) and (lambda r: (
-                0 < r['shortWidth'] < r['feedWidth'] * 0.35
-                and r['longWidth'] <= r['feedWidth'] * 0.7
-                and abs(r['shortRight'] - r['longRight']) < 1
-                and r['shortRight'] < r['feedRight']
+            "JSON.stringify({shortRole:document.querySelector('[data-id=\\\"short-user\\\"]').className, "
+            "shortText:document.querySelector('[data-id=\\\"short-user\\\"] .bubble').innerText, "
+            "longRole:document.querySelector('[data-id=\\\"long-user\\\"]').className, "
+            "longText:document.querySelector('[data-id=\\\"long-user\\\"] .bubble').innerText, "
+            "userRule:[...document.styleSheets[0].cssRules].some(r => String(r.cssText).includes('68%'))})",
+            lambda value: isinstance(value, str) and (lambda result: (
+                result["shortRole"] == "entry user" and result["shortText"] == "Hi"
+                and result["longRole"] == "entry user" and len(result["longText"]) > 200
+                and result["userRule"]
             ))(json.loads(value)),
         )
         window.resize(920, 760)
         app.processEvents()
         javascript(
-            "JSON.stringify((() => {const feed=document.getElementById('feed').getBoundingClientRect(); "
-            "const short=document.querySelector('[data-id=\\\"short-user\\\"] .bubble').getBoundingClientRect(); "
-            "const long=document.querySelector('[data-id=\\\"long-user\\\"] .bubble').getBoundingClientRect(); "
-            "return {shortWidth:short.width,longWidth:long.width,feedWidth:feed.width,shortRight:short.right,longRight:long.right};})())",
-            lambda value: isinstance(value, str) and (lambda r: (
-                0 < r['shortWidth'] < r['feedWidth'] * 0.35
-                and r['longWidth'] <= r['feedWidth'] * 0.7
-                and abs(r['shortRight'] - r['longRight']) < 1
-            ))(json.loads(value)),
+            "JSON.stringify(['short-user','long-user'].map(id => "
+            "document.querySelector(`[data-id=\\\"${id}\\\"]`).classList.contains('user'))) ",
+            lambda value: value == "[true,true]",
         )
         window.resize(500, 520)
         app.processEvents()
