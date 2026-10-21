@@ -323,6 +323,128 @@ class VoiceInputTests(unittest.TestCase):
         self.assertEqual(updates[-1]["text"], "new utterance")
         self.assertEqual([event.text for event in voice.events_since(0)], ["new utterance"])
 
+    def test_late_final_after_quick_mute_unmute_is_received_once(self) -> None:
+        class FakeWebSocket:
+            class WebSocketTimeoutException(Exception):
+                pass
+
+            class ABNF:
+                OPCODE_BINARY = 2
+
+            WebSocket = None
+
+            def __init__(self, **kwargs):
+                self.events = iter((
+                    {"type": "session.created", "session": {"id": "old-session"}},
+                    {"type": "session.updated"},
+                    {"type": "conversation.item.input_audio_transcription.completed",
+                     "item_id": "late-item", "transcript": "Open Firefox"},
+                    {"type": "conversation.item.input_audio_transcription.completed",
+                     "item_id": "late-item", "transcript": "Open Firefox"},
+                ))
+
+            def connect(self, url, timeout):
+                return None
+
+            def settimeout(self, timeout):
+                return None
+
+            def recv(self):
+                try:
+                    event = next(self.events)
+                    if event.get("type") == "conversation.item.input_audio_transcription.completed":
+                        if voice._audio_generation == -1:
+                            voice._audio_generation = voice._generation
+                            voice.set_muted(True, 1)
+                            voice.set_muted(False, 2)
+                    return json.dumps(event)
+                except StopIteration:
+                    voice._stop.set()
+                    return None
+
+            def send(self, payload, opcode=None):
+                return None
+
+            def close(self):
+                return None
+
+        FakeWebSocket.WebSocket = FakeWebSocket
+        voice = VoiceInput()
+        with patch.dict("sys.modules", {"websocket": FakeWebSocket}), \
+                patch.object(voice, "_snapshot", return_value=(None, None)), \
+                patch.object(voice, "_send_audio"):
+            voice._listen_session()
+
+        events = voice.events_since(0)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0].text, "Open Firefox")
+
+    def test_failed_reconnect_preserves_paused_and_continuation_speech(self) -> None:
+        updates = []
+        voice = VoiceInput()
+
+        def pause_after_draft(event):
+            updates.append(dict(event))
+            if event.get("status") == "draft":
+                voice.set_muted(True, 1)
+
+        voice, _, _ = self.run_websocket_events([
+            {"type": "conversation.item.input_audio_transcription.delta",
+             "item_id": "original-item", "delta": "Please open the",
+             "transcript": "Please open the"},
+        ], voice=voice, on_transcription=pause_after_draft)
+        draft_id = updates[0]["id"]
+        voice._stop.clear()
+        voice.set_muted(False, 2)
+
+        class FailedWebSocket:
+            WebSocket = None
+
+            def __init__(self, **kwargs):
+                pass
+
+            def connect(self, url, timeout):
+                raise ConnectionError("temporary connection failure")
+
+            def close(self):
+                return None
+
+        FailedWebSocket.WebSocket = FailedWebSocket
+        with patch.dict("sys.modules", {"websocket": FailedWebSocket}), \
+                patch.object(voice, "_send_audio"):
+            voice._listen_session()
+
+        self.assertEqual(voice._paused_fragment, (draft_id, "Please open the"))
+        self.assertFalse(any(event["status"] == "clear" for event in updates))
+
+        voice._stop.clear()
+        voice, _, _ = self.run_websocket_events([
+            {"type": "conversation.item.input_audio_transcription.delta",
+             "item_id": "continuation-1", "delta": "browser and",
+             "transcript": "browser and"},
+            {"type": "error", "error": {"message": "transient disconnect"}},
+        ], voice=voice, on_transcription=updates.append)
+
+        self.assertEqual(
+            voice._paused_fragment, (draft_id, "Please open the browser and"),
+        )
+        self.assertFalse(any(event["status"] == "clear" for event in updates))
+
+        voice._stop.clear()
+        voice, _, _ = self.run_websocket_events([
+            {"type": "conversation.item.input_audio_transcription.delta",
+             "item_id": "continuation-2", "delta": "search", "transcript": "search"},
+            {"type": "conversation.item.input_audio_transcription.completed",
+             "item_id": "continuation-2", "transcript": "search"},
+        ], voice=voice, on_transcription=updates.append)
+
+        events = voice.events_since(0)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0].text, "Please open the browser and search")
+        self.assertEqual(events[0].event_id, draft_id)
+        self.assertEqual((updates[-1]["status"], updates[-1]["id"], updates[-1]["text"]),
+                         ("final", draft_id, "Please open the browser and search"))
+
     def test_pause_resume_joins_late_final_and_new_session_continuation_once(self) -> None:
         voice = VoiceInput()
         voice._generation = 0

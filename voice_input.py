@@ -253,22 +253,46 @@ class VoiceInput:
             available=self._available,
         )
 
-    def _clear_transcription_drafts(self) -> None:
+    def _clear_transcription_drafts(self, *, preserve_paused: bool = False) -> None:
         with self._lock:
             drafts = list(self._transcription_drafts.items())
+            if preserve_paused and self._paused_fragment is not None:
+                if self._paused_continuation_item_id is not None:
+                    continuation = self._transcription_drafts.get(
+                        self._paused_continuation_item_id
+                    )
+                    if (continuation is not None
+                            and continuation[0] == self._paused_fragment[0]
+                            and continuation[1].strip()):
+                        self._paused_fragment = (
+                            self._paused_fragment[0], continuation[1],
+                        )
+                preserved_draft_id = self._paused_fragment[0]
+                drafts_to_clear = [
+                    draft for draft in drafts if draft[1][0] != preserved_draft_id
+                ]
+                self._paused_had_draft = True
+                self._paused_base_text = self._paused_fragment[1]
+                self._paused_source_text = ""
+                self._paused_source_base_text = self._paused_base_text
+                self._paused_source_item_id = None
+                self._paused_source_generation = None
+                self._paused_continuation_item_id = None
+            else:
+                drafts_to_clear = drafts
+                self._paused_fragment = None
+                self._paused_had_draft = False
+                self._paused_base_text = ""
+                self._paused_source_text = ""
+                self._paused_source_base_text = ""
+                self._paused_source_item_id = None
+                self._paused_source_generation = None
+                self._paused_continuation_item_id = None
             self._transcription_drafts.clear()
             self._legacy_transcription_id = None
             self._audio_generation = -1
-            self._paused_fragment = None
-            self._paused_had_draft = False
-            self._paused_base_text = ""
-            self._paused_source_text = ""
-            self._paused_source_base_text = ""
-            self._paused_source_item_id = None
-            self._paused_source_generation = None
-            self._paused_continuation_item_id = None
             self._discarded_transcription_ids.update(item_id for item_id, _ in drafts)
-        for _, (draft_id, _) in drafts:
+        for _, (draft_id, _) in drafts_to_clear:
             self._notify_transcription({"type": "speech", "id": draft_id, "status": "clear", "text": ""})
 
     def _notify_state(self, status: str | None = None, available: bool | None = None) -> None:
@@ -419,7 +443,7 @@ class VoiceInput:
                   transcription_key: str | None = None,
                   clear_paused: bool = False) -> bool:
         with self._lock:
-            paused_session = (allow_paused and self._muted.is_set()
+            paused_session = (allow_paused and generation is not None
                               and generation == self._paused_source_generation)
             if ((self._muted.is_set() and not paused_session)
                     or (generation is not None and generation != self._generation and not paused_session)):
@@ -432,7 +456,7 @@ class VoiceInput:
         self._log(f"final transcript: {text!r}")
         gaze, pointer = self._snapshot()
         with self._speech_condition:
-            paused_session = (allow_paused and self._muted.is_set()
+            paused_session = (allow_paused and generation is not None
                               and generation == self._paused_source_generation)
             if ((self._muted.is_set() and not paused_session)
                     or (generation is not None and generation != self._generation and not paused_session)):
@@ -838,7 +862,11 @@ class VoiceInput:
                     self._paused_source_generation = None
                     self._paused_source_item_id = None
             if same_session and not self._muted.is_set():
-                self._clear_transcription_drafts()
+                preserve_paused = not (
+                    self._stop.is_set() or self._microphone_failed.is_set()
+                    or self._capture_failed.is_set()
+                )
+                self._clear_transcription_drafts(preserve_paused=preserve_paused)
             if self._muted.is_set():
                 failure_status = "Muted"
                 self._notify_state("Muted", available=False)
