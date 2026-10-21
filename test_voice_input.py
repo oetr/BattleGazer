@@ -15,7 +15,8 @@ from voice_input import VOICE_SILENCE_BYTES, VoiceInput
 
 
 class VoiceInputTests(unittest.TestCase):
-    def run_websocket_events(self, events, endpointing_mode="client"):
+    def run_websocket_events(self, events, endpointing_mode="client", voice=None,
+                             on_transcription=None):
         class FakeWebSocket:
             class WebSocketTimeoutException(Exception):
                 pass
@@ -59,7 +60,11 @@ class VoiceInputTests(unittest.TestCase):
 
         FakeWebSocket.WebSocket = FakeWebSocket
         updates = []
-        voice = VoiceInput(on_transcription=updates.append, endpointing_mode=endpointing_mode)
+        callback = on_transcription or updates.append
+        if voice is None:
+            voice = VoiceInput(on_transcription=callback, endpointing_mode=endpointing_mode)
+        else:
+            voice._transcription_callback = callback
         with patch.dict("sys.modules", {"websocket": FakeWebSocket}), patch.object(
             voice, "_snapshot", return_value=(None, None)
         ), patch.object(voice, "_send_audio"):
@@ -313,9 +318,77 @@ class VoiceInputTests(unittest.TestCase):
         voice._finalize("old utterance", generation=0)
         voice._finalize("new utterance", generation=voice._generation)
 
-        self.assertEqual([event["status"] for event in updates], ["clear", "final"])
+        self.assertEqual([event["status"] for event in updates], ["final"])
+        self.assertEqual(voice._paused_fragment, ("voice-draft-1", "unfinished"))
         self.assertEqual(updates[-1]["text"], "new utterance")
         self.assertEqual([event.text for event in voice.events_since(0)], ["new utterance"])
+
+    def test_pause_resume_joins_late_final_and_new_session_continuation_once(self) -> None:
+        voice = VoiceInput()
+        voice._generation = 0
+        voice._audio_generation = 0
+        first_updates = []
+
+        def mute_after_draft(event):
+            first_updates.append(dict(event))
+            if event.get("status") == "draft":
+                voice.set_muted(True, 1)
+
+        voice, _, _ = self.run_websocket_events([
+            {"type": "conversation.item.input_audio_transcription.delta",
+             "item_id": "interrupted", "delta": "Open the", "transcript": "Open the"},
+            {"type": "conversation.item.input_audio_transcription.completed",
+             "item_id": "interrupted", "transcript": "Open the browser"},
+        ], voice=voice, on_transcription=mute_after_draft)
+
+        self.assertEqual(voice._paused_fragment, ("voice-draft-1", "Open the browser"))
+        self.assertEqual([event["status"] for event in first_updates], ["draft", "draft"])
+        self.assertFalse(voice.events_since(0))
+        self.assertEqual(voice.wait_for_events_since(0, 0), ("muted", []))
+
+        voice.set_muted(False, 2)
+        voice._stop.clear()
+        resumed_updates = []
+
+        def mute_again(event):
+            resumed_updates.append(dict(event))
+            if event.get("status") == "draft":
+                voice.set_muted(True, 3)
+
+        voice, _, _ = self.run_websocket_events([
+            {"type": "conversation.item.input_audio_transcription.delta",
+             "item_id": "continued", "delta": "and search", "transcript": "and search"},
+            {"type": "conversation.item.input_audio_transcription.completed",
+             "item_id": "continued", "transcript": "and search docs"},
+        ], voice=voice, on_transcription=mute_again)
+
+        self.assertEqual(voice._paused_fragment,
+                         ("voice-draft-1", "Open the browser and search docs"))
+        self.assertFalse(voice.events_since(0))
+        voice.set_muted(False, 4)
+        voice._stop.clear()
+        voice, final_updates, _ = self.run_websocket_events([
+            {"type": "conversation.item.input_audio_transcription.delta",
+             "item_id": "continued-again", "delta": "for Python docs",
+             "transcript": "for Python docs"},
+            {"type": "conversation.item.input_audio_transcription.completed",
+             "item_id": "continued-again", "transcript": "for Python docs"},
+        ], voice=voice)
+
+        events = voice.events_since(0)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0].text,
+                         "Open the browser and search docs for Python docs")
+        self.assertEqual(events[0].event_id, "voice-draft-1")
+        self.assertEqual([event["status"] for event in resumed_updates], ["draft", "draft"])
+        self.assertEqual([event["id"] for event in resumed_updates], ["voice-draft-1"] * 2)
+        self.assertEqual([event["status"] for event in final_updates], ["draft", "final"])
+        self.assertEqual([event["id"] for event in final_updates], ["voice-draft-1"] * 2)
+        self.assertIsNone(events[0].start_ms)
+        self.assertIsNone(events[0].end_ms)
+        self.assertIsNone(events[0].silence_before_ms)
+        self.assertEqual([event["id"] for event in resumed_updates], ["voice-draft-1"] * 2)
+        self.assertIsNone(voice._paused_fragment)
 
     def test_mute_discards_queued_and_partial_audio_without_socket_io(self) -> None:
         voice = VoiceInput()

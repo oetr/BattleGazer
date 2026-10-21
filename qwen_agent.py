@@ -126,9 +126,13 @@ class RemoteVoice:
                 return "speech", events
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                if not self._available or not self._service_available:
+                if not self._available:
                     return "unavailable", []
-                return ("muted" if self.muted else "timeout"), []
+                if self.muted:
+                    return "muted", []
+                if not self._service_available:
+                    return "unavailable", []
+                return "timeout", []
             time.sleep(min(0.1, remaining))
 
     def acknowledge(self, revision: int) -> None:

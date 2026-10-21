@@ -372,9 +372,10 @@ SCRIPT = r'''
     const rawStatus = typeof state.status === "string" ? state.status : "";
     const failed = rawStatus === "Voice error";
     const label = failed ? "Voice error"
+      : acknowledgedMuted ? "Muted"
       : rawStatus === "Connecting to voice service" || rawStatus === "Voice starting" ? "Starting…"
       : !available ? "Voice unavailable"
-      : acknowledgedMuted ? "Muted" : "Listening";
+      : "Listening";
     dot.className = `dot${available && !acknowledgedMuted ? " active" : ""}${failed ? " error" : ""}`;
     setText(document.getElementById("voice-label"), pending
       ? (requestedMuted ? "Muting…" : "Unmuting…") : label);

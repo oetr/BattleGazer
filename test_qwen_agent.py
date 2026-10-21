@@ -85,6 +85,64 @@ class QwenAgentTests(unittest.TestCase):
             self.assertEqual(events[0].event_id, "draft-7")
             self.assertEqual(requests[-1], {"command": "acknowledge_speech", "revision": 5})
 
+    def test_remote_voice_withholds_finalized_speech_while_muted_without_acknowledging(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            socket = Path(directory) / "desktop.sock"
+            withheld = {"revision": 5, "text": "Open Firefox", "event_id": "draft-1"}
+            responses = iter((
+                {"ok": True, "revision": 4, "muted": False, "available": True,
+                 "instance_id": "qt", "events": []},
+                {"ok": True, "revision": 5, "muted": True, "available": False,
+                 "instance_id": "qt", "events": [withheld]},
+                {"ok": True, "revision": 5, "muted": True, "available": False,
+                 "instance_id": "qt", "events": [withheld]},
+                {"ok": True, "revision": 5, "muted": False, "available": True,
+                 "instance_id": "qt", "events": [withheld]},
+                {"ok": True, "revision": 5, "muted": False, "available": True,
+                 "instance_id": "qt", "events": []},
+                {"ok": True},
+            ))
+            requests = []
+
+            def send(request, path=None, timeout=30):
+                requests.append(request)
+                return next(responses)
+
+            with patch.object(qwen_agent, "send_command", side_effect=send):
+                voice = RemoteVoice(socket)
+                cursor = voice.revision
+                self.assertEqual(voice.events_since(cursor), [])
+                self.assertEqual(voice.wait_for_events_since(cursor, 0), ("muted", []))
+                events = voice.events_since(cursor)
+                self.assertEqual([event.text for event in events], ["Open Firefox"])
+                voice.acknowledge(events[-1].revision)
+                self.assertEqual(voice.events_since(events[-1].revision), [])
+
+            self.assertEqual(
+                [request["command"] for request in requests],
+                ["speech_events", "speech_events", "speech_events", "speech_events",
+                 "acknowledge_speech", "speech_events"],
+            )
+
+    def test_remote_voice_mute_status_precedes_unavailable_asr_but_not_unreachable_ipc(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            socket = Path(directory) / "desktop.sock"
+
+            def muted_send(request, path=None, timeout=30):
+                return {"ok": True, "revision": 0, "muted": True,
+                        "available": False, "instance_id": "qt", "events": []}
+
+            with patch.object(qwen_agent, "send_command", side_effect=muted_send):
+                voice = RemoteVoice(socket)
+                self.assertEqual(voice.wait_for_events_since(0, 0), ("muted", []))
+
+            def unreachable(request, path=None, timeout=30):
+                raise OSError("Qt IPC unavailable")
+
+            with patch.object(qwen_agent, "send_command", side_effect=unreachable):
+                voice = RemoteVoice(socket)
+                self.assertEqual(voice.wait_for_events_since(0, 0), ("unavailable", []))
+
     @staticmethod
     def _context_size(messages):
         return sum(len(json.dumps(message, ensure_ascii=False)) for message in messages)
@@ -584,6 +642,37 @@ class QwenAgentTests(unittest.TestCase):
                              for event in ui_events))
         self.assertFalse(any(event.get("type") == "message" and event.get("role") == "assistant"
                              for event in ui_events))
+
+    def test_listen_reports_muted_and_resumes_with_waiting_speech(self) -> None:
+        voice = FakeVoice()
+        cursor = [0]
+        ui_events = []
+        responses = iter((
+            {"tool_calls": [{"id": "listen-muted", "function": {
+                "name": "listen", "arguments": '{"silence_timeout_ms":0}'}}]},
+            {"content": ""},
+        ))
+
+        def wait_muted(revision, timeout_ms):
+            return "muted", []
+
+        voice.wait_for_events_since = wait_muted
+        run_turn(
+            [], lambda messages, tools: next(responses), voice=voice,
+            speech_cursor=cursor, on_conversation_event=ui_events.append,
+        )
+        self.assertEqual(cursor[0], 0)
+
+        voice.add("Open Firefox")
+        response = {"content": "Done."}
+        answer = run_turn(
+            [], lambda messages, tools: response, voice=voice,
+            speech_cursor=cursor, on_conversation_event=ui_events.append,
+        )
+        self.assertEqual(answer, "Done.")
+        self.assertEqual(cursor[0], 1)
+        self.assertTrue(any(event.get("type") == "speech" and event.get("status") == "sent"
+                            and event.get("text") == "Open Firefox" for event in ui_events))
 
     def test_incomplete_voice_yields_silently_and_followup_completes_the_request(self) -> None:
         voice = FakeVoice()

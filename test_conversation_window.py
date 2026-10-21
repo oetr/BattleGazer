@@ -83,7 +83,7 @@ class ConversationWindowTests(unittest.TestCase):
         self.assertEqual(updates[-1]["text"], "Open the correct page")
         self.assertEqual(voice.events_since(0)[0].event_id, "voice-draft-1")
 
-    def test_mute_clears_inflight_transcript_and_stops_outgoing_audio(self) -> None:
+    def test_mute_preserves_inflight_transcript_and_stops_outgoing_audio(self) -> None:
         updates = []
         voice = VoiceInput(on_transcription=updates.append)
         voice._audio_generation = voice._generation
@@ -93,7 +93,9 @@ class ConversationWindowTests(unittest.TestCase):
         voice.set_muted(True)
         voice._finalize("must not deliver", stale_generation)
         self.assertTrue(voice.muted)
-        self.assertEqual(updates[-1]["status"], "clear")
+        self.assertEqual(updates[-1]["status"], "draft")
+        self.assertEqual(updates[-1]["text"], "partial")
+        self.assertEqual(voice._paused_fragment, ("voice-draft-1", "partial"))
         self.assertEqual(voice.events_since(0), [])
 
         from queue import Queue
@@ -361,6 +363,10 @@ class ConversationWindowTests(unittest.TestCase):
         window.set_microphone_state({"muted": False, "available": False, "status": "Voice unavailable"})
         javascript("document.getElementById('voice-label').textContent",
                    lambda value: value == "Voice unavailable")
+        window.set_microphone_state({"muted": False, "available": True, "status": "Listening"})
+        window.set_microphone_state({"muted": True, "available": False, "status": "Muted"})
+        javascript("document.getElementById('voice-label').textContent",
+                   lambda value: value == "Muted")
         window.set_microphone_state({"muted": False, "available": True, "status": "Listening"})
         javascript("document.getElementById('voice-label').textContent",
                    lambda value: value == "Listening")
