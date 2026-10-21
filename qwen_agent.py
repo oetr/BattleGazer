@@ -550,6 +550,79 @@ def codex_tools(tools: list[dict[str, object]]) -> list[dict[str, object]]:
     return converted
 
 
+def codex_input_image_count(items: list[dict[str, object]]) -> int:
+    count = 0
+    for item in items:
+        for field in ("content", "output"):
+            parts = item.get(field)
+            if isinstance(parts, list):
+                count += sum(isinstance(part, dict) and part.get("type") == "input_image"
+                             for part in parts)
+    return count
+
+
+def codex_usage_values(usage: dict[str, object] | None) -> dict[str, int | float | None]:
+    if not isinstance(usage, dict):
+        usage = {}
+
+    def token_value(sources: list[dict[str, object]], keys: tuple[str, ...]) -> int | None:
+        for source in sources:
+            for key in keys:
+                value = source.get(key)
+                if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                    return value
+        return None
+
+    details = usage.get("input_tokens_details")
+    if not isinstance(details, dict):
+        details = usage.get("prompt_tokens_details")
+    detail_sources = [details] if isinstance(details, dict) else []
+    sources = [usage, *detail_sources]
+    input_tokens = token_value(sources, ("input_tokens", "prompt_tokens"))
+    cached_tokens = token_value(sources, (
+        "cached_input_tokens", "prompt_cache_hit_tokens", "cached_tokens",
+    ))
+    output_tokens = token_value(sources, ("output_tokens", "completion_tokens"))
+    cache_write_tokens = token_value(sources, (
+        "cache_write_tokens", "cached_write_tokens", "cache_creation_tokens",
+        "cache_creation_input_tokens",
+    ))
+    image_count = usage.get("_codex_image_count")
+    if isinstance(image_count, bool) or not isinstance(image_count, int) or image_count < 0:
+        image_count = None
+    return {
+        "input": input_tokens,
+        "cached": cached_tokens,
+        "uncached": max(0, input_tokens - cached_tokens)
+        if input_tokens is not None and cached_tokens is not None else None,
+        "output": output_tokens,
+        "cache_percent": 100 * cached_tokens / input_tokens
+        if input_tokens and cached_tokens is not None
+        else 0.0 if input_tokens == 0 and cached_tokens is not None else None,
+        "cache_write": cache_write_tokens,
+        "images": image_count,
+    }
+
+
+def codex_usage_line(usage: dict[str, object] | None, request_number: int) -> str:
+    metrics = codex_usage_values(usage)
+    images = f" images={metrics['images']}" if metrics["images"] is not None else ""
+
+    if all(metrics[key] is None for key in ("input", "cached", "output")):
+        return f"[codex] request={request_number} usage=unavailable{images}"
+    input_text = str(metrics["input"]) if metrics["input"] is not None else "unavailable"
+    cached_text = str(metrics["cached"]) if metrics["cached"] is not None else "unavailable"
+    uncached_text = str(metrics["uncached"]) if metrics["uncached"] is not None else "unavailable"
+    percentage = (f"{metrics['cache_percent']:.1f}%"
+                  if metrics["cache_percent"] is not None else "unavailable")
+    output_text = str(metrics["output"]) if metrics["output"] is not None else "unavailable"
+    line = (f"[codex] request={request_number} input={input_text} cached={cached_text} "
+            f"uncached={uncached_text} output={output_text} cache={percentage}")
+    if metrics["cache_write"] is not None:
+        line += f" cache_write={metrics['cache_write']}"
+    return line + images
+
+
 def parse_codex_events(
         lines: object,
         on_usage: Callable[[dict[str, object]], None] | None = None,
@@ -607,8 +680,8 @@ def parse_codex_events(
     result: dict[str, object] = {"role": "assistant", "content": content}
     if tool_calls:
         result["tool_calls"] = tool_calls
-    if usage is not None and on_usage is not None:
-        on_usage(usage)
+    if on_usage is not None:
+        on_usage(usage or {})
     return result
 
 
@@ -616,8 +689,10 @@ def codex_chat(messages: list[dict[str, object]], tools: list[dict[str, object]]
                model: str = CODEX_MODEL,
                on_usage: Callable[[dict[str, object]], None] | None = None) -> dict[str, object]:
     auth = codex_auth()
+    input_items = codex_input(messages)
+    image_count = codex_input_image_count(input_items)
     body = {
-        "model": model, "input": codex_input(messages), "tools": codex_tools(tools),
+        "model": model, "input": input_items, "tools": codex_tools(tools),
         "tool_choice": "auto", "stream": True, "store": False,
     }
     headers = {
@@ -633,7 +708,13 @@ def codex_chat(messages: list[dict[str, object]], tools: list[dict[str, object]]
     try:
         with urllib.request.urlopen(request, timeout=180) as response:
             try:
-                return parse_codex_events(response, on_usage)
+                def record_request_usage(usage: dict[str, object]) -> None:
+                    if on_usage is not None:
+                        measured = dict(usage)
+                        measured["_codex_image_count"] = image_count
+                        on_usage(measured)
+
+                return parse_codex_events(response, record_request_usage if on_usage else None)
             except RuntimeError as exc:
                 raise urllib.error.URLError(str(exc)) from exc
     except urllib.error.HTTPError as exc:
@@ -644,17 +725,18 @@ def codex_chat(messages: list[dict[str, object]], tools: list[dict[str, object]]
 
 
 def update_token_usage(total: dict[str, int], usage: dict[str, object]) -> None:
-    input_tokens = usage.get("input_tokens", usage.get("prompt_tokens", 0))
-    output_tokens = usage.get("output_tokens", usage.get("completion_tokens", 0))
+    input_tokens = usage.get("input_tokens", usage.get("prompt_tokens"))
+    output_tokens = usage.get("output_tokens", usage.get("completion_tokens"))
     details = usage.get("input_tokens_details", usage.get("prompt_tokens_details", {}))
     cached_tokens = usage.get(
         "cached_input_tokens", usage.get("prompt_cache_hit_tokens",
-        details.get("cached_tokens", 0) if isinstance(details, dict) else 0),
+        details.get("cached_tokens") if isinstance(details, dict) else None),
     )
-    for key, value in (("context", input_tokens), ("input", input_tokens),
-                       ("cached", cached_tokens), ("output", output_tokens)):
+    values = (("context", input_tokens, False), ("input", input_tokens, True),
+              ("cached", cached_tokens, True), ("output", output_tokens, True))
+    for key, value, accumulate in values:
         if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
-            if key == "context":
+            if not accumulate:
                 total[key] = value
             else:
                 total[key] = total.get(key, 0) + value
@@ -1535,6 +1617,7 @@ def main() -> None:
     status = {"user": "", "agent": "ready", "action": ""}
     token_totals = {"context": 0, "input": 0, "cached": 0, "output": 0}
     context_tokens = 0
+    request_count = 0
 
     def estimate_retained_context(messages: list[dict[str, object]] | None = None) -> int:
         retained = history if messages is None else messages
@@ -1571,7 +1654,12 @@ def main() -> None:
             send_metadata(retained)
 
     def record_usage(usage: dict[str, object]) -> None:
+        nonlocal request_count
         update_token_usage(token_totals, usage)
+        if codex_backend:
+            request_count += 1
+            print(codex_usage_line(usage, request_count), flush=True)
+
     def send_event(event: dict[str, object]) -> None:
         try:
             send({"command": "conversation_event", "event": event})
@@ -1656,6 +1744,7 @@ def main() -> None:
                 continue
             user = " ".join(event.text for event in speech)
         token_totals.update(context=0, input=0, cached=0, output=0)
+        request_count = 0
         show_status(user=user, agent="thinking", action="")
         try:
             answer = run_turn(

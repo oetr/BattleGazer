@@ -1235,6 +1235,35 @@ class QwenAgentTests(unittest.TestCase):
         self.assertEqual(converted[3]["call_id"], converted[4]["call_id"])
         self.assertEqual(converted[4]["output"], '{"ok":true}')
 
+    def test_codex_append_preserves_serialized_prefix_and_usage_extracts_cache_tokens(self) -> None:
+        messages = [
+            {"role": "system", "content": "stable system"},
+            {"role": "user", "content": "first request"},
+        ]
+        old_input = qwen_agent.codex_input(messages)
+        new_input = qwen_agent.codex_input(messages + [
+            {"role": "assistant", "content": "OK"},
+            {"role": "user", "content": "second request"},
+        ])
+        self.assertEqual(new_input[:len(old_input)], old_input)
+
+        usage = qwen_agent.codex_usage_values({
+            "input_tokens": 1800,
+            "input_tokens_details": {"cached_tokens": 1300},
+            "output_tokens": 12,
+        })
+        self.assertEqual(usage["input"], 1800)
+        self.assertEqual(usage["cached"], 1300)
+        self.assertEqual(usage["uncached"], 500)
+        self.assertAlmostEqual(usage["cache_percent"], 100 * 1300 / 1800)
+        self.assertEqual(usage["output"], 12)
+        self.assertEqual(qwen_agent.codex_input_image_count([
+            {"role": "user", "content": [{"type": "input_image"}]},
+            {"type": "function_call_output", "output": [{"type": "input_image"}]},
+        ]), 2)
+        self.assertEqual(qwen_agent.codex_usage_line({}, 4),
+                         "[codex] request=4 usage=unavailable")
+
     def test_codex_stream_becomes_battle_gazer_assistant_message(self) -> None:
         events = [
             'data: {"type":"response.output_text.delta","delta":"Checking."}',
