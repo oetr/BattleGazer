@@ -227,21 +227,18 @@ class DesktopControlTests(unittest.TestCase):
         self.assertNotIn(("scroll", (0, 10)), mouse.calls)
         self.assertIn(("stop", ()), mouse.calls)
 
-    def test_keyboard_injection_fails_closed_when_battlegazer_target_is_ambiguous(self) -> None:
+    def test_keyboard_injection_uses_x11_focus_when_qt_focus_is_missing(self) -> None:
         from PySide6.QtWidgets import QApplication
+        from gaze_overlay import active_x11_window_id
 
         app = QApplication.instance() or QApplication([])
-        if app.focusWidget() is not None:
-            app.focusWidget().clearFocus()
-        if app.activeWindow() is not None:
-            app.activeWindow().activateWindow()
-            app.activeWindow().hide()
 
         class Window:
             def isVisible(self): return True
-            def windowHandle(self): return None
+            def winId(self): return 0x100
 
         desktop = object.__new__(OverlayApplication)
+        desktop.application = app
         desktop.conversation_window = Window()
         desktop.protected_windows = ()
         keyboard_calls = []
@@ -250,10 +247,50 @@ class DesktopControlTests(unittest.TestCase):
         with patch.dict(sys.modules, {"pynput.keyboard": keyboard_module}):
             with patch("PySide6.QtGui.QGuiApplication.focusWindow", return_value=None):
                 with patch("PySide6.QtWidgets.QApplication.focusWidget", return_value=None):
-                    with patch("PySide6.QtWidgets.QApplication.activeWindow", return_value=None):
-                        with self.assertRaisesRegex(ValueError, "Keyboard target"):
+                    with patch("gaze_overlay.active_x11_window_id", return_value=0x200):
+                        desktop.type_text("external app")
+                    with patch("gaze_overlay.active_x11_window_id", return_value=0x100):
+                        with self.assertRaisesRegex(ValueError, "Protected BattleGazer window"):
                             desktop.type_text("forbidden")
-        self.assertEqual(keyboard_calls, [])
+        self.assertEqual(keyboard_calls, ["external app"])
+
+    def test_keyboard_protection_includes_registered_native_popup(self) -> None:
+        class Window:
+            def __init__(self, identifier):
+                self.identifier = identifier
+            def isVisible(self): return True
+            def winId(self): return self.identifier
+
+        desktop = object.__new__(OverlayApplication)
+        desktop.conversation_window = Window(0x100)
+        desktop.protected_windows = (Window(0x300),)
+        with patch("gaze_overlay.active_x11_window_id", return_value=0x300):
+            with self.assertRaisesRegex(ValueError, "Protected BattleGazer window"):
+                desktop.assert_keyboard_target_allowed()
+
+    def test_active_x11_window_id_parses_root_property_and_fails_clearly(self) -> None:
+        from gaze_overlay import active_x11_window_id
+
+        with patch("gaze_overlay.os.environ", {"XDG_SESSION_TYPE": "x11"}):
+            with patch("gaze_overlay.subprocess.run", return_value=types.SimpleNamespace(
+                    stdout="_NET_ACTIVE_WINDOW(WINDOW): window id # 0x4a0021\n")) as run:
+                self.assertEqual(active_x11_window_id(), 0x4A0021)
+                run.assert_called_once_with(
+                    ["xprop", "-root", "_NET_ACTIVE_WINDOW"], capture_output=True,
+                    text=True, check=True, timeout=0.5,
+                )
+            with patch("gaze_overlay.subprocess.run", return_value=types.SimpleNamespace(
+                    stdout="_NET_ACTIVE_WINDOW: not found.\n")):
+                with self.assertRaisesRegex(RuntimeError, "Cannot determine active desktop window"):
+                    active_x11_window_id()
+        for wayland_environment in (
+                {"XDG_SESSION_TYPE": "wayland"},
+                {"QT_QPA_PLATFORM": "wayland"},
+                {"WAYLAND_DISPLAY": ":1"},
+        ):
+            with patch("gaze_overlay.os.environ", wayland_environment):
+                with self.assertRaisesRegex(RuntimeError, "Wayland"):
+                    active_x11_window_id()
 
     def test_timed_scroller_stop_discards_remaining_deltas(self) -> None:
         from gaze_overlay import TimedScroller
@@ -332,11 +369,13 @@ class DesktopControlTests(unittest.TestCase):
 
         keyboard_module = types.ModuleType("pynput.keyboard")
         keyboard_module.Controller = FakeKeyboard
-        window = types.SimpleNamespace(status=[], set_agent_status=lambda value: window.status.append(value))
+        window = types.SimpleNamespace(status=[], winId=lambda: 0x100,
+                                       set_agent_status=lambda value: window.status.append(value))
         overlay = object.__new__(OverlayApplication)
         overlay.conversation_window = window
         with patch.dict(sys.modules, {"pynput.keyboard": keyboard_module}):
-            self.assertEqual(OverlayApplication.type_text(overlay, "hello"), {"characters": 5})
+            with patch("gaze_overlay.active_x11_window_id", return_value=0x200):
+                self.assertEqual(OverlayApplication.type_text(overlay, "hello"), {"characters": 5})
         self.assertEqual(typed, ["hello"])
         self.assertEqual(OverlayApplication.set_status(overlay, {
             "user": "Ada", "agent": "working", "action": "typing",

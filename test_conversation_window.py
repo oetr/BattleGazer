@@ -437,6 +437,15 @@ class ConversationWindowTests(unittest.TestCase):
             set_microphone_muted, submitted.append,
         )
         self.assertTrue(window.message_input and window.send_button and window.microphone_button)
+        from PySide6.QtGui import QPalette
+        self.assertEqual(window.message_input.palette().color(QPalette.ColorRole.Text).name(), "#edf1f6")
+        self.assertEqual(window.message_input.palette().color(
+            QPalette.ColorRole.PlaceholderText).name(), "#929dab")
+        self.assertTrue(window.microphone_button.iconSize().width() == 18)
+        self.assertEqual(window.microphone_button.toolTip(), "Enable microphone")
+        self.assertEqual(window.microphone_button.accessibleName(), "Enable microphone")
+        self.assertFalse(window.microphone_button.icon().isNull())
+        self.assertFalse(hasattr(window, "microphone_status"))
         window.show()
         loop = QEventLoop()
         loaded = []
@@ -481,7 +490,26 @@ class ConversationWindowTests(unittest.TestCase):
         window._toggle_microphone()
         self.assertEqual(muted_requests, [(False, 1)])
         window.set_microphone_state({"muted": False, "available": True, "request_generation": 1})
-        self.assertEqual(window.microphone_button.text(), "Mute microphone")
+        self.assertEqual(window.microphone_button.toolTip(), "Mute microphone")
+        self.assertEqual(window.microphone_button.accessibleName(), "Mute microphone")
+        self.assertEqual(window.microphone_button.text(), "")
+        self.assertFalse(window.microphone_button.icon().isNull())
+        window.set_agent_status("done")
+        self.assertEqual(window.agent_status.text(), "● Ready")
+        window.set_agent_status("working")
+        self.assertEqual(window.agent_status.text(), "● Working…")
+        window.set_conversation_metadata({
+            "provider": "Codex", "model": "gpt-6.1-sol", "context_tokens": 27100,
+        })
+        self.assertEqual(window.provider_model.text(), "Codex · gpt-6.1-sol")
+        from PySide6.QtCore import Qt
+        self.assertTrue(window.provider_model.textInteractionFlags()
+                        & Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.assertTrue(window.provider_model.textInteractionFlags()
+                        & Qt.TextInteractionFlag.TextSelectableByKeyboard)
+        self.assertEqual(window.provider_model.palette().color(
+            window.provider_model.foregroundRole()).name(), "#929dab")
+        self.assertEqual(window.context_tokens.text(), "≈27.1k context")
         window._toggle_microphone()
         self.assertEqual(muted_requests[-1], (True, 2))
         window.close()

@@ -13,9 +13,11 @@ import base64
 import glob
 import json
 import os
+import re
 import socket
 import signal
 import stat
+import subprocess
 import sys
 from threading import Event, Lock, Thread
 import time
@@ -53,6 +55,36 @@ SPECIAL_KEYS = {
 MAX_CONTROL_LINE = 32 * 1024 * 1024
 DEFAULT_CHECKPOINT = Path.home() / ".config" / "battlegazer" / "gaze-cnn.pt"
 DEFAULT_LANDMARKER = Path("face_landmarker.task")
+
+
+def active_x11_window_id() -> int:
+    session_type = os.environ.get("XDG_SESSION_TYPE", "").lower()
+    qt_platform = os.environ.get("QT_QPA_PLATFORM", "").split(":", 1)[0].lower()
+    wayland_display_only = bool(os.environ.get("WAYLAND_DISPLAY")) and not os.environ.get("DISPLAY")
+    if session_type == "wayland" or qt_platform.startswith("wayland") or wayland_display_only:
+        raise RuntimeError(
+            "Keyboard target protection cannot determine global focus on Wayland; "
+            "reliable X11 _NET_ACTIVE_WINDOW information is required."
+        )
+    try:
+        output = subprocess.run(
+            ["xprop", "-root", "_NET_ACTIVE_WINDOW"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=0.5,
+        ).stdout
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(
+            f"Cannot determine active desktop window via X11 _NET_ACTIVE_WINDOW: {exc}"
+        ) from exc
+    match = re.search(r"window id # (0x[0-9a-fA-F]+)", output)
+    if match is None:
+        raise RuntimeError("Cannot determine active desktop window from X11 _NET_ACTIVE_WINDOW")
+    window_id = int(match.group(1), 16)
+    if window_id == 0:
+        raise RuntimeError("Cannot determine active desktop window: X11 reports no active window")
+    return window_id
 
 
 def default_socket_path() -> Path:
@@ -1333,32 +1365,66 @@ class OverlayApplication:
         window = getattr(self, "conversation_window", None)
         if window is None:
             return
-        from PySide6.QtGui import QGuiApplication
-        from PySide6.QtWidgets import QApplication
+        protected_windows = [window]
+        protected_windows.extend(getattr(self, "protected_windows", ()))
+        protected_ids: set[int] = set()
 
-        focus_widget = QApplication.focusWidget()
-        if focus_widget is not None:
-            top_level = focus_widget.window()
-            if top_level is window or (
-                    hasattr(window, "isAncestorOf") and window.isAncestorOf(focus_widget)):
-                raise ValueError("Protected BattleGazer window")
-        focus_window = QGuiApplication.focusWindow()
-        protected_handle = window.windowHandle() if hasattr(window, "windowHandle") else None
-        if focus_window is not None and protected_handle is not None:
-            current = focus_window
-            while current is not None:
-                if current is protected_handle:
-                    raise ValueError("Protected BattleGazer window")
-                current = current.transientParent()
-        elif QApplication.activeWindow() is window:
+        def native_id(widget: object) -> int | None:
+            if widget is None:
+                return None
+            visible = getattr(widget, "isVisible", None)
+            if callable(visible) and not visible():
+                return None
+            get_win_id = getattr(widget, "winId", None)
+            if not callable(get_win_id):
+                raise RuntimeError("Cannot determine native ID of a protected BattleGazer window")
+            try:
+                identifier = int(get_win_id())
+            except (RuntimeError, TypeError, ValueError) as exc:
+                raise RuntimeError(
+                    f"Cannot determine native ID of a protected BattleGazer window: {exc}"
+                ) from exc
+            if identifier <= 0:
+                raise RuntimeError("Cannot determine a valid native ID of a protected BattleGazer window")
+            return identifier
+
+        for protected_window in protected_windows:
+            identifier = native_id(protected_window)
+            if identifier is not None:
+                protected_ids.add(identifier)
+
+        # Include visible Qt popups whose transient-parent chain leads to a
+        # protected top-level, without treating unrelated BattleGazer windows
+        # (such as the click-through gaze overlay) as keyboard targets.
+        application = getattr(self, "application", None)
+        top_level_widgets = getattr(application, "topLevelWidgets", None)
+        if callable(top_level_widgets):
+            for candidate in top_level_widgets():
+                if candidate in protected_windows:
+                    continue
+                visible = getattr(candidate, "isVisible", None)
+                if callable(visible) and not visible():
+                    continue
+                handle_getter = getattr(candidate, "windowHandle", None)
+                handle = handle_getter() if callable(handle_getter) else None
+                transient_parent = (
+                    handle.transientParent()
+                    if handle is not None and callable(getattr(handle, "transientParent", None))
+                    else None
+                )
+                while transient_parent is not None:
+                    parent_id = native_id(transient_parent)
+                    if parent_id in protected_ids:
+                        candidate_id = native_id(candidate)
+                        if candidate_id is not None:
+                            protected_ids.add(candidate_id)
+                        break
+                    parent_getter = getattr(transient_parent, "transientParent", None)
+                    transient_parent = parent_getter() if callable(parent_getter) else None
+
+        active_id = active_x11_window_id()
+        if active_id in protected_ids:
             raise ValueError("Protected BattleGazer window")
-        elif focus_window is not None and not hasattr(window, "windowHandle"):
-            return
-        elif focus_window is not None and protected_handle is None and window.isVisible():
-            raise ValueError("Protected BattleGazer window")
-        if (focus_widget is None and focus_window is None
-                and hasattr(window, "isVisible") and window.isVisible()):
-            raise ValueError("Keyboard target cannot be determined safely")
 
     def set_status(self, request: dict[str, object]) -> dict[str, object]:
         lines = tuple(request.get(key, "") for key in ("user", "agent", "action"))

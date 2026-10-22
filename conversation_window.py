@@ -11,6 +11,14 @@ from _conversation_frontend import conversation_html
 INITIAL_ITEMS = 50
 LOAD_ITEMS = 40
 HTML = conversation_html()
+STATUS_LABELS = {
+    "done": "Ready",
+    "ready": "Ready",
+    "thinking": "Thinking…",
+    "working": "Working…",
+    "listening": "Waiting",
+    "error": "Error",
+}
 
 
 class ConversationHistory:
@@ -114,8 +122,9 @@ def create_conversation_window(history: ConversationHistory, settings: object,
                                set_microphone_muted: object,
                                submit_message: object,
                                conversation_metadata: object | None = None) -> object:
-    from PySide6.QtCore import QObject, Qt, Signal, Slot, QUrl
-    from PySide6.QtGui import QKeyEvent
+    from PySide6.QtCore import QByteArray, QObject, QSize, Qt, Signal, Slot, QUrl
+    from PySide6.QtGui import QColor, QIcon, QKeyEvent, QPainter, QPalette, QPixmap
+    from PySide6.QtSvg import QSvgRenderer
     from PySide6.QtWebChannel import QWebChannel
     from PySide6.QtWebEngineCore import (
         QWebEnginePage, QWebEngineProfile, QWebEngineSettings, QWebEngineUrlRequestInterceptor,
@@ -123,8 +132,26 @@ def create_conversation_window(history: ConversationHistory, settings: object,
     from PySide6.QtWebEngineWidgets import QWebEngineView
     from PySide6.QtWidgets import (
         QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
-        QPushButton, QTextEdit, QSizePolicy,
+        QPushButton, QToolButton, QTextEdit, QSizePolicy,
     )
+
+    def microphone_icon(muted: bool) -> QIcon:
+        slash = '<path d="M4 4 20 20"/>' if muted else ""
+        svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">'
+            '<g fill="none" stroke="#d7e0eb" stroke-width="1.8" '
+            'stroke-linecap="round" stroke-linejoin="round">'
+            '<rect x="9" y="3" width="6" height="12" rx="3"/>'
+            '<path d="M5 11a7 7 0 0 0 14 0M12 18v3M8 21h8"/>'
+            f"{slash}</g></svg>"
+        )
+        renderer = QSvgRenderer(QByteArray(svg.encode("utf-8")))
+        pixmap = QPixmap(18, 18)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pixmap)
+        renderer.render(painter)
+        painter.end()
+        return QIcon(pixmap)
 
     application = QApplication.instance()
     if application is not None:
@@ -252,32 +279,46 @@ def create_conversation_window(history: ConversationHistory, settings: object,
             self.web_channel = channel
 
             root = QWidget(self)
+            root.setObjectName("conversationRoot")
             layout = QVBoxLayout(root)
             layout.setContentsMargins(0, 0, 0, 0)
             layout.setSpacing(0)
             header = QWidget(root)
             header.setObjectName("conversationHeader")
+            header.setFixedHeight(56)
             header_layout = QHBoxLayout(header)
-            header_layout.setContentsMargins(18, 10, 18, 10)
+            header_layout.setContentsMargins(18, 6, 18, 6)
             header_layout.setSpacing(10)
             identity = QVBoxLayout()
+            identity.setContentsMargins(0, 0, 0, 0)
             identity.setSpacing(2)
+            model_row = QHBoxLayout()
+            model_row.setContentsMargins(0, 0, 0, 0)
+            model_row.setSpacing(8)
             self.provider_model = QLabel("Provider · Model", header)
             self.provider_model.setObjectName("providerModel")
+            self.provider_model.setTextInteractionFlags(
+                Qt.TextInteractionFlag.TextSelectableByMouse
+                | Qt.TextInteractionFlag.TextSelectableByKeyboard
+            )
             self.context_tokens = QLabel("Context unavailable", header)
             self.context_tokens.setObjectName("contextTokens")
-            self.agent_status = QLabel("Ready", header)
+            self.agent_status = QLabel("● Ready", header)
             self.agent_status.setObjectName("agentStatus")
-            identity.addWidget(self.provider_model)
-            identity.addWidget(self.context_tokens)
+            model_row.addWidget(self.provider_model)
+            model_row.addWidget(self.context_tokens)
+            identity.addLayout(model_row)
             identity.addWidget(self.agent_status)
             header_layout.addLayout(identity)
             header_layout.addStretch(1)
-            self.microphone_status = QLabel("Muted · microphone off", header)
-            self.microphone_status.setObjectName("microphoneStatus")
-            header_layout.addWidget(self.microphone_status)
-            self.microphone_button = QPushButton("Enable microphone", header)
+            self.microphone_icon = microphone_icon(False)
+            self.muted_icon = microphone_icon(True)
+            self.microphone_button = QToolButton(header)
             self.microphone_button.setObjectName("microphoneButton")
+            self.microphone_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+            self.microphone_button.setIconSize(QSize(18, 18))
+            self.microphone_button.setFixedSize(34, 34)
+            self.microphone_button.setAutoRaise(True)
             self.microphone_button.clicked.connect(self._toggle_microphone)
             header_layout.addWidget(self.microphone_button)
             layout.addWidget(header)
@@ -291,6 +332,10 @@ def create_conversation_window(history: ConversationHistory, settings: object,
             self.message_input = MessageComposer(composer)
             self.message_input.setObjectName("messageInput")
             self.message_input.setPlaceholderText("Write a message…")
+            input_palette = self.message_input.palette()
+            input_palette.setColor(QPalette.ColorRole.Text, QColor("#edf1f6"))
+            input_palette.setColor(QPalette.ColorRole.PlaceholderText, QColor("#929dab"))
+            self.message_input.setPalette(input_palette)
             self.message_input.setMinimumHeight(42)
             self.message_input.setMaximumHeight(140)
             self.message_input.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
@@ -304,17 +349,23 @@ def create_conversation_window(history: ConversationHistory, settings: object,
             layout.addWidget(composer)
             self.setCentralWidget(root)
             self.setStyleSheet("""
-                QMainWindow, QWidget { background: #101319; color: #edf1f6; }
+                QMainWindow { background: #101319; color: #edf1f6; }
+                #conversationRoot { background: #101319; color: #edf1f6; }
                 #conversationHeader, #nativeComposer { background: #171b23; }
                 #conversationHeader { border-bottom: 1px solid #28303a; }
+                #conversationHeader QLabel { background: transparent; }
                 #nativeComposer { border-top: 1px solid #28303a; }
-                #providerModel { font-size: 14px; font-weight: 600; }
-                #contextTokens, #agentStatus, #microphoneStatus { color: #929dab; font-size: 11px; }
-                #microphoneButton, #sendButton { border: 1px solid #3a4651; border-radius: 10px;
+                #providerModel { color: #929dab; font-size: 13px; font-weight: 600; }
+                #contextTokens, #agentStatus { color: #929dab; font-size: 11px; }
+                QToolButton#microphoneButton { border: none; border-radius: 10px;
+                    background: transparent; padding: 0px; }
+                QToolButton#microphoneButton:hover { background: #222a34; }
+                #sendButton { border: 1px solid #3a4651; border-radius: 10px;
                     background: #222a34; padding: 8px 12px; }
-                #microphoneButton:hover, #sendButton:hover { background: #2b3540; }
+                #sendButton:hover { background: #2b3540; }
                 #messageInput { border: 1px solid #37414d; border-radius: 10px;
-                    background: #11151b; padding: 8px 10px; }
+                    background: #11151b; color: #edf1f6; selection-background-color: #365e58;
+                    selection-color: #edf1f6; padding: 8px 10px; }
                 #messageInput:focus { border-color: #5d998b; }
                 #sendButton { background: #365e58; }
             """)
@@ -374,17 +425,14 @@ def create_conversation_window(history: ConversationHistory, settings: object,
 
         def set_microphone_state(self, state: Mapping[str, object]) -> None:
             muted = state.get("muted") is True
-            pending = state.get("pending") is True
-            available = state.get("available") is True
-            self.microphone_button.setText("Enable microphone" if muted else "Mute microphone")
-            self.microphone_status.setText(
-                "Muted · microphone off" if muted else
-                "Starting microphone…" if pending else
-                "Listening" if available else "Voice unavailable"
-            )
+            action = "Enable microphone" if muted else "Mute microphone"
+            self.microphone_button.setIcon(self.muted_icon if muted else self.microphone_icon)
+            self.microphone_button.setToolTip(action)
+            self.microphone_button.setAccessibleName(action)
 
         def set_agent_status(self, status: str) -> None:
-            self.agent_status.setText(status)
+            label = STATUS_LABELS.get(status.strip().lower(), status)
+            self.agent_status.setText(f"● {label}")
 
         def set_conversation_metadata(self, metadata: Mapping[str, object]) -> None:
             provider = metadata.get("provider", "Provider")
@@ -393,7 +441,7 @@ def create_conversation_window(history: ConversationHistory, settings: object,
             count = metadata.get("context_tokens")
             if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
                 compact = f"{count / 1000:.1f}k" if count >= 1000 else str(count)
-                self.context_tokens.setText(f"≈{compact} tokens")
+                self.context_tokens.setText(f"≈{compact} context")
             else:
                 self.context_tokens.setText("Context unavailable")
 
