@@ -196,8 +196,16 @@ SCRIPT = r'''
         FORBID_TAGS: ["script", "style", "iframe", "form", "button", "input", "textarea"],
         FORBID_ATTR: ["style"]
       });
-      text.querySelectorAll("pre code").forEach((block) => {
-        if (window.hljs && !block.dataset.highlighted) window.hljs.highlightBlock(block);
+      text.querySelectorAll("pre code").forEach(block => {
+        if (!window.hljs) return;
+
+        const language = [...block.classList]
+          .find(name => name.startsWith("language-"))
+          ?.slice(9);
+
+        if (!language || !hljs.getLanguage(language)) return;
+
+        hljs.highlightElement(block);
       });
     } else {
       setText(text, messageText);
