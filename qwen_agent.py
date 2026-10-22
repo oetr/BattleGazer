@@ -179,7 +179,8 @@ SYSTEM_PROMPT = (
     "by looking at its screenshot. Be smart about which monitor to screenshot; you can ask for desktop_state. "
     "For live speech, use gaze and pointer coordinates attached to that specific utterance when resolving "
     "references such as this, that, there, or the one I'm looking at; do not substitute the later gaze. "
-    "Use press_keys for chords such as Ctrl+C. "
+    "Never use mouse, keyboard, or typing tools on BattleGazer controls or its conversation window; "
+    "use the dedicated mute and conversation navigation tools instead. "
     "Do not claim success unless tool results support it. Keep replies concise. "
     "You are participating in a continuous spoken conversation. A recognized utterance is not "
     "necessarily a completed request: the user may pause for several seconds while thinking, and "
@@ -234,6 +235,13 @@ TOOLS = [
     tool("thinking_about", "Tell the user briefly what you are doing or what you will do next; share progress, not private reasoning.", {
         "message": {"type": "string", "minLength": 1}}, ["message"]),
     tool("desktop_state", "Get monitor-relative gaze and pointer positions, plus monitor IDs and sizes."),
+    tool("mute_microphone", "Mute the BattleGazer microphone. Cannot unmute it."),
+    tool("set_conversation_geometry", "Move or resize the BattleGazer conversation window using native Qt geometry.", {
+        "x": {"type": "integer"}, "y": {"type": "integer"},
+        "width": {"type": "integer", "minimum": 480}, "height": {"type": "integer", "minimum": 400}},
+        ["x", "y", "width", "height"]),
+    tool("navigate_conversation", "Find the latest matching message in conversation history and scroll it into view.", {
+        "query": {"type": "string", "minLength": 1}}, ["query"]),
     tool("move_pointer", "Move to monitor-relative coordinates; every monitor starts at (0, 0).", {
         "monitor": {"type": "integer", "minimum": 0},
         "x": {"type": "number"}, "y": {"type": "number"}}, ["monitor", "x", "y"]),
@@ -352,6 +360,10 @@ def call_desktop(name: str, arguments: dict[str, object],
 
     commands = {
         "desktop_state": ("state", {}),
+        "mute_microphone": ("mute_microphone", {}),
+        "navigate_conversation": ("navigate_conversation", {"query": arguments.get("query")}),
+        "set_conversation_geometry": ("set_conversation_geometry", {
+            key: arguments.get(key) for key in ("x", "y", "width", "height")}),
         "move_pointer": ("move", {key: arguments.get(key) for key in ("monitor", "x", "y")}),
         "move_pointer_delta": ("move_delta", {key: arguments.get(key) for key in ("dx", "dy")}),
         "click": ("click", {"button": arguments.get("button"), "count": arguments.get("count", 1)}),

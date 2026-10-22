@@ -161,6 +161,110 @@ class DesktopControlTests(unittest.TestCase):
         self.assertEqual(combined.pixelColor(0, 0), QColor("red"))
         self.assertEqual(combined.pixelColor(1, 1), QColor("blue"))
 
+    def test_agent_can_only_mute_microphone_through_controller(self) -> None:
+        calls = []
+        desktop = types.SimpleNamespace(mute_microphone=lambda: calls.append(True) or {"muted": True})
+        controller = DesktopController(desktop)
+        self.assertEqual(controller.dispatch({"command": "mute_microphone"}),
+                         {"ok": True, "muted": True})
+        self.assertEqual(calls, [True])
+        self.assertFalse(controller.dispatch({"command": "set_microphone_muted",
+                                              "muted": False})["ok"])
+        self.assertEqual(calls, [True])
+
+    def test_mouse_protection_checks_geometry_and_allows_other_targets(self) -> None:
+        from PySide6.QtCore import QRect
+
+        class Window:
+            def isVisible(self): return True
+            def frameGeometry(self): return QRect(100, 100, 200, 150)
+
+        desktop = object.__new__(OverlayApplication)
+        desktop.conversation_window = Window()
+        self.assertTrue(desktop.is_protected_point(100, 100))
+        self.assertFalse(desktop.is_protected_point(50, 50))
+        with self.assertRaisesRegex(ValueError, "Protected BattleGazer window"):
+            desktop.assert_mouse_target_allowed(150, 150)
+        desktop.assert_mouse_target_allowed(50, 50)
+
+    def test_mouse_injection_guards_move_click_scroll_and_timed_ticks(self) -> None:
+        from PySide6.QtCore import QRect
+        from PySide6.QtGui import QCursor
+
+        class Window:
+            def isVisible(self): return True
+            def frameGeometry(self): return QRect(10, 10, 100, 100)
+
+        class Mouse:
+            position = (20, 20)
+            def __init__(self): self.calls = []
+            def click(self, *args): self.calls.append(("click", args))
+            def scroll(self, *args): self.calls.append(("scroll", args))
+
+        mouse = Mouse()
+        class Button:
+            left = object()
+        module = types.ModuleType("pynput.mouse")
+        module.Controller, module.Button = lambda: mouse, Button
+        desktop = object.__new__(OverlayApplication)
+        desktop.conversation_window = Window()
+        desktop.screen_geometries = [(0, 0, 400, 400)]
+        desktop.scroll_output = types.SimpleNamespace(emit=lambda *args: mouse.scroll(*args),
+                                                     high_resolution=False)
+        desktop.timed_scroller = types.SimpleNamespace(
+            start=lambda *args: None, stop=lambda: mouse.calls.append(("stop", ()))
+        )
+        with patch.object(QCursor, "pos", return_value=QCursor.pos().__class__(20, 20)):
+            with patch.dict(sys.modules, {"pynput.mouse": module}):
+                with self.assertRaisesRegex(ValueError, "Protected BattleGazer window"):
+                    desktop.move_pointer(0, 20, 20)
+                with self.assertRaisesRegex(ValueError, "Protected BattleGazer window"):
+                    desktop.click("left")
+                with self.assertRaisesRegex(ValueError, "Protected BattleGazer window"):
+                    desktop.scroll(0, 120)
+                desktop._emit_scroll(0, 10)
+        self.assertNotIn(("click", (Button.left, 1)), mouse.calls)
+        self.assertNotIn(("scroll", (0, 10)), mouse.calls)
+        self.assertIn(("stop", ()), mouse.calls)
+
+    def test_keyboard_injection_fails_closed_when_battlegazer_target_is_ambiguous(self) -> None:
+        from PySide6.QtWidgets import QApplication
+
+        app = QApplication.instance() or QApplication([])
+        if app.focusWidget() is not None:
+            app.focusWidget().clearFocus()
+        if app.activeWindow() is not None:
+            app.activeWindow().activateWindow()
+            app.activeWindow().hide()
+
+        class Window:
+            def isVisible(self): return True
+            def windowHandle(self): return None
+
+        desktop = object.__new__(OverlayApplication)
+        desktop.conversation_window = Window()
+        desktop.protected_windows = ()
+        keyboard_calls = []
+        keyboard_module = types.ModuleType("pynput.keyboard")
+        keyboard_module.Controller = lambda: types.SimpleNamespace(type=lambda text: keyboard_calls.append(text))
+        with patch.dict(sys.modules, {"pynput.keyboard": keyboard_module}):
+            with patch("PySide6.QtGui.QGuiApplication.focusWindow", return_value=None):
+                with patch("PySide6.QtWidgets.QApplication.focusWidget", return_value=None):
+                    with patch("PySide6.QtWidgets.QApplication.activeWindow", return_value=None):
+                        with self.assertRaisesRegex(ValueError, "Keyboard target"):
+                            desktop.type_text("forbidden")
+        self.assertEqual(keyboard_calls, [])
+
+    def test_timed_scroller_stop_discards_remaining_deltas(self) -> None:
+        from gaze_overlay import TimedScroller
+        emitted = []
+        scroller = TimedScroller(lambda dx, dy: emitted.append((dx, dy)))
+        scroller.start(100, 100, 10)
+        scroller.stop()
+        scroller.tick()
+        self.assertEqual(emitted, [])
+        self.assertEqual((scroller.dx, scroller.dy), (0, 0))
+
     def test_dispatch_routes_requests_and_recovers_after_errors(self) -> None:
         class Desktop:
             def __init__(self) -> None:

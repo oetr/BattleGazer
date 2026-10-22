@@ -98,34 +98,70 @@ class ConversationHistory:
             end = min(len(self._items), start + max(0, limit))
             return [dict(item) for item in self._items[start:end]], end
 
+    def find_latest(self, query: str) -> str | None:
+        if not isinstance(query, str) or not query.strip():
+            raise ValueError("query must be a non-empty string")
+        needle = query.casefold()
+        with self._lock:
+            for item in reversed(self._items):
+                text = item.get("text")
+                if isinstance(text, str) and needle in text.casefold():
+                    return str(item["id"])
+        return None
+
 def create_conversation_window(history: ConversationHistory, settings: object,
                                microphone_state: object,
                                set_microphone_muted: object,
                                submit_message: object,
                                conversation_metadata: object | None = None) -> object:
-    from PySide6.QtCore import QObject, Qt, Signal, Slot
+    from PySide6.QtCore import QObject, Qt, Signal, Slot, QUrl
+    from PySide6.QtGui import QKeyEvent
     from PySide6.QtWebChannel import QWebChannel
+    from PySide6.QtWebEngineCore import (
+        QWebEnginePage, QWebEngineProfile, QWebEngineSettings, QWebEngineUrlRequestInterceptor,
+    )
     from PySide6.QtWebEngineWidgets import QWebEngineView
-    from PySide6.QtWidgets import QApplication, QMainWindow
+    from PySide6.QtWidgets import (
+        QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
+        QPushButton, QTextEdit, QSizePolicy,
+    )
 
     application = QApplication.instance()
     if application is not None:
         application.setQuitOnLastWindowClosed(False)
 
+    class OfflineInterceptor(QWebEngineUrlRequestInterceptor):
+        def __init__(self, parent: object) -> None:
+            super().__init__(parent)
+            self.blocked_requests: list[str] = []
+
+        def interceptRequest(self, info: object) -> None:
+            url = info.requestUrl()
+            if url.scheme().lower() in {"http", "https", "ws", "wss", "ftp", "file"}:
+                self.blocked_requests.append(url.toString())
+                info.block(True)
+
+    class MessageComposer(QTextEdit):
+        send_requested = Signal()
+
+        def keyPressEvent(self, event: QKeyEvent) -> None:
+            if (event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
+                    and not event.modifiers() & Qt.KeyboardModifier.ShiftModifier
+                    and not event.isAutoRepeat()):
+                self.send_requested.emit()
+                event.accept()
+                return
+            super().keyPressEvent(event)
+
     class WebBridge(QObject):
         eventReceived = Signal(str)
-        microphoneState = Signal(str)
-        agentStatus = Signal(str)
-        conversationMetadata = Signal(str)
-        microphoneToggleRequested = Signal(bool, int)
-        messageSubmitted = Signal(str)
+        navigationRequested = Signal(str)
 
         def __init__(self) -> None:
             super().__init__()
             self.ready_for_events = False
             self.pending_events: deque[dict[str, object]] = deque()
-            self.agent_status = "ready"
-            self.conversation_metadata = dict(conversation_metadata() if conversation_metadata else {})
+            self.pending_navigations: deque[str] = deque()
 
         @Slot(result=str)
         def getInitialHistory(self) -> str:
@@ -148,35 +184,31 @@ def create_conversation_window(history: ConversationHistory, settings: object,
         @Slot(int, result=str)
         def loadNewer(self, after: int) -> str:
             entries, next_after = history.newer(after)
-            return json.dumps({"items": entries, "after": next_after}, ensure_ascii=False)
-
-        @Slot(result=str)
-        def getMicrophoneState(self) -> str:
-            return json.dumps(microphone_state(), ensure_ascii=False)
-
-        @Slot(result=str)
-        def getAgentStatus(self) -> str:
-            return self.agent_status
-
-        @Slot(result=str)
-        def getConversationMetadata(self) -> str:
-            return json.dumps(self.conversation_metadata, ensure_ascii=False)
+            return json.dumps({"items": entries, "after": next_after,
+                               "before": min(max(0, after), len(history))}, ensure_ascii=False)
 
         @Slot()
         def ready(self) -> None:
             self.ready_for_events = True
             while self.pending_events:
                 self.eventReceived.emit(json.dumps(self.pending_events.popleft(), ensure_ascii=False))
+            while self.pending_navigations:
+                self.navigationRequested.emit(self.pending_navigations.popleft())
 
-        @Slot(bool, int)
-        def setMicrophoneMuted(self, muted: bool, generation: int) -> None:
-            self.microphoneToggleRequested.emit(muted, generation)
+    class ConversationPage(QWebEnginePage):
+        def __init__(self, profile: object, parent: object) -> None:
+            super().__init__(profile, parent)
+            self.initial_document_pending = True
 
-        @Slot(str)
-        def submitMessage(self, text: str) -> None:
-            text = text.strip()
-            if text:
-                self.messageSubmitted.emit(text)
+        def acceptNavigationRequest(self, url: QUrl, navigation_type: object,
+                                    is_main_frame: bool) -> bool:
+            if is_main_frame and self.initial_document_pending and url.scheme().lower() == "data":
+                self.initial_document_pending = False
+                return True
+            return False
+
+        def createWindow(self, window_type: object) -> object:
+            return None
 
     class Window(QMainWindow):
         closed = Signal()
@@ -186,16 +218,110 @@ def create_conversation_window(history: ConversationHistory, settings: object,
             self.setWindowTitle("BattleGazer — Conversation")
             self.setMinimumSize(480, 400)
             self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+
+            self.web_profile = QWebEngineProfile(self)
+            self.offline_interceptor = OfflineInterceptor(self.web_profile)
+            self.web_profile.setUrlRequestInterceptor(self.offline_interceptor)
             self.view = QWebEngineView(self)
-            self.view.page().setBackgroundColor(Qt.GlobalColor.transparent)
-            channel = QWebChannel(self.view.page())
+            page = ConversationPage(self.web_profile, self.view)
+            self.view.setPage(page)
+            page.setBackgroundColor(Qt.GlobalColor.transparent)
+            web_settings = page.settings()
+            for setting in (
+                    QWebEngineSettings.WebAttribute.JavascriptCanOpenWindows,
+                    QWebEngineSettings.WebAttribute.PluginsEnabled,
+                    QWebEngineSettings.WebAttribute.JavascriptCanAccessClipboard,
+                    QWebEngineSettings.WebAttribute.JavascriptCanPaste,
+                    QWebEngineSettings.WebAttribute.LocalContentCanAccessFileUrls,
+                    QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls,
+                    QWebEngineSettings.WebAttribute.HyperlinkAuditingEnabled,
+                    QWebEngineSettings.WebAttribute.FullScreenSupportEnabled):
+                web_settings.setAttribute(setting, False)
+            page.featurePermissionRequested.connect(
+                lambda origin, feature: page.setFeaturePermission(
+                    origin, feature, QWebEnginePage.PermissionPolicy.PermissionDeniedByUser
+                )
+            )
+            page.permissionRequested.connect(lambda permission: permission.deny())
+            page.newWindowRequested.connect(lambda request: None)
+
             self.web_bridge = WebBridge()
+            channel = QWebChannel(page)
             channel.registerObject("bridge", self.web_bridge)
-            self.view.page().setWebChannel(channel)
-            self.setCentralWidget(self.view)
-            self.setStyleSheet("QMainWindow{background:#101319;border:1px solid #28303a}")
-            self.web_bridge.microphoneToggleRequested.connect(self._set_microphone_muted)
-            self.web_bridge.messageSubmitted.connect(submit_message)
+            page.setWebChannel(channel)
+            self.web_channel = channel
+
+            root = QWidget(self)
+            layout = QVBoxLayout(root)
+            layout.setContentsMargins(0, 0, 0, 0)
+            layout.setSpacing(0)
+            header = QWidget(root)
+            header.setObjectName("conversationHeader")
+            header_layout = QHBoxLayout(header)
+            header_layout.setContentsMargins(18, 10, 18, 10)
+            header_layout.setSpacing(10)
+            identity = QVBoxLayout()
+            identity.setSpacing(2)
+            self.provider_model = QLabel("Provider · Model", header)
+            self.provider_model.setObjectName("providerModel")
+            self.context_tokens = QLabel("Context unavailable", header)
+            self.context_tokens.setObjectName("contextTokens")
+            self.agent_status = QLabel("Ready", header)
+            self.agent_status.setObjectName("agentStatus")
+            identity.addWidget(self.provider_model)
+            identity.addWidget(self.context_tokens)
+            identity.addWidget(self.agent_status)
+            header_layout.addLayout(identity)
+            header_layout.addStretch(1)
+            self.microphone_status = QLabel("Muted · microphone off", header)
+            self.microphone_status.setObjectName("microphoneStatus")
+            header_layout.addWidget(self.microphone_status)
+            self.microphone_button = QPushButton("Enable microphone", header)
+            self.microphone_button.setObjectName("microphoneButton")
+            self.microphone_button.clicked.connect(self._toggle_microphone)
+            header_layout.addWidget(self.microphone_button)
+            layout.addWidget(header)
+            layout.addWidget(self.view, 1)
+
+            composer = QWidget(root)
+            composer.setObjectName("nativeComposer")
+            composer_layout = QHBoxLayout(composer)
+            composer_layout.setContentsMargins(18, 10, 18, 10)
+            composer_layout.setSpacing(10)
+            self.message_input = MessageComposer(composer)
+            self.message_input.setObjectName("messageInput")
+            self.message_input.setPlaceholderText("Write a message…")
+            self.message_input.setMinimumHeight(42)
+            self.message_input.setMaximumHeight(140)
+            self.message_input.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            self.message_input.textChanged.connect(self._resize_composer)
+            self.message_input.send_requested.connect(self._submit_message)
+            self.send_button = QPushButton("Send", composer)
+            self.send_button.setObjectName("sendButton")
+            self.send_button.clicked.connect(self._submit_message)
+            composer_layout.addWidget(self.message_input, 1)
+            composer_layout.addWidget(self.send_button)
+            layout.addWidget(composer)
+            self.setCentralWidget(root)
+            self.setStyleSheet("""
+                QMainWindow, QWidget { background: #101319; color: #edf1f6; }
+                #conversationHeader, #nativeComposer { background: #171b23; }
+                #conversationHeader { border-bottom: 1px solid #28303a; }
+                #nativeComposer { border-top: 1px solid #28303a; }
+                #providerModel { font-size: 14px; font-weight: 600; }
+                #contextTokens, #agentStatus, #microphoneStatus { color: #929dab; font-size: 11px; }
+                #microphoneButton, #sendButton { border: 1px solid #3a4651; border-radius: 10px;
+                    background: #222a34; padding: 8px 12px; }
+                #microphoneButton:hover, #sendButton:hover { background: #2b3540; }
+                #messageInput { border: 1px solid #37414d; border-radius: 10px;
+                    background: #11151b; padding: 8px 10px; }
+                #messageInput:focus { border-color: #5d998b; }
+                #sendButton { background: #365e58; }
+            """)
+            initial_metadata = conversation_metadata() if conversation_metadata else {}
+            self.set_conversation_metadata(initial_metadata)
+            self.set_microphone_state(microphone_state())
+
             geometry = settings.value("geometry")
             if geometry is not None:
                 self.restoreGeometry(geometry)
@@ -208,11 +334,27 @@ def create_conversation_window(history: ConversationHistory, settings: object,
                         self.move(saved_position)
                 else:
                     self.resize(920, 760)
-
                 screen = QApplication.primaryScreen()
                 if screen is not None:
                     self.move(screen.availableGeometry().center() - self.rect().center())
             self.view.setHtml(HTML)
+
+        def _toggle_microphone(self) -> None:
+            state = dict(microphone_state())
+            generation = state.get("request_generation", 0)
+            if isinstance(generation, bool) or not isinstance(generation, int):
+                generation = 0
+            set_microphone_muted(state.get("muted") is False, generation + 1)
+
+        def _submit_message(self) -> None:
+            text = self.message_input.toPlainText().strip()
+            if text:
+                submit_message(text)
+                self.message_input.clear()
+
+        def _resize_composer(self) -> None:
+            height = round(self.message_input.document().size().height()) + 20
+            self.message_input.setFixedHeight(max(42, min(140, height)))
 
         def publish(self, item: Mapping[str, object]) -> None:
             normalized = dict(item)
@@ -224,23 +366,36 @@ def create_conversation_window(history: ConversationHistory, settings: object,
         def is_ready(self) -> bool:
             return self.web_bridge.ready_for_events
 
-        @Slot(bool, int)
-        def _set_microphone_muted(self, muted: bool, generation: int) -> None:
-            state = set_microphone_muted(muted, generation)
-            self.web_bridge.microphoneState.emit(json.dumps(dict(state), ensure_ascii=False))
+        def navigate_to_message(self, identifier: str) -> None:
+            if self.web_bridge.ready_for_events:
+                self.web_bridge.navigationRequested.emit(identifier)
+            else:
+                self.web_bridge.pending_navigations.append(identifier)
 
         def set_microphone_state(self, state: Mapping[str, object]) -> None:
-            self.web_bridge.microphoneState.emit(json.dumps(dict(state), ensure_ascii=False))
+            muted = state.get("muted") is True
+            pending = state.get("pending") is True
+            available = state.get("available") is True
+            self.microphone_button.setText("Enable microphone" if muted else "Mute microphone")
+            self.microphone_status.setText(
+                "Muted · microphone off" if muted else
+                "Starting microphone…" if pending else
+                "Listening" if available else "Voice unavailable"
+            )
 
         def set_agent_status(self, status: str) -> None:
-            self.web_bridge.agent_status = status
-            self.web_bridge.agentStatus.emit(status)
+            self.agent_status.setText(status)
 
         def set_conversation_metadata(self, metadata: Mapping[str, object]) -> None:
-            self.web_bridge.conversation_metadata = dict(metadata)
-            self.web_bridge.conversationMetadata.emit(
-                json.dumps(self.web_bridge.conversation_metadata, ensure_ascii=False)
-            )
+            provider = metadata.get("provider", "Provider")
+            model = metadata.get("model", "Model")
+            self.provider_model.setText(f"{provider} · {model}")
+            count = metadata.get("context_tokens")
+            if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
+                compact = f"{count / 1000:.1f}k" if count >= 1000 else str(count)
+                self.context_tokens.setText(f"≈{compact} tokens")
+            else:
+                self.context_tokens.setText("Context unavailable")
 
         def closeEvent(self, event: object) -> None:
             settings.setValue("geometry", self.saveGeometry())

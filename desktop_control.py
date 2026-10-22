@@ -83,9 +83,13 @@ def main() -> None:
     text.add_argument("text")
     event = add_command("conversation-event")
     event.add_argument("event", help="JSON conversation event object")
-    microphone = add_command("microphone")
-    microphone.add_argument("--muted", choices=("on", "off"), required=True)
+    add_command("mute")
     add_command("conversation-window")
+    geometry = add_command("set-conversation-geometry")
+    geometry.add_argument("x", type=int)
+    geometry.add_argument("y", type=int)
+    geometry.add_argument("width", type=int)
+    geometry.add_argument("height", type=int)
     status = add_command("status")
     status.add_argument("--user", default="")
     status.add_argument("--agent", default="")
@@ -120,10 +124,12 @@ def main() -> None:
             request["event"] = json.loads(args.event)
         except json.JSONDecodeError as exc:
             parser.error(f"invalid event JSON: {exc}")
-    elif args.command == "microphone":
-        request = {"command": "set_microphone_muted", "muted": args.muted == "on"}
+    elif args.command == "mute":
+        request = {"command": "mute_microphone"}
     elif args.command == "conversation-window":
         request = {"command": "conversation_window"}
+    elif args.command == "set-conversation-geometry":
+        request.update(x=args.x, y=args.y, width=args.width, height=args.height)
 
     try:
         result = send_command(request, args.socket)

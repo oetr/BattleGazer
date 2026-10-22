@@ -29,7 +29,7 @@ import numpy as np
 from gaze_filter import OneEuroGazeFilter
 import torch
 from torch import nn
-from PySide6.QtCore import Qt, QThread, QTimer, Signal, QObject, Slot, QBuffer, QIODevice
+from PySide6.QtCore import Qt, QThread, QTimer, Signal, QObject, Slot, QBuffer, QIODevice, QPoint
 from PySide6.QtGui import QColor, QCursor, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QApplication, QWidget
 
@@ -278,10 +278,8 @@ class DesktopController:
                 return {"ok": True, **self.desktop.microphone_state()}
             if command == "take_typed_messages":
                 return {"ok": True, "messages": self.desktop.take_typed_messages()}
-            if command == "set_microphone_muted":
-                return {"ok": True, **self.desktop.set_microphone_muted(
-                    request.get("muted"), request.get("request_generation")
-                )}
+            if command == "mute_microphone":
+                return {"ok": True, **self.desktop.mute_microphone()}
             if command == "speech_events":
                 since = request.get("since")
                 if isinstance(since, bool) or not isinstance(since, int) or since < 0:
@@ -311,6 +309,19 @@ class DesktopController:
                 return {"ok": True}
             if command == "conversation_window":
                 return {"ok": True, **self.desktop.show_conversation_window()}
+            if command == "set_conversation_geometry":
+                return {"ok": True, **self.desktop.set_conversation_geometry(
+                    request.get("x"), request.get("y"), request.get("width"), request.get("height")
+                )}
+            if command == "navigate_conversation":
+                query = request.get("query")
+                if not isinstance(query, str) or not query.strip():
+                    raise ValueError("query must be a non-empty string")
+                identifier = self.desktop.conversation_history.find_latest(query)
+                if identifier is None:
+                    raise ValueError(f'No conversation message matched "{query}"')
+                self.desktop.conversation_window.navigate_to_message(identifier)
+                return {"ok": True, "id": identifier}
             raise ValueError(f"Unknown command: {command}")
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
@@ -357,7 +368,7 @@ class TimedScroller(QObject):
         self.sent_x = self.sent_y = 0
 
     def start(self, dx: int, dy: int, duration: float) -> None:
-        self.timer.stop()
+        self.stop()
         self.dx, self.dy = dx, dy
         self.sent_x = self.sent_y = 0
         if duration <= 0:
@@ -366,6 +377,11 @@ class TimedScroller(QObject):
         self.started_at = time.monotonic()
         self.duration = duration
         self.timer.start(16)
+
+    def stop(self) -> None:
+        self.timer.stop()
+        self.dx = self.dy = 0
+        self.sent_x = self.sent_y = 0
 
     @Slot()
     def tick(self) -> None:
@@ -875,12 +891,12 @@ class OverlayApplication:
         from conversation_window import ConversationHistory, create_conversation_window
         from PySide6.QtCore import QSettings
         self.conversation_history = ConversationHistory()
-        self.microphone_muted = False
+        self.microphone_muted = True
         self.microphone_available = False
         self.microphone_status = "Voice starting"
         self.microphone_request_generation = 0
         self.microphone_pending = False
-        self._microphone_requested_muted = False
+        self._microphone_requested_muted = True
         self.pending_typed_messages: list[str] = []
         self.pending_typed_ids: list[str] = []
         self.conversation_metadata_state: dict[str, object] = {}
@@ -905,13 +921,13 @@ class OverlayApplication:
                 endpointing_mode=args.voice_endpointing,
                 on_transcription=self.voice_updates.update.emit,
                 on_state=self.voice_updates.update.emit,
+                muted=True,
                 snapshot=self._voice_desktop_snapshot,
             )
             self.microphone = MicrophoneCapture(os.environ.get("BATTLEGAZER_AUDIO_DEVICE"))
             self.microphone.audioData.connect(self.voice.enqueue_audio)
             self.microphone.errorOccurred.connect(self._microphone_error)
             self.microphone.stateChanged.connect(self._microphone_state_changed)
-            self.microphone.start()
             self.voice.start()
         except (ImportError, OSError, RuntimeError, ValueError) as exc:
             if self.microphone is not None:
@@ -1007,7 +1023,9 @@ class OverlayApplication:
             generation = update.get("request_generation", self.microphone_request_generation)
             if isinstance(generation, bool) or not isinstance(generation, int):
                 return
-            self.microphone_available = update.get("available") is True
+            self.microphone_available = (
+                update.get("available") is True and not self.microphone_requested_muted
+            )
             if generation >= self.microphone_request_generation:
                 acknowledged = update.get("acknowledged_muted", update.get("muted"))
                 if isinstance(acknowledged, bool):
@@ -1025,6 +1043,8 @@ class OverlayApplication:
 
     def _microphone_state_changed(self, state: str) -> None:
         if state not in ("ActiveState", "IdleState"):
+            return
+        if self.microphone_requested_muted or self.microphone_muted:
             return
         if self.microphone is not None and self.microphone.audio_source is not None:
             if self.microphone.audio_source.error().name != "NoError":
@@ -1064,6 +1084,22 @@ class OverlayApplication:
             raise ValueError("microphone generation must be a non-negative integer")
         if generation < self.microphone_request_generation:
             return self.current_microphone_state()
+        if not muted:
+            microphone = getattr(self, "microphone", None)
+            if microphone is None:
+                raise RuntimeError("Microphone capture is unavailable")
+            if microphone.audio_source is None:
+                microphone.start()
+            self.microphone_available = True
+            if getattr(self, "voice", None) is not None:
+                self.voice.set_microphone_available(True)
+        else:
+            microphone = getattr(self, "microphone", None)
+            if microphone is not None:
+                microphone.stop()
+            self.microphone_available = False
+            if getattr(self, "voice", None) is not None:
+                self.voice.set_microphone_available(False)
         self.microphone_request_generation = generation
         self._microphone_requested_muted = muted
         voice = getattr(self, "voice", None)
@@ -1076,6 +1112,9 @@ class OverlayApplication:
             )
         self.conversation_window.set_microphone_state(self.current_microphone_state())
         return self.current_microphone_state()
+
+    def mute_microphone(self) -> dict[str, object]:
+        return self.set_microphone_muted(True)
 
     def submit_typed_message(self, text: str) -> None:
         text = text.strip()
@@ -1124,6 +1163,22 @@ class OverlayApplication:
         self.conversation_window.raise_()
         return {"visible": True}
 
+    def set_conversation_geometry(self, x: object, y: object,
+                                  width: object, height: object) -> dict[str, object]:
+        values = (x, y, width, height)
+        if any(isinstance(value, bool) or not isinstance(value, int) for value in values):
+            raise ValueError("window geometry must use integer coordinates and dimensions")
+        x, y, width, height = values
+        if width < 480 or height < 400 or width > 10000 or height > 10000:
+            raise ValueError("window width and height must be within 480..10000 and 400..10000")
+        from PySide6.QtCore import QRect
+        rect = QRect(x, y, width, height)
+        displays = [screen.availableGeometry() for screen in self.application.screens()]
+        if not any(display.contains(rect) for display in displays):
+            raise ValueError("conversation window must remain within a usable display")
+        self.conversation_window.setGeometry(rect)
+        return {"geometry": [x, y, width, height]}
+
     def desktop_state(self) -> dict[str, object]:
         gaze = None if self.filtered_point is None else global_to_monitor_local(
             self.screen_geometries, *self.filtered_point
@@ -1147,6 +1202,7 @@ class OverlayApplication:
 
     def move_pointer(self, monitor: object, x: object, y: object) -> dict[str, object]:
         global_x, global_y = monitor_local_to_global(self.screen_geometries, monitor, x, y)
+        self.assert_mouse_target_allowed(global_x, global_y)
         from pynput.mouse import Controller
         Controller().position = (global_x, global_y)
         local_position = global_to_monitor_local(self.screen_geometries, global_x, global_y)
@@ -1156,6 +1212,7 @@ class OverlayApplication:
         current = QCursor.pos()
         target_x = round(current.x() + self._number(dx, "dx"))
         target_y = round(current.y() + self._number(dy, "dy"))
+        self.assert_mouse_target_allowed(target_x, target_y)
         target = global_to_monitor_local(self.screen_geometries, target_x, target_y)
         if target is None:
             raise ValueError("Pointer target is outside all monitors")
@@ -1169,16 +1226,31 @@ class OverlayApplication:
             raise ValueError("count must be an integer from 1 to 3")
         mouse = Controller()
         position = mouse.position
+        self.assert_mouse_target_allowed(*position)
         mouse.click(getattr(Button, button), count)
         mouse_local = global_to_monitor_local(self.screen_geometries, *position)
         return {"button": button, "count": count, "monitor": None if mouse_local is None else mouse_local["monitor"],
                 "mouse": mouse_local}
 
     def _emit_wheel_notches(self, dx: int, dy: int) -> None:
+        position = QCursor.pos()
+        try:
+            self.assert_mouse_target_allowed(position.x(), position.y())
+        except ValueError:
+            scroller = getattr(self, "timed_scroller", None)
+            if scroller is not None:
+                scroller.stop()
+            return
         from pynput.mouse import Controller
         Controller().scroll(dx, dy)
 
     def _emit_scroll(self, dx: int, dy: int) -> None:
+        position = QCursor.pos()
+        try:
+            self.assert_mouse_target_allowed(position.x(), position.y())
+        except ValueError:
+            self.timed_scroller.stop()
+            return
         self.scroll_output.emit(dx, dy)
 
     def scroll(self, dx: object, dy: object, duration: object = 0.35) -> dict[str, object]:
@@ -1193,14 +1265,17 @@ class OverlayApplication:
             raise ValueError("duration must be a finite number of seconds")
         if not 0 <= duration <= 10:
             raise ValueError("duration must be between 0 and 10 seconds")
+        position = QCursor.pos()
+        self.assert_mouse_target_allowed(position.x(), position.y())
         self.timed_scroller.start(dx, dy, float(duration))
         return {"dx": dx, "dy": dy, "duration": duration, "units": "nominal_pixels",
                 "high_resolution": self.scroll_output.high_resolution}
 
     def press_keys(self, keys: object) -> dict[str, object]:
-        from pynput.keyboard import Controller, Key
         if not isinstance(keys, list) or not keys or any(not isinstance(key, str) for key in keys):
             raise ValueError("keys must be a non-empty list of key names")
+        self.assert_keyboard_target_allowed()
+        from pynput.keyboard import Controller, Key
         modifiers = []
         for name in keys[:-1]:
             canonical = MODIFIER_KEYS.get(name.lower())
@@ -1233,9 +1308,57 @@ class OverlayApplication:
     def type_text(self, text: object) -> dict[str, object]:
         if not isinstance(text, str):
             raise ValueError("text must be a string")
+        self.assert_keyboard_target_allowed()
         from pynput.keyboard import Controller
         Controller().type(text)
         return {"characters": len(text)}
+
+    def is_protected_point(self, x: object, y: object) -> bool:
+        window = getattr(self, "conversation_window", None)
+        if window is None or not window.isVisible():
+            return False
+        point = QPoint(round(float(x)), round(float(y)))
+        if window.frameGeometry().contains(point):
+            return True
+        for popup in getattr(self, "protected_windows", ()):
+            if popup.isVisible() and popup.frameGeometry().contains(point):
+                return True
+        return False
+
+    def assert_mouse_target_allowed(self, x: object, y: object) -> None:
+        if self.is_protected_point(x, y):
+            raise ValueError("Protected BattleGazer window")
+
+    def assert_keyboard_target_allowed(self) -> None:
+        window = getattr(self, "conversation_window", None)
+        if window is None:
+            return
+        from PySide6.QtGui import QGuiApplication
+        from PySide6.QtWidgets import QApplication
+
+        focus_widget = QApplication.focusWidget()
+        if focus_widget is not None:
+            top_level = focus_widget.window()
+            if top_level is window or (
+                    hasattr(window, "isAncestorOf") and window.isAncestorOf(focus_widget)):
+                raise ValueError("Protected BattleGazer window")
+        focus_window = QGuiApplication.focusWindow()
+        protected_handle = window.windowHandle() if hasattr(window, "windowHandle") else None
+        if focus_window is not None and protected_handle is not None:
+            current = focus_window
+            while current is not None:
+                if current is protected_handle:
+                    raise ValueError("Protected BattleGazer window")
+                current = current.transientParent()
+        elif QApplication.activeWindow() is window:
+            raise ValueError("Protected BattleGazer window")
+        elif focus_window is not None and not hasattr(window, "windowHandle"):
+            return
+        elif focus_window is not None and protected_handle is None and window.isVisible():
+            raise ValueError("Protected BattleGazer window")
+        if (focus_widget is None and focus_window is None
+                and hasattr(window, "isVisible") and window.isVisible()):
+            raise ValueError("Keyboard target cannot be determined safely")
 
     def set_status(self, request: dict[str, object]) -> dict[str, object]:
         lines = tuple(request.get(key, "") for key in ("user", "agent", "action"))

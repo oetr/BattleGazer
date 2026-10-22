@@ -1,4 +1,4 @@
-from _markdown_bundle import MARKDOWN_LIBRARIES
+from _markdown_bundle import MARKDOWN_LIBRARIES, HIGHLIGHT_JS
 from _qt_webchannel import QT_WEBCHANNEL_JS
 
 
@@ -19,7 +19,7 @@ STYLES = r'''
 html, body { height: 100%; margin: 0; background: var(--page); color: var(--text);
   font-family: Inter, "Segoe UI", system-ui, -apple-system, sans-serif; }
 body { overflow: hidden; }
-#app { height: 100%; display: flex; flex-direction: column; }
+#app { height: 100%; min-width: 0; display: flex; flex-direction: column; }
 .toolbar { min-height: 62px; flex: none; display: flex; align-items: center; gap: 12px; padding: 0 20px;
   background: var(--bar); border-bottom: 1px solid var(--line); }
 .brand-wrap { display: flex; min-width: 0; flex-direction: column; }
@@ -40,9 +40,9 @@ button { color: inherit; font: inherit; }
   stroke-linecap: round; stroke-linejoin: round; }
 .mic .slash { display: none; }
 .mic.muted .slash { display: block; }
-.feed { position: relative; flex: 1; overflow: auto; overscroll-behavior: contain; scrollbar-color: #3c4652 transparent;
+.feed { position: relative; min-width: 0; flex: 1; overflow: auto; overscroll-behavior: contain; scrollbar-color: #3c4652 transparent;
   scrollbar-width: thin; padding: 16px clamp(14px, 4vw, 56px) 22px; }
-.stream { display: block; max-width: 1100px; margin: 0 auto; }
+.stream { display: block; min-width: 0; max-width: 1100px; margin: 0 auto; }
 .entry { display: flex; width: 100%; margin-bottom: 12px; animation: appear .16s ease-out; }
 .entry.agent { justify-content: flex-start; }
 .entry.user { justify-content: flex-end; }
@@ -68,15 +68,25 @@ button { color: inherit; font: inherit; }
 .agent .bubble li + li { margin-top: 2px; }
 .agent .bubble blockquote { margin: 8px 0; padding-left: 10px; border-left: 2px solid #52616f; color: var(--muted); }
 .agent .bubble blockquote p { margin-bottom: 4px; }
-.agent .bubble pre { max-width: 100%; overflow-x: auto; margin: 7px 0; padding: 9px 10px; border-radius: 7px;
+.agent .bubble img { display: block; max-width: 100%; height: auto; }
+.agent .bubble pre { min-width: 0; max-width: 100%; overflow-x: auto; margin: 7px 0; padding: 9px 10px; border-radius: 7px;
   background: #1a2029; white-space: pre; }
 .agent .bubble code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11.5px; }
 .agent .bubble pre code { font-size: 11.5px; }
-.agent .bubble table { display: block; width: 100%; max-width: 100%; margin: 7px 0; overflow-x: auto;
+.agent .bubble table { display: block; min-width: 0; width: 100%; max-width: 100%; margin: 7px 0; overflow-x: auto;
   border-collapse: collapse; font-size: 11.5px; }
 .agent .bubble th, .agent .bubble td { padding: 4px 7px; border: 1px solid var(--line); text-align: left; }
 .agent .bubble th { background: #1a2029; font-weight: 600; }
-.agent .bubble a { color: #8ed6c6; text-decoration: underline; text-underline-offset: 2px; }
+.agent .bubble a { color: #8ed6c6; overflow-wrap: anywhere; text-decoration: underline; text-underline-offset: 2px; }
+.agent .bubble :not(pre) > code { white-space: pre-wrap; overflow-wrap: anywhere; }
+.agent .bubble pre code { white-space: pre; }
+.agent .bubble .hljs { color: #d6deeb; background: transparent; }
+.agent .bubble .hljs-comment, .agent .bubble .hljs-quote { color: #718096; font-style: italic; }
+.agent .bubble .hljs-keyword, .agent .bubble .hljs-selector-tag, .agent .bubble .hljs-literal { color: #c792ea; }
+.agent .bubble .hljs-string, .agent .bubble .hljs-attr { color: #c3e88d; }
+.agent .bubble .hljs-number, .agent .bubble .hljs-built_in { color: #f78c6c; }
+.agent .bubble .hljs-title, .agent .bubble .hljs-function { color: #82aaff; }
+.agent .bubble .hljs-type, .agent .bubble .hljs-class { color: #ffcb6b; }
 .agent .bubble hr { border: 0; border-top: 1px solid var(--line); margin: 9px 0; }
 .bubble.draft { color: #b7c1ca; border: 1px dashed #53636c; background: #1b2b30; }
 .bubble.final { color: #c8d4d6; }
@@ -95,7 +105,7 @@ button { color: inherit; font: inherit; }
 .tool-row.cancelled { color: #717b87; opacity: .65; }
 .thinking-row { display: block; margin: 1px 0 8px; color: var(--muted); font-size: 11.5px; line-height: 1.35;
   overflow-wrap: anywhere; }
-.jump { position: fixed; bottom: 76px; left: 50%; transform: translateX(-50%); padding: 9px 14px; border: 1px solid #41515a;
+.jump { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); padding: 9px 14px; border: 1px solid #41515a;
   border-radius: 999px; background: #23343a; color: #d7eee7; box-shadow: 0 8px 28px #0006; cursor: pointer; font-size: 12px; }
 .jump:hover { background: #2b4449; }
 .composer { display: flex; flex: none; gap: 10px; padding: 13px clamp(18px, 5vw, 76px); border-top: 1px solid var(--line);
@@ -116,8 +126,6 @@ SCRIPT = r'''
   const feed = document.getElementById("feed");
   const stream = document.getElementById("stream");
   const jump = document.getElementById("jump");
-  const microphone = document.getElementById("mic");
-  const input = document.getElementById("message-input");
   const rows = new Map();
   const models = new Map();
   let visibleIds = [];
@@ -130,24 +138,23 @@ SCRIPT = r'''
   let initialized = false;
   let following = true;
   let api = null;
-  let requestGeneration = 0;
-  let requestedMuted = false;
-  let acknowledgedMuted = false;
 
   const svgNamespace = "http://www.w3.org/2000/svg";
   const toolIconShapes = {
     screenshot_gaze: [["path", { d: "M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z" }],
       ["circle", { cx: "12", cy: "12", r: "3" }]],
-    screenshot_pointer: [["path", { d: "M5 3 18 14l-6 1-3 6L5 3Z" }],
-      ["path", { d: "M18 4v4m-2-2h4M19 17v4m-2-2h4" }]],
+    screenshot_pointer: [["path", { d: "M4 2 18 13l-6 1-3 7L4 2Z" }],
+      ["path", { d: "M3 17v4h5m8-14h5v5" }]],
     screenshot_monitor: [["rect", { x: "3", y: "4", width: "18", height: "13", rx: "1.5" }],
       ["path", { d: "M8 21h8m-4-4v4" }]],
     desktop_state: [["rect", { x: "2.5", y: "4", width: "19", height: "15", rx: "2" }],
       ["path", { d: "M10 21h4m-2-2v2m0-13v5m0 3h.01" }]],
-    move_pointer: [["path", { d: "M5 3 18 14l-6 1-3 6L5 3Z" }]],
-    move_pointer_delta: [["path", { d: "M5 3 18 14l-6 1-3 6L5 3Z" }]],
-    click: [["path", { d: "M7 3v10m0-6h3m-3 2h3m-3 2h3m2-5v8a4 4 0 0 1-8 0V9a4 4 0 0 1 8 0Z" }]],
-    click_in_screenshot: [["path", { d: "M7 3v10m0-6h3m-3 2h3m-3 2h3m2-5v8a4 4 0 0 1-8 0V9a4 4 0 0 1 8 0Z" }]],
+    move_pointer: [["path", { d: "M4 2 18 13l-6 1-3 7L4 2Z" }]],
+    move_pointer_delta: [["path", { d: "M4 2 18 13l-6 1-3 7L4 2Z" }]],
+    click: [["path", { d: "M4 2 18 13l-6 1-3 7L4 2Z" }],
+      ["path", { d: "M17 3v4m-2-2h4m1 7v4m-2-2h4" }]],
+    click_in_screenshot: [["path", { d: "M4 2 18 13l-6 1-3 7L4 2Z" }],
+      ["path", { d: "M17 3v4m-2-2h4m1 7v4m-2-2h4" }]],
     scroll: [["path", { d: "m7 8 5-5 5 5M12 3v18m-5-5 5 5 5-5" }]],
     press_keys: [["rect", { x: "2.5", y: "5", width: "19", height: "14", rx: "2" }],
       ["path", { d: "M6 9h.01M9 9h.01M12 9h.01M15 9h.01M18 9h.01M6 12h.01M9 12h.01M12 12h.01M15 12h.01M18 12h.01M8 15h8" }]],
@@ -217,7 +224,14 @@ SCRIPT = r'''
     text.className = "message-text";
     const messageText = typeof item.text === "string" ? item.text : "";
     if (item.type === "message" && item.role === "assistant") {
-      text.innerHTML = DOMPurify.sanitize(marked.parse(messageText), { USE_PROFILES: { html: true } });
+      text.innerHTML = DOMPurify.sanitize(marked.parse(messageText), {
+        USE_PROFILES: { html: true },
+        FORBID_TAGS: ["script", "style", "iframe", "form", "button", "input", "textarea"],
+        FORBID_ATTR: ["style"]
+      });
+      text.querySelectorAll("pre code").forEach((block) => {
+        if (window.hljs && !block.dataset.highlighted) window.hljs.highlightBlock(block);
+      });
     } else {
       setText(text, messageText);
     }
@@ -433,78 +447,38 @@ SCRIPT = r'''
     }
   }
 
-  function setMicrophoneState(state, detail) {
-    if (typeof state === "string") {
-      try { state = JSON.parse(state); } catch (_) { state = {}; }
-    }
-    if (typeof state === "boolean") state = { muted: state, available: true, status: detail || "" };
-    state = state || {};
-    const generation = state.request_generation;
-    if (Number.isInteger(generation) && generation < requestGeneration) return;
-    if (Number.isInteger(generation)) requestGeneration = generation;
-    acknowledgedMuted = typeof state.acknowledged_muted === "boolean"
-      ? state.acknowledged_muted : !!state.muted;
-    if (typeof state.requested_muted === "boolean") requestedMuted = state.requested_muted;
-    else if (Number.isInteger(generation) && generation > 0) requestedMuted = acknowledgedMuted;
-    const pending = state.pending === true;
-    microphone.classList.toggle("muted", acknowledgedMuted);
-    microphone.classList.toggle("pending", pending);
-    microphone.setAttribute("aria-label", acknowledgedMuted ? "Unmute microphone" : "Mute microphone");
-    microphone.title = acknowledgedMuted ? "Unmute microphone" : "Mute microphone";
-    document.getElementById("mic-label").textContent = pending
-      ? (requestedMuted ? "Muting…" : "Unmuting…")
-      : (acknowledgedMuted ? "Microphone muted" : "Microphone on");
-    const available = state.available !== false;
-    const dot = document.getElementById("voice-dot");
-    const rawStatus = typeof state.status === "string" ? state.status : "";
-    const failed = rawStatus === "Voice error";
-    const label = failed ? "Voice error"
-      : acknowledgedMuted ? "Muted"
-      : rawStatus === "Connecting to voice service" || rawStatus === "Voice starting" ? "Starting…"
-      : !available ? "Voice unavailable"
-      : "Listening";
-    dot.className = `dot${available && !acknowledgedMuted ? " active" : ""}${failed ? " error" : ""}`;
-    setText(document.getElementById("voice-label"), pending
-      ? (requestedMuted ? "Muting…" : "Unmuting…") : label);
-  }
-
-  function resizeInput() {
-    input.style.height = "auto";
-    input.style.height = `${Math.min(input.scrollHeight, 140)}px`;
-  }
-
-  document.getElementById("composer").addEventListener("submit", (event) => {
-    event.preventDefault();
-    const text = input.value.trim();
-    if (text && api) {
-      api.submitMessage(text);
-      input.value = "";
-      resizeInput();
-    }
-  });
-  input.addEventListener("input", resizeInput);
-  input.addEventListener("keydown", (event) => {
-    if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
-      event.preventDefault();
-      document.getElementById("composer").requestSubmit();
-    }
-  });
-  microphone.addEventListener("click", () => {
-    if (!api) return;
-    requestedMuted = !requestedMuted;
-    requestGeneration += 1;
-    setMicrophoneState({
-      muted: acknowledgedMuted,
-      requested_muted: requestedMuted,
-      request_generation: requestGeneration,
-      pending: true,
-      available: true,
-      status: acknowledgedMuted ? "Muted" : "Listening"
+  function navigateToMessage(messageId) {
+    if (typeof messageId !== "string" || !api) return;
+    api.getHistoryIndex(messageId, (index) => {
+      if (!Number.isInteger(index) || index < 0) return;
+      const start = Math.max(0, index - 20);
+      const end = Math.min(historyLength, start + 40);
+      api.loadOlder(end, (raw) => {
+        try {
+          const response = parseResponse(raw);
+          const items = response.items || [];
+          models.clear();
+          rows.clear();
+          visibleIds = [];
+          pendingNewIds = [];
+          stream.replaceChildren();
+          renderedStart = Number(response.before) || 0;
+          for (const item of items) {
+            models.set(item.id, item);
+            appendVisible(item.id, false);
+          }
+          const target = rows.get(messageId);
+          if (target) {
+            target.scrollIntoView({ behavior: "smooth", block: "center" });
+            following = false;
+            updateJump();
+          }
+        } catch (_) { /* Ignore malformed history slices. */ }
+      });
     });
-    api.setMicrophoneMuted(requestedMuted, requestGeneration);
-  });
+  }
+
   jump.addEventListener("click", jumpToLatest);
-  resizeInput();
   feed.addEventListener("scroll", () => {
     if (atBottom()) {
       if (renderedStart + visibleIds.length < historyLength) {
@@ -527,15 +501,8 @@ SCRIPT = r'''
         acceptEvent(item);
         api.getHistoryLength((length) => { historyLength = Math.max(historyLength, Number(length) || 0); });
       });
-      api.microphoneState.connect(setMicrophoneState);
-      api.agentStatus.connect(setAgentStatus);
-      api.conversationMetadata.connect(setMetadata);
-      api.getAgentStatus(setAgentStatus);
-      api.getConversationMetadata(setMetadata);
+      api.navigationRequested.connect(navigateToMessage);
       api.ready();
-      api.getMicrophoneState((raw) => {
-        try { setMicrophoneState(parseResponse(raw)); } catch (_) { /* Ignore malformed startup state. */ }
-      });
       api.getHistoryLength((length) => { historyLength = Math.max(historyLength, Number(length) || 0); });
       api.getInitialHistory(applyInitialHistory);
     });
@@ -552,25 +519,11 @@ HTML = '''<!doctype html>
 <style>@@STYLES@@</style>
 <script>@@QT_WEBCHANNEL_JS@@</script>
 <script>@@MARKDOWN_LIBRARIES@@</script>
+<script>@@HIGHLIGHT_JS@@</script>
 </head>
 <body>
 <div id="app">
-  <header class="toolbar">
-    <div class="brand-wrap"><div class="brand"><span id="metadata-provider">Provider</span> · <span id="metadata-model">Model</span></div>
-      <div class="sub"><span id="metadata-context">Context unavailable</span> · <span id="agent-status">Conversation</span></div></div>
-    <div class="spacer"></div>
-    <div class="voice-status"><span class="dot" id="voice-dot"></span><span id="voice-label">Starting…</span></div>
-    <button class="mic" id="mic" aria-label="Mute microphone" title="Mute microphone">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="2" width="6" height="13" rx="3"></rect>
-        <path d="M5 10a7 7 0 0 0 14 0M12 17v5m-4 0h8"></path><path class="slash" d="M4 4l16 16"></path></svg>
-      <span id="mic-label">Microphone on</span>
-    </button>
-  </header>
   <main class="feed" id="feed" aria-live="polite"><div class="stream" id="stream"></div></main>
-  <form class="composer" id="composer">
-    <textarea id="message-input" placeholder="Write a message…" rows="1" aria-label="Message"></textarea>
-    <button class="send" type="submit" aria-label="Send message">Send</button>
-  </form>
   <button class="jump" id="jump" hidden>↓ &nbsp;Jump to latest</button>
 </div>
 <script>@@SCRIPT@@</script>
@@ -582,4 +535,5 @@ def conversation_html() -> str:
     return (HTML.replace("@@STYLES@@", STYLES)
             .replace("@@QT_WEBCHANNEL_JS@@", QT_WEBCHANNEL_JS)
             .replace("@@MARKDOWN_LIBRARIES@@", MARKDOWN_LIBRARIES)
+            .replace("@@HIGHLIGHT_JS@@", HIGHLIGHT_JS)
             .replace("@@SCRIPT@@", SCRIPT))
