@@ -20,26 +20,7 @@ html, body { height: 100%; margin: 0; background: var(--page); color: var(--text
   font-family: Inter, "Segoe UI", system-ui, -apple-system, sans-serif; }
 body { overflow: hidden; }
 #app { height: 100%; min-width: 0; display: flex; flex-direction: column; }
-.toolbar { min-height: 62px; flex: none; display: flex; align-items: center; gap: 12px; padding: 0 20px;
-  background: var(--bar); border-bottom: 1px solid var(--line); }
-.brand-wrap { display: flex; min-width: 0; flex-direction: column; }
-.brand { overflow: hidden; font-weight: 650; letter-spacing: .01em; font-size: 15px; text-overflow: ellipsis; white-space: nowrap; }
-.sub { margin-top: 2px; color: var(--muted); font-size: 11px; }
-.spacer { flex: 1; }
-.voice-status { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 12px; }
-.dot { width: 8px; height: 8px; border-radius: 50%; background: #798392; }
-.dot.active { background: var(--accent); box-shadow: 0 0 0 3px #78d3c022; }
-.dot.error { background: var(--error); }
 button { color: inherit; font: inherit; }
-.mic { display: flex; align-items: center; gap: 8px; padding: 9px 13px; border: 1px solid #3a4651;
-  border-radius: 11px; background: #222a34; cursor: pointer; font-size: 13px; }
-.mic:hover { background: #2b3540; border-color: #566372; }
-.mic.muted { color: #ffd3d2; border-color: #69444a; background: #33252a; }
-.mic.pending { outline: 1px dashed #efb369; outline-offset: 2px; }
-.mic svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.8;
-  stroke-linecap: round; stroke-linejoin: round; }
-.mic .slash { display: none; }
-.mic.muted .slash { display: block; }
 .feed { position: relative; min-width: 0; flex: 1; overflow: auto; overscroll-behavior: contain; scrollbar-color: #3c4652 transparent;
   scrollbar-width: thin; padding: 16px clamp(14px, 4vw, 56px) 22px; }
 .stream { display: block; min-width: 0; max-width: 1100px; margin: 0 auto; }
@@ -108,14 +89,6 @@ button { color: inherit; font: inherit; }
 .jump { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); padding: 9px 14px; border: 1px solid #41515a;
   border-radius: 999px; background: #23343a; color: #d7eee7; box-shadow: 0 8px 28px #0006; cursor: pointer; font-size: 12px; }
 .jump:hover { background: #2b4449; }
-.composer { display: flex; flex: none; gap: 10px; padding: 13px clamp(18px, 5vw, 76px); border-top: 1px solid var(--line);
-  background: var(--bar); }
-.composer textarea { flex: 1; min-width: 0; min-height: 40px; max-height: 140px; resize: none; overflow-y: auto;
-  padding: 10px 14px; border: 1px solid #37414d; border-radius: 11px; outline: none;
-  background: #11151b; color: var(--text); font: inherit; line-height: 1.4; }
-.composer textarea:focus { border-color: #5d998b; }
-.send { padding: 0 17px; border: 0; border-radius: 11px; background: #365e58; color: #e1f5ee; cursor: pointer; }
-.send:hover { background: #477b70; }
 @keyframes pulse { 50% { opacity: .45; } }
 @keyframes appear { from { opacity: .5; transform: translateY(3px); } to { opacity: 1; transform: translateY(0); } }
 '''
@@ -178,12 +151,6 @@ SCRIPT = r'''
     }
     return svg;
   }
-  const agentStatusLabel = (status) => ({
-    ready: "Ready", done: "Ready", thinking: "Thinking…", working: "Executing…",
-    listening: "Waiting for input", waiting: "Waiting for input",
-    error: "Attention needed", "tool error": "Attention needed", stopped: "Paused"
-  })[String(status || "").toLowerCase()] || "Ready";
-
   function createRow(item) {
     if (item.type === "tool") {
       const row = document.createElement("div");
@@ -423,28 +390,6 @@ SCRIPT = r'''
       following = true;
       updateJump();
     });
-  }
-
-  function setAgentStatus(status) {
-    setText(document.getElementById("agent-status"), agentStatusLabel(status));
-  }
-
-  function setMetadata(data) {
-    if (typeof data === "string") {
-      try { data = JSON.parse(data); } catch (_) { data = {}; }
-    }
-    data = data || {};
-    setText(document.getElementById("metadata-provider"),
-      typeof data.provider === "string" && data.provider ? data.provider : "Provider");
-    setText(document.getElementById("metadata-model"),
-      typeof data.model === "string" && data.model ? data.model : "Model");
-    const count = data.context_tokens;
-    if (Number.isSafeInteger(count) && count >= 0) {
-      const compact = count >= 1000 ? `${parseFloat((count / 1000).toFixed(1))}k` : String(count);
-      setText(document.getElementById("metadata-context"), `≈${compact} tokens`);
-    } else {
-      setText(document.getElementById("metadata-context"), "Context unavailable");
-    }
   }
 
   function navigateToMessage(messageId) {
