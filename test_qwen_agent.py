@@ -190,7 +190,7 @@ class QwenAgentTests(unittest.TestCase):
         self.assertIn('"mouse":{"monitor":1,"x":12,"y":34}', requests[1][-1]["content"])
 
     def test_coordinate_tool_and_screenshot_schemas_require_monitor_fields(self) -> None:
-        schemas = {item["function"]["name"]: item["function"]["parameters"] for item in qwen_agent.TOOLS}
+        schemas = {item["function"]["name"]: item["function"]["parameters"] for item in qwen_agent.ACTION_TOOLS}
         self.assertEqual(schemas["move_pointer"]["required"], ["monitor", "x", "y"])
         self.assertEqual(schemas["draw_overlay"]["required"], ["monitor", "elements"])
         self.assertIn("monitor", schemas["screenshot_monitor"]["properties"])
@@ -377,16 +377,17 @@ class QwenAgentTests(unittest.TestCase):
                              for message in reconsideration_request if message["role"] == "user"))
 
     def test_parallel_tools_overlap_but_input_actions_remain_serial(self) -> None:
-        for names, expected in (
-                (("desktop_state", "draw_overlay"), ["start", "start", "end", "end"]),
-                (("press_keys", "type_text"), ["start", "end", "start", "end"])):
-            with self.subTest(names=names):
+        for actions, expected in (
+                ([("desktop_state", {}), ("clear_overlays", {})], ["start", "start", "end", "end"]),
+                ([("press_keys", {"keys": ["t"]}), ("type_text", {"text": "hello"})],
+                 ["start", "end", "start", "end"])):
+            with self.subTest(actions=actions):
                 events = []
                 barrier = Barrier(2)
-                responses = iter(({"tool_calls": [
-                    {"id": "mode", "function": {"name": "set_tool_execution", "arguments": '{"mode":"parallel"}'}},
-                    *({"id": name, "function": {"name": name, "arguments": "{}"}} for name in names),
-                ]}, {"content": "Done."}))
+                responses = iter(({"tool_calls": [{"id": "plan", "function": {
+                    "name": "run_tools", "arguments": json.dumps({"mode": "parallel", "calls": [
+                        {"name": name, "arguments": arguments} for name, arguments in actions]})}}]},
+                    {"content": "Done."}))
 
                 def desktop(name, arguments):
                     events.append("start")
@@ -408,21 +409,21 @@ class QwenAgentTests(unittest.TestCase):
         stopped = Event()
         actions = []
         requests = []
-        enter = {"id": "enter", "function": {"name": "press_keys", "arguments": '{"keys":["enter"]}'}}
 
         def ask(messages, tools):
             requests.append(list(messages))
             if len(requests) == 1:
-                return {"tool_calls": [
-                    {"id": "typing", "function": {"name": "type_text", "arguments": '{"text":"long text"}'}},
-                    enter,
-                ]}
+                return {"tool_calls": [{"id": "plan", "function": {"name": "run_tools", "arguments": json.dumps({
+                    "mode": "sequential", "calls": [
+                        {"name": "type_text", "arguments": {"text": "long text"}},
+                        {"name": "press_keys", "arguments": {"keys": ["enter"]}},
+                    ]})}}]}
             if len(requests) == 2:
                 self.assertFalse(stopped.is_set())
                 self.assertIn("RUNNING CALLS", messages[-1]["content"])
-                self.assertIn('"id": "typing"', messages[-1]["content"])
+                self.assertIn('"id": "plan"', messages[-1]["content"])
                 voice.add("stop now")
-                return {"tool_calls": [enter, {"id": "stop", "function": {
+                return {"tool_calls": [{"id": "stop", "function": {
                     "name": "stop_all_tools", "arguments": "{}"}}]}
             self.assertTrue(stopped.is_set())
             return {"content": "Stopped."}
@@ -442,8 +443,10 @@ class QwenAgentTests(unittest.TestCase):
         self.assertEqual(run_turn(history, ask, desktop, voice=voice), "Stopped.")
         self.assertTrue(stopped.is_set())
         self.assertNotIn("press_keys", actions)
-        typing = next(message for message in history if message.get("tool_call_id") == "typing")
-        self.assertTrue(json.loads(typing["content"])["cancelled"])
+        plan = next(message for message in history if message.get("tool_call_id") == "plan")
+        result = json.loads(plan["content"])
+        self.assertTrue(result["cancelled"])
+        self.assertTrue(all(item["result"]["cancelled"] for item in result["results"]))
         converted = qwen_agent.codex_input(history)
         self.assertEqual([item["call_id"] for item in converted if item.get("type") == "function_call"],
                          [item["call_id"] for item in converted if item.get("type") == "function_call_output"])
@@ -472,6 +475,54 @@ class QwenAgentTests(unittest.TestCase):
 
         self.assertEqual(run_turn([], ask, desktop, voice=voice), "The tool failed.")
         self.assertEqual(len(requests), 3)
+
+    def test_batch_progress_and_images_survive_intervening_speech(self) -> None:
+        for deepseek in (False, True):
+            with self.subTest(deepseek=deepseek):
+                voice = FakeVoice()
+                release = Event()
+                actions = []
+                requests = []
+                steps = [{"name": "screenshot_monitor", "arguments": {"monitor": 0}},
+                         {"name": "desktop_state", "arguments": {}},
+                         {"name": "type_text", "arguments": {"text": "hello"}}]
+
+                def ask(messages, tools):
+                    requests.append(list(messages))
+                    if len(requests) == 1:
+                        return {"tool_calls": [{"id": "plan", "function": {"name": "run_tools",
+                            "arguments": json.dumps({"mode": "sequential", "calls": steps})}}]}
+                    if len(requests) == 2:
+                        content = messages[-1]["content"]
+                        text = content if isinstance(content, str) else content[0]["text"]
+                        self.assertIn("RUNNING BATCHES", text)
+                        self.assertIn('"capture_id"', text)
+                        self.assertTrue(any(part.get("type") == "image_url" for message in messages
+                                            if isinstance(message.get("content"), list)
+                                            for part in message["content"]))
+                        release.set()
+                        return {"content": ""}
+                    return {"content": "Done."}
+
+                def desktop(name, arguments):
+                    actions.append(name)
+                    if name == "screenshot_monitor":
+                        return {"ok": True, "image": "aW1hZ2U=", "mime_type": "image/png",
+                                "monitor": 0, "region": {"x": 0, "y": 0}, "width": 10, "height": 10}
+                    if name == "desktop_state":
+                        voice.add("great job")
+                        release.wait(2)
+                    return {"ok": True}
+
+                history = []
+                run_turn(history, ask, desktop, voice=voice, deepseek_screenshots=deepseek)
+                self.assertEqual(actions, [step["name"] for step in steps])
+                converted = qwen_agent.codex_input(history)
+                self.assertEqual([item["call_id"] for item in converted if item.get("type") == "function_call"], ["plan"])
+                self.assertEqual([item["call_id"] for item in converted if item.get("type") == "function_call_output"], ["plan"])
+                self.assertTrue(any(part.get("type") == "input_image" for item in converted
+                                    for field in ("content", "output") if isinstance(item.get(field), list)
+                                    for part in item[field]))
 
     def test_speech_arriving_together_is_batched_into_one_reconsideration(self) -> None:
         voice = FakeVoice()
@@ -633,7 +684,7 @@ class QwenAgentTests(unittest.TestCase):
         self.assertEqual(sent[-1], {"command": "screenshot_monitor", "monitor": 1,
                                     "x": 500, "y": 300, "width": 600, "height": 450,
                                     "mode": "desktop"})
-        move_tool = next(item["function"] for item in qwen_agent.TOOLS
+        move_tool = next(item["function"] for item in qwen_agent.ACTION_TOOLS
                          if item["function"]["name"] == "move_pointer")
         self.assertEqual(move_tool["parameters"]["required"], ["monitor", "x", "y"])
         self.assertIn("without manually adding the region origin", qwen_agent.SYSTEM_PROMPT)
@@ -1400,8 +1451,9 @@ class QwenAgentTests(unittest.TestCase):
     def test_codex_stream_becomes_battle_gazer_assistant_message(self) -> None:
         actions = [("press_keys", {"keys": ["t"]}), ("type_text", {"text": "/help"}),
                    ("press_keys", {"keys": ["enter"]})]
-        items = [{"type": "function_call", "call_id": str(index), "name": name, "arguments": json.dumps(arguments)}
-                 for index, (name, arguments) in enumerate(actions)]
+        items = [{"type": "function_call", "call_id": "plan", "name": "run_tools", "arguments": json.dumps({
+            "mode": "sequential", "calls": [{"name": name, "arguments": arguments}
+                                             for name, arguments in actions]})}]
         events = [{"type": "response.output_text.delta", "delta": "Checking."}]
         for index, item in enumerate(items):
             events.extend([

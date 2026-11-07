@@ -6,7 +6,7 @@ from __future__ import annotations
 import argparse
 import base64
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from dataclasses import replace
+from dataclasses import dataclass, replace
 import json
 import os
 import select
@@ -155,11 +155,13 @@ SYSTEM_PROMPT = (
     "use it again when a longer task changes phase or takes time. Keep updates factual and concise, "
     "and describe your plan or action rather than private reasoning. "
     "When the user asks you to operate something on the desktop, do it with the available tools "
-    "instead of merely explaining how. Batch immediately-known actions into one response using "
-    "multiple tool calls: opening a command field, typing a known command, and pressing Enter should "
-    "normally be one batch. Execution defaults to sequential in each response. Use set_tool_execution "
-    "first to select parallel execution only for independent work; never parallelize dependent keyboard "
-    "or pointer actions. You may put thinking_about first in the same response as the actions it announces. "
+    "instead of merely explaining how. Use run_tools for desktop actions, including single actions. "
+    "Put all immediately-known actions into its calls array: opening a command field, typing a known "
+    "command, and pressing Enter must be one sequential batch, not separate model turns. Include "
+    "several commands when they are already known. Select parallel only for independent work; never "
+    "parallelize dependent keyboard or pointer actions. Put thinking_about first inside the same batch "
+    "as the actions it announces. Submitted batches remain active across speech; do not resubmit "
+    "them or repeat completed steps. Use stop_all_tools before replacing an active batch. "
     "End a batch at an observation whose result you need to choose subsequent actions. "
     "New live speech can reach you while tools are running. When the user asks you to stop, immediately "
     "call stop_all_tools; do not merely say you stopped. It cancels queued work and cooperatively stops "
@@ -239,20 +241,7 @@ def tool(name: str, description: str, properties: dict[str, object] | None = Non
     }
 
 
-TOOLS = [
-    tool("set_tool_execution", "Choose execution of the remaining calls in this response. "
-         "sequential (default) waits for each result before starting the next call, with no model "
-         "round trip between them. parallel overlaps independent calls, up to four at once. "
-         "Keyboard and mouse actions always share one input lane. Use sequential for dependencies, "
-         "such as opening a field, typing, then Enter. Put this selector first; it resets each response.", {
-        "mode": {"type": "string", "enum": ["sequential", "parallel"]}}, ["mode"]),
-    tool("stop_all_tools", "Cancel all queued calls and stop active typing and scrolling. "
-         "Use immediately when the user asks to stop, including while tools are running. "
-         "This also cancels remaining calls in this response. Already-sent input cannot be undone; "
-         "atomic operations may finish. New work requires a subsequent response."),
-    tool("listen", "Listen briefly for new finalized speech. The timeout is a listening interval, not a deadline for the user to finish speaking.", {
-        "silence_timeout_ms": {"type": "integer", "minimum": 0, "maximum": 1000}},
-        ["silence_timeout_ms"]),
+ACTION_TOOLS = [
     tool("thinking_about", "Tell the user briefly what you are doing or what you will do next; share progress, not private reasoning.", {
         "message": {"type": "string", "minLength": 1}}, ["message"]),
     tool("desktop_state", "Get monitor-relative gaze and pointer positions, plus monitor IDs and sizes."),
@@ -327,6 +316,31 @@ TOOLS = [
     tool("set_status", "Update short user, agent, and action lines in the overlay.", {
         "user": {"type": "string"}, "agent": {"type": "string"},
         "action": {"type": "string"}}),
+]
+ACTION_FUNCTIONS = {definition["function"]["name"]: definition["function"] for definition in ACTION_TOOLS}
+TOOLS = [
+    tool("run_tools", "Run a known action plan in ONE tool call, without model round trips between steps. "
+         "Use for all desktop actions, including one action. Include thinking_about first when announcing "
+         "work. sequential waits for each action to finish before the next; use it for opening a field, "
+         "typing, then Enter. parallel overlaps independent actions, up to four at once; keyboard/mouse "
+         "actions always share one input lane. Results are reported per action, in input order. "
+         "New speech reaches you during execution: stop_all_tools cancels running and queued work. "
+         "Do not replay a submitted batch; end plans at observations needed to choose further work.", {
+        "mode": {"type": "string", "enum": ["sequential", "parallel"]},
+        "calls": {"type": "array", "minItems": 1, "maxItems": MAX_TOOL_CALLS, "items": {"anyOf": [
+            {"type": "object", "description": function["description"], "properties": {
+                "name": {"type": "string", "enum": [name]}, "arguments": function["parameters"]},
+             "required": ["name", "arguments"], "additionalProperties": False}
+            for name, function in ACTION_FUNCTIONS.items()
+        ]}},
+    }, ["mode", "calls"]),
+    tool("stop_all_tools", "Cancel all queued calls and stop active typing and scrolling. "
+         "Use immediately when the user asks to stop, including while tools or batches are running. "
+         "This also cancels remaining calls in this response. Already-sent input cannot be undone; "
+         "atomic operations may finish. New work requires a subsequent response."),
+    tool("listen", "Listen briefly for new finalized speech. The timeout is a listening interval, not a deadline for the user to finish speaking.", {
+        "silence_timeout_ms": {"type": "integer", "minimum": 0, "maximum": 1000}},
+        ["silence_timeout_ms"]),
 ]
 
 
@@ -1261,6 +1275,14 @@ def event_tool_description(name: str, arguments: dict[str, object],
     return short_action(name, arguments)[:200]
 
 
+@dataclass
+class ToolBatch:
+    call: dict[str, object]
+    arguments: dict[str, object]
+    results: list[dict[str, object] | None]
+    attachments: list[list[dict[str, object]]]
+
+
 def run_turn(messages: list[dict[str, object]],
              ask: Callable[[list[dict[str, object]], list[dict[str, object]]], dict[str, object]] = chat,
              desktop: Callable[[str, dict[str, object]], dict[str, object]] = call_desktop,
@@ -1289,7 +1311,7 @@ def run_turn(messages: list[dict[str, object]],
     anonymous_call_number = 0
     anonymous_event_ids: dict[int, str] = {}
     running: dict[Future, tuple[dict[str, object], dict[str, object], Event]] = {}
-    execution_mode = "sequential"
+    batches: dict[str, ToolBatch] = {}
     desktop_paused = False
 
     def event_identity(call: dict[str, object]) -> str:
@@ -1404,8 +1426,14 @@ def run_turn(messages: list[dict[str, object]],
                 + json.dumps(candidate_copy, ensure_ascii=False, separators=(",", ":"))
                 + "\n\nRUNNING CALLS (already started; do not repeat):\n"
                 + json.dumps([call for call, _, _ in running.values()], ensure_ascii=False)
+                + "\n\nRUNNING BATCHES (do not resubmit; stop_all_tools cancels them):\n"
+                + json.dumps([{"call": batch.call, "results": batch.results}
+                              for batch in batches.values()], ensure_ascii=False)
             ),
         }
+        attachments = [part for batch in batches.values() for parts in batch.attachments for part in parts]
+        if attachments:
+            reconsideration["content"] = [{"type": "text", "text": reconsideration["content"]}, *attachments]
         print("[reconsider] sending conversation + live speech + candidate to LLM", flush=True)
         response = ask([*messages, reconsideration], TOOLS)
         returned_calls = list(response.get("tool_calls") or [])
@@ -1464,7 +1492,6 @@ def run_turn(messages: list[dict[str, object]],
         })
         if name != "listen":
             print(f"Tool {name}: {'OK' if result.get('ok') else 'FAILED'}{suffix}")
-        messages.append({"role": "assistant", "tool_calls": [call]})
         tool_message: dict[str, object] = {
             "role": "tool", "tool_call_id": call_id,
             "name": name,
@@ -1503,6 +1530,27 @@ def run_turn(messages: list[dict[str, object]],
                     })
             except (KeyError, OSError, ValueError) as exc:
                 tool_message["content"] = json.dumps({"ok": False, "error": f"Could not load screenshot: {exc}"})
+        batch_id = call.get("batch_id")
+        if batch_id is not None:
+            batch = batches[batch_id]
+            index = call["batch_index"]
+            content = tool_message["content"]
+            if isinstance(content, list):
+                batch.attachments[index] = content[1:]
+                content = content[0]["text"]
+            batch.results[index] = {"name": name, "arguments": arguments, "result": json.loads(content)}
+            if all(item is not None for item in batch.results):
+                del batches[batch_id]
+                summary = {"ok": all(item["result"].get("ok") for item in batch.results),
+                           "results": batch.results}
+                if any(item["result"].get("cancelled") for item in batch.results):
+                    summary["cancelled"] = True
+                finish_call(batch.call, batch.arguments, summary)
+                attachments = [part for parts in batch.attachments for part in parts]
+                if attachments:
+                    messages[-1]["content"] = [{"type": "text", "text": messages[-1]["content"]}, *attachments]
+            return
+        messages.append({"role": "assistant", "tool_calls": [call]})
         messages.append(tool_message)
 
     def perform(name: str, arguments: dict[str, object], cancelled: Event) -> dict[str, object]:
@@ -1545,11 +1593,13 @@ def run_turn(messages: list[dict[str, object]],
                 stop_pending = any(call.get("function", {}).get("name") == "stop_all_tools"
                                    for call in pending_calls)
                 if not stop_pending and (pending_response is not None or running) and collect_speech():
-                    pending_response = reconsider(pending_response or {"content": ""}, pending_calls)
-                    pending_calls = response_calls(pending_response)
+                    queued = [call for call in pending_calls if "batch_id" in call]
+                    unexecuted = [call for call in pending_calls if "batch_id" not in call]
+                    pending_response = reconsider(pending_response or {"content": ""}, unexecuted)
+                    pending_calls = [*queued, *response_calls(pending_response)]
+                    pending_calls.sort(key=lambda call: call.get("function", {}).get("name") != "stop_all_tools")
                     if running and not pending_calls:
                         pending_response = None
-                    execution_mode = "sequential"
                     continue
 
                 if pending_response is None:
@@ -1563,7 +1613,6 @@ def run_turn(messages: list[dict[str, object]],
                     debug_voice(f"sending LLM request with {len(messages)} conversation messages")
                     pending_response = ask(messages, TOOLS)
                     pending_calls = response_calls(pending_response)
-                    execution_mode = "sequential"
                     continue
 
                 if not pending_calls:
@@ -1581,17 +1630,19 @@ def run_turn(messages: list[dict[str, object]],
                 call = pending_calls[0]
                 function = call.get("function", {})
                 name = function.get("name", "")
-                control = name in ("stop_all_tools", "set_tool_execution", "thinking_about")
+                batch = batches.get(call.get("batch_id"))
+                execution_mode = batch.arguments["mode"] if batch is not None else "sequential"
+                control = name == "stop_all_tools" or name == "thinking_about" and batch is None
                 if not control and (desktop_paused or running and (
                         execution_mode == "sequential" or len(running) == 4 or name == "listen"
                         or name in INPUT_TOOLS and any(
                             active.get("function", {}).get("name") in INPUT_TOOLS
                             for active, _, _ in running.values()))):
                     continue
-                if name != "stop_all_tools" and calls + 1 > max_calls:
+                if name not in ("stop_all_tools", "run_tools") and calls + 1 > max_calls:
                     raise RuntimeError(f"Maximum of {max_calls} desktop tool calls reached")
                 pending_calls.pop(0)
-                calls += 1
+                calls += name != "run_tools"
                 try:
                     arguments = json.loads(function.get("arguments") or "{}")
                     if not isinstance(arguments, dict):
@@ -1612,18 +1663,38 @@ def run_turn(messages: list[dict[str, object]],
                 if name != "listen":
                     print(f"[tool] ABOUT TO EXECUTE {describe_tool_calls([call])} ({gate_result})", flush=True)
 
-                if name == "set_tool_execution":
-                    mode = arguments.get("mode")
-                    result = {"ok": mode in ("sequential", "parallel")}
-                    if result["ok"]:
-                        execution_mode = mode
+                if name == "run_tools":
+                    steps = arguments.get("calls")
+                    if arguments.get("mode") not in ("sequential", "parallel"):
+                        result = {"ok": False, "error": "mode must be sequential or parallel"}
+                    elif not isinstance(steps, list) or not 1 <= len(steps) <= max_calls - calls:
+                        result = {"ok": False, "error": f"calls must contain 1..{max_calls - calls} actions"}
+                    elif any(not isinstance(step, dict) or set(step) != {"name", "arguments"}
+                             or not isinstance(step["name"], str) or step["name"] not in ACTION_FUNCTIONS
+                             or not isinstance(step["arguments"], dict)
+                             or not set(ACTION_FUNCTIONS[step["name"]]["parameters"]["required"]).issubset(step["arguments"])
+                             for step in steps):
+                        result = {"ok": False, "error": "Each action needs a known name and its required arguments"}
                     else:
-                        result["error"] = "mode must be sequential or parallel"
+                        batch_id = event_identity(call)
+                        batches[batch_id] = ToolBatch(call, arguments, [None] * len(steps), [[] for _ in steps])
+                        children = [{"id": f"{batch_id}-{index}", "type": "function", "batch_id": batch_id,
+                                     "batch_index": index, "function": {"name": step["name"],
+                                     "arguments": json.dumps(step["arguments"])}}
+                                    for index, step in enumerate(steps)]
+                        pending_calls[:0] = children
+                        for child in children:
+                            emit_proposal(child)
+                        result = None
                 elif name == "stop_all_tools":
                     for pending in pending_calls:
-                        emit({"type": "tool", "id": event_identity(pending),
-                              "name": pending.get("function", {}).get("name", "tool"),
-                              "status": "cancelled"})
+                        if "batch_id" in pending:
+                            finish_call(pending, json.loads(pending["function"]["arguments"]),
+                                        {"ok": False, "cancelled": True})
+                        else:
+                            emit({"type": "tool", "id": event_identity(pending),
+                                  "name": pending.get("function", {}).get("name", "tool"),
+                                  "status": "cancelled"})
                     pending_calls.clear()
                     result = stop_running()
                 elif name == "thinking_about":
@@ -1648,6 +1719,10 @@ def run_turn(messages: list[dict[str, object]],
                 if not pending_calls:
                     pending_response = None
         finally:
+            for pending in pending_calls:
+                if "batch_id" in pending:
+                    finish_call(pending, json.loads(pending["function"]["arguments"]),
+                                {"ok": False, "cancelled": True})
             if running:
                 stop_running()
                 wait(running)
