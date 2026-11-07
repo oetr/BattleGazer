@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import sys
+import tempfile
+import time
 import types
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
 from gaze_overlay import (
-    DesktopController, DesktopSocketServer, OverlayApplication, overlay_local_rect, paint_annotation,
+    DesktopController, DesktopControlBridge, DesktopSocketServer, OverlayApplication, overlay_local_rect, paint_annotation,
     global_to_monitor_local, monitor_local_to_global, screenshot_crop, screenshot_image,
 )
 from voice_input import SpeechEvent, VoiceInput
@@ -32,6 +35,9 @@ class DesktopControlTests(unittest.TestCase):
                 pass
 
         class Connection:
+            def settimeout(self, timeout):
+                pass
+
             def __enter__(self):
                 return self
 
@@ -55,11 +61,65 @@ class DesktopControlTests(unittest.TestCase):
                 envelope["response"] = {"ok": True}
                 envelope["done"].set()
 
+        from threading import Event
         listener = Listener()
-        server = DesktopSocketServer(Path("unused"), types.SimpleNamespace(request=Signal()))
+        server = DesktopSocketServer(Path("unused"), types.SimpleNamespace(request=Signal(), cancelled=Event()))
         server.server = listener
         server.serve()
+        server.clients.shutdown(wait=True)
         self.assertEqual(listener.accepts, 2)
+
+    def test_typing_keeps_control_responsive_and_can_be_stopped(self) -> None:
+        from PySide6.QtWidgets import QApplication
+        from desktop_control import send_command
+
+        app = QApplication.instance() or QApplication([])
+        typed = []
+        stopped = []
+        desktop = types.SimpleNamespace(
+            type_text=lambda text: (typed.append(text), {"characters": len(text)})[1],
+            desktop_state=lambda: {"available": True},
+            timed_scroller=types.SimpleNamespace(stop=lambda: stopped.append(True)),
+        )
+        bridge = DesktopControlBridge(DesktopController(desktop))
+
+        def wait(future):
+            deadline = time.monotonic() + 3
+            while not future.done() and time.monotonic() < deadline:
+                app.processEvents()
+                time.sleep(0.001)
+            return future.result(timeout=0.1)
+
+        with tempfile.TemporaryDirectory() as directory, ThreadPoolExecutor(max_workers=3) as clients:
+            path = Path(directory) / "control.sock"
+            server = DesktopSocketServer(path, bridge)
+            server.start()
+            try:
+                typing = clients.submit(send_command, {"command": "type", "text": "x" * 100000}, path)
+                deadline = time.monotonic() + 3
+                while not typed and time.monotonic() < deadline:
+                    app.processEvents()
+                    time.sleep(0.001)
+                self.assertTrue(typed)
+                state = clients.submit(send_command, {"command": "state"}, path)
+                self.assertTrue(wait(state)["available"])
+                self.assertFalse(typing.done())
+                stop = clients.submit(send_command, {"command": "stop_all_tools"}, path)
+                self.assertTrue(wait(stop)["ok"])
+                result = wait(typing)
+                self.assertTrue(result["cancelled"])
+                self.assertEqual(result["characters"], len("".join(typed)))
+                self.assertLess(result["characters"], 100000)
+                self.assertTrue(stopped)
+                rejected = clients.submit(send_command, {"command": "type", "text": "late"}, path)
+                self.assertTrue(wait(rejected)["cancelled"])
+                resume = clients.submit(send_command, {"command": "resume_tools"}, path)
+                self.assertTrue(wait(resume)["ok"])
+                resumed = clients.submit(send_command, {"command": "type", "text": "new"}, path)
+                self.assertTrue(wait(resumed)["ok"])
+                self.assertEqual(typed[-1], "new")
+            finally:
+                server.stop()
 
     def test_speech_event_dispatch_preserves_metadata_and_acknowledges(self) -> None:
         voice = VoiceInput()

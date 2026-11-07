@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import glob
 import json
 import os
@@ -53,6 +54,7 @@ SPECIAL_KEYS = {
     "page_up": "page_up", "page_down": "page_down",
 }
 MAX_CONTROL_LINE = 32 * 1024 * 1024
+INPUT_COMMANDS = {"move", "move_delta", "click", "scroll", "keys", "type"}
 DEFAULT_CHECKPOINT = Path.home() / ".config" / "battlegazer" / "gaze-cnn.pt"
 DEFAULT_LANDMARKER = Path("face_landmarker.task")
 
@@ -365,14 +367,71 @@ class DesktopControlBridge(QObject):
     def __init__(self, controller: DesktopController) -> None:
         super().__init__()
         self.controller = controller
+        self.cancelled = Event()
+        self.typing: dict[str, object] | None = None
+        self.characters = 0
+        self.type_timer = QTimer(self)
+        self.type_timer.timeout.connect(self.type_tick)
         self.request.connect(self.execute, Qt.ConnectionType.QueuedConnection)
+
+    @staticmethod
+    def finish(envelope: dict[str, object], response: dict[str, object]) -> None:
+        envelope["response"] = response
+        envelope["done"].set()
+
+    def finish_typing(self, response: dict[str, object]) -> None:
+        self.type_timer.stop()
+        envelope, self.typing = self.typing, None
+        if envelope is not None:
+            self.finish(envelope, {**response, "characters": self.characters})
+
+    @Slot()
+    def type_tick(self) -> None:
+        envelope = self.typing
+        if envelope is None:
+            return
+        if envelope["cancelled"].is_set() or envelope["expired"].is_set():
+            self.finish_typing({"ok": False, "cancelled": True})
+            return
+        text = envelope["request"]["text"]
+        chunk = text[self.characters:self.characters + 8]
+        result = self.controller.dispatch({"command": "type", "text": chunk})
+        if not result.get("ok"):
+            self.finish_typing(result)
+            return
+        self.characters += len(chunk)
+        if self.characters == len(text):
+            self.finish_typing({"ok": True})
 
     @Slot(object)
     def execute(self, envelope: dict[str, object]) -> None:
         try:
-            envelope["response"] = self.controller.dispatch(envelope["request"])
-        finally:
-            envelope["done"].set()
+            request = envelope["request"]
+            command = request.get("command") if isinstance(request, dict) else None
+            if envelope["expired"].is_set() or (
+                    command in INPUT_COMMANDS and envelope["cancelled"].is_set()):
+                response = {"ok": False, "cancelled": True}
+            elif command == "stop_all_tools":
+                self.cancelled.set()
+                self.finish_typing({"ok": False, "cancelled": True})
+                self.controller.desktop.timed_scroller.stop()
+                response = {"ok": True}
+            elif command == "resume_tools":
+                self.cancelled = Event()
+                response = {"ok": True}
+            elif command == "type" and isinstance(request.get("text"), str):
+                if self.typing is not None:
+                    response = {"ok": False, "error": "Typing is already active"}
+                else:
+                    self.typing = envelope
+                    self.characters = 0
+                    self.type_timer.start(0)
+                    return
+            else:
+                response = self.controller.dispatch(request)
+        except Exception as exc:
+            response = {"ok": False, "error": str(exc)}
+        self.finish(envelope, response)
 
 
 class VoiceUpdateBridge(QObject):
@@ -437,6 +496,7 @@ class DesktopSocketServer:
         self.stopping = Event()
         self.server: socket.socket | None = None
         self.thread: Thread | None = None
+        self.clients = ThreadPoolExecutor(max_workers=8, thread_name_prefix="desktop-client")
 
     def start(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -455,7 +515,7 @@ class DesktopSocketServer:
         self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.server.bind(str(self.path))
         os.chmod(self.path, 0o600)
-        self.server.listen(1)
+        self.server.listen(8)
         self.server.settimeout(0.5)
         self.thread = Thread(target=self.serve, name="desktop-control", daemon=True)
         self.thread.start()
@@ -468,28 +528,35 @@ class DesktopSocketServer:
                 continue
             except OSError:
                 break
-            try:
-                with connection, connection.makefile("rwb") as stream:
-                    while not self.stopping.is_set():
-                        line = stream.readline(MAX_CONTROL_LINE + 1)
-                        if not line:
-                            break
-                        try:
-                            if len(line) > MAX_CONTROL_LINE or not line.endswith(b"\n"):
-                                raise ValueError("Request line is too long")
-                            request = json.loads(line)
-                            envelope: dict[str, object] = {"request": request, "done": Event()}
-                            self.bridge.request.emit(envelope)
-                            if not envelope["done"].wait(30):
-                                raise TimeoutError("Desktop request timed out")
-                            response = envelope["response"]
-                        except Exception as exc:
-                            response = {"ok": False, "error": str(exc)}
-                        stream.write(json.dumps(response, separators=(",", ":")).encode() + b"\n")
-                        stream.flush()
-            except OSError:
-                # A client can disappear while a request is being handled or answered.
-                continue
+            self.clients.submit(self.handle_connection, connection)
+
+    def handle_connection(self, connection: socket.socket) -> None:
+        try:
+            connection.settimeout(30)
+            with connection, connection.makefile("rwb") as stream:
+                while not self.stopping.is_set():
+                    line = stream.readline(MAX_CONTROL_LINE + 1)
+                    if not line:
+                        break
+                    try:
+                        if len(line) > MAX_CONTROL_LINE or not line.endswith(b"\n"):
+                            raise ValueError("Request line is too long")
+                        request = json.loads(line)
+                        if isinstance(request, dict) and request.get("command") == "stop_all_tools":
+                            self.bridge.cancelled.set()
+                        envelope = {"request": request, "done": Event(), "expired": Event(),
+                                    "cancelled": self.bridge.cancelled}
+                        self.bridge.request.emit(envelope)
+                        if not envelope["done"].wait(29):
+                            envelope["expired"].set()
+                            raise TimeoutError("Desktop request timed out")
+                        response = envelope["response"]
+                    except Exception as exc:
+                        response = {"ok": False, "error": str(exc)}
+                    stream.write(json.dumps(response, separators=(",", ":")).encode() + b"\n")
+                    stream.flush()
+        except OSError:
+            pass
 
     def stop(self) -> None:
         self.stopping.set()
@@ -499,6 +566,7 @@ class DesktopSocketServer:
         if self.thread is not None:
             self.thread.join(timeout=1)
             self.thread = None
+        self.clients.shutdown(wait=False, cancel_futures=True)
         try:
             self.path.unlink()
         except FileNotFoundError:
