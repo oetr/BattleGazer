@@ -50,6 +50,8 @@ button { color: inherit; font: inherit; }
 .agent .bubble blockquote { margin: 8px 0; padding-left: 10px; border-left: 2px solid #52616f; color: var(--muted); }
 .agent .bubble blockquote p { margin-bottom: 4px; }
 .agent .bubble img { display: block; max-width: 100%; height: auto; }
+.agent .bubble svg { max-width: 100%; height: auto; }
+.agent .bubble svg, .agent .bubble svg * { pointer-events: none !important; }
 .agent .bubble pre { min-width: 0; max-width: 100%; overflow-x: auto; margin: 7px 0; padding: 9px 10px; border-radius: 7px;
   background: #1a2029; white-space: pre; }
 .agent .bubble code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11.5px; }
@@ -113,6 +115,105 @@ SCRIPT = r'''
   let api = null;
 
   const svgNamespace = "http://www.w3.org/2000/svg";
+  const htmlNamespace = "http://www.w3.org/1999/xhtml";
+  const localFileLinks = new WeakMap();
+
+  function approvedLink(value) {
+    // Do not let URL parsing normalize control characters or backslashes into
+    // a different destination. Only explicit web URLs and local file URLs are
+    // handed to the desktop; there is no custom-protocol dispatch.
+    if (/[\u0000-\u001f\u007f\\]/.test(value)) return null;
+    const destination = value.trim();
+    if (!/^(?:https?:\/\/|file:\/\/\/(?!\/))/i.test(destination)) return null;
+    try {
+      const url = new URL(destination);
+      if (url.username || url.password) return null;
+      if (url.protocol === "http:" || url.protocol === "https:") {
+        return url.hostname ? url : null;
+      }
+      const path = decodeURIComponent(url.pathname);
+      return url.protocol === "file:" && !url.hostname && path.startsWith("/")
+        && !path.startsWith("//") && !/[\u0000-\u001f\u007f\\]/.test(path)
+        && !/[?#]/.test(url.href) ? url : null;
+    } catch {
+      return null;
+    }
+  }
+
+  DOMPurify.addHook("uponSanitizeAttribute", (node, data) => {
+    if (node.namespaceURI !== htmlNamespace || node.localName !== "a" || data.attrName !== "href") return;
+    const url = approvedLink(data.attrValue);
+    if (!url) data.keepAttr = false;
+    else if (url.protocol === "file:") localFileLinks.set(node, url.href);
+  });
+  DOMPurify.addHook("afterSanitizeAttributes", node => {
+    // DOMPurify deliberately drops file: by default. Restore only the narrowly
+    // validated HTML-anchor exception, never a resource-loading/SVG attribute.
+    // All other attributes retain DOMPurify's normal URI and namespace checks.
+    const localFile = localFileLinks.get(node);
+    if (localFile) {
+      node.setAttribute("href", localFile);
+      localFileLinks.delete(node);
+    }
+  });
+
+  function localSvgReference(value) {
+    const match = /^url\(\s*(['"]?)#([A-Za-z_][A-Za-z0-9_.:-]*)\1\s*\)$/i.exec(value.trim());
+    return match ? `url(#${match[2]})` : null;
+  }
+
+  function staticSvgPaint(value) {
+    const paint = value.trim();
+    const reference = localSvgReference(paint);
+    if (reference) return reference;
+    if (/^(?:none|context-fill|context-stroke)$/i.test(paint)) return paint;
+    // Accept CSS colors, not arbitrary CSS functions, escapes, variables, or
+    // paint-server URLs with fallbacks. This also rejects escaped "url" names.
+    const color = /^(?:#[0-9a-f]+|[a-z-]+|(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)\([a-z0-9.%+,\s\/-]+\))$/i;
+    return color.test(paint) && CSS.supports("color", paint) ? paint : null;
+  }
+
+  function sanitizedMarkdown(messageText) {
+    const fragment = DOMPurify.sanitize(marked.parse(messageText), {
+      USE_PROFILES: { html: true, svg: true },
+      FORBID_TAGS: [
+        "script", "style", "iframe", "form", "button", "input", "textarea",
+        "object", "embed", "select", "option", "audio", "video", "source", "track",
+        "foreignObject", "image", "use", "animate", "animateColor", "animateMotion",
+        "animateTransform", "set", "discard", "mpath", "filter"
+      ],
+      // All approved links use the same click-only native route, never a
+      // renderer download, new-window target, or hyperlink-auditing request.
+      FORBID_ATTR: ["style", "target", "download", "ping"],
+      RETURN_DOM_FRAGMENT: true
+    });
+    // Use namespace identity rather than a CSS descendant selector so SVG
+    // roots, nested SVGs, and every spelling of namespaced href are covered.
+    for (const element of fragment.querySelectorAll("*")) {
+      if (element.namespaceURI !== svgNamespace) continue;
+      if (element.localName === "a") {
+        element.replaceWith(...element.childNodes);
+        continue;
+      }
+      for (const attribute of [...element.attributes]) {
+        const name = attribute.localName.toLowerCase();
+        let value = attribute.value;
+        if (["href", "src", "base", "filter", "cursor", "color-profile"].includes(name)) {
+          value = null;
+        } else if (name === "fill" || name === "stroke") {
+          value = staticSvgPaint(value);
+        } else if (["clip-path", "mask", "marker-start", "marker-mid", "marker-end"].includes(name)) {
+          value = value.trim() === "none" ? "none" : localSvgReference(value);
+        } else if (/url\s*\(|\\/i.test(value)) {
+          value = null;
+        }
+        if (value === null) element.removeAttributeNode(attribute);
+        else if (value !== attribute.value) attribute.value = value;
+      }
+    }
+    return fragment;
+  }
+
   const toolIconShapes = {
     screenshot_gaze: [["path", { d: "M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z" }],
       ["circle", { cx: "12", cy: "12", r: "3" }]],
@@ -191,11 +292,7 @@ SCRIPT = r'''
     text.className = "message-text";
     const messageText = typeof item.text === "string" ? item.text : "";
     if (item.type === "message" && item.role === "assistant") {
-      text.innerHTML = DOMPurify.sanitize(marked.parse(messageText), {
-        USE_PROFILES: { html: true },
-        FORBID_TAGS: ["script", "style", "iframe", "form", "button", "input", "textarea"],
-        FORBID_ATTR: ["style"]
-      });
+      text.replaceChildren(sanitizedMarkdown(messageText));
       text.querySelectorAll("pre code").forEach(block => {
         if (!window.hljs) return;
 

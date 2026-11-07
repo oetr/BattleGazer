@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from collections import deque
 from collections.abc import Mapping
+from pathlib import Path
 
 from _conversation_frontend import conversation_html
 
@@ -122,8 +124,8 @@ def create_conversation_window(history: ConversationHistory, settings: object,
                                set_microphone_muted: object,
                                submit_message: object,
                                conversation_metadata: object | None = None) -> object:
-    from PySide6.QtCore import QByteArray, QObject, QSize, Qt, Signal, Slot, QUrl
-    from PySide6.QtGui import QColor, QIcon, QKeyEvent, QPainter, QPalette, QPixmap
+    from PySide6.QtCore import QByteArray, QEvent, QObject, QSize, Qt, QTimer, Signal, Slot, QUrl
+    from PySide6.QtGui import QColor, QDesktopServices, QIcon, QKeyEvent, QPainter, QPalette, QPixmap
     from PySide6.QtSvg import QSvgRenderer
     from PySide6.QtWebChannel import QWebChannel
     from PySide6.QtWebEngineCore import (
@@ -226,12 +228,99 @@ def create_conversation_window(history: ConversationHistory, settings: object,
         def __init__(self, profile: object, parent: object) -> None:
             super().__init__(profile, parent)
             self.initial_document_pending = True
+            self._hovered_link = ""
+            self._pressed_link = ""
+            self._press_position = None
+            self._clicked_link = ""
+            self._click_deadline = 0.0
+            self._click_expiry = QTimer(self)
+            self._click_expiry.setSingleShot(True)
+            self._click_expiry.timeout.connect(self._clear_link_click)
+            self.linkHovered.connect(self._remember_hovered_link)
+
+        def _remember_hovered_link(self, url: str) -> None:
+            if url != self._hovered_link:
+                self._clear_link_click()
+                self._pressed_link = ""
+            self._hovered_link = url
+
+        def _clear_link_click(self) -> None:
+            self._clicked_link = ""
+            self._click_deadline = 0.0
+            self._click_expiry.stop()
+
+        def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+            # Chromium also calls synthetic anchor.click() "LinkClicked". Only
+            # native input on the WebView may authorize an external launch.
+            if (event.type() == QEvent.Type.MouseButtonPress
+                    and event.button() == Qt.MouseButton.LeftButton):
+                self._clear_link_click()
+                self._pressed_link = self._hovered_link
+                self._press_position = event.position().toPoint()
+            elif event.type() == QEvent.Type.MouseMove and self._press_position is not None:
+                distance = (event.position().toPoint() - self._press_position).manhattanLength()
+                if distance >= QApplication.startDragDistance():
+                    self._pressed_link = ""
+            elif (event.type() == QEvent.Type.MouseButtonRelease
+                    and event.button() == Qt.MouseButton.LeftButton):
+                if self._pressed_link and self._pressed_link == self._hovered_link:
+                    self._clicked_link = self._pressed_link
+                    self._click_deadline = time.monotonic() + 0.5
+                    self._click_expiry.start(500)
+                self._pressed_link = ""
+                self._press_position = None
+            elif event.type() in (QEvent.Type.Leave, QEvent.Type.Hide):
+                self._clear_link_click()
+                self._pressed_link = ""
+                self._press_position = None
+            return super().eventFilter(watched, event)
+
+        def _open_external_link(self, url: QUrl) -> None:
+            if not url.isValid() or url.isRelative():
+                return
+            scheme = url.scheme().lower()
+            if scheme in ("https", "http"):
+                if url.host() and not url.userInfo():
+                    QDesktopServices.openUrl(url)
+                return
+            if scheme != "file" or not url.isLocalFile() or url.authority():
+                return
+            local_path = url.toLocalFile()
+            if (local_path.startswith("//") or "\\" in local_path
+                    or any(ord(character) < 0x20 or ord(character) == 0x7f for character in local_path)):
+                return
+            path = Path(local_path)
+            if not path.is_absolute() or url.hasQuery() or url.hasFragment():
+                return
+            try:
+                # Resolve symlinks before checking the extension and mode so a
+                # document-looking link cannot disguise an executable target.
+                resolved = path.resolve(strict=True)
+                if (not resolved.is_file() or resolved.stat().st_mode & 0o111
+                        or any(suffix.lower() in {
+                            ".desktop", ".sh", ".bash", ".zsh", ".fish", ".ksh",
+                            ".exe", ".com", ".bat", ".cmd", ".msi", ".scr",
+                            ".ps1", ".psm1", ".vbs", ".vbe", ".js", ".jse",
+                            ".wsf", ".wsh", ".py", ".pyw", ".pl", ".rb",
+                            ".jar", ".app", ".appimage", ".run", ".command",
+                            ".url", ".lnk", ".webloc", ".scpt", ".workflow",
+                        } for suffix in (*path.suffixes, *resolved.suffixes))):
+                    return
+            except (OSError, ValueError, RuntimeError):
+                return
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(resolved)))
 
         def acceptNavigationRequest(self, url: QUrl, navigation_type: object,
                                     is_main_frame: bool) -> bool:
             if is_main_frame and self.initial_document_pending and url.scheme().lower() == "data":
                 self.initial_document_pending = False
                 return True
+            if (is_main_frame
+                    and navigation_type == QWebEnginePage.NavigationType.NavigationTypeLinkClicked):
+                clicked_link, deadline = self._clicked_link, self._click_deadline
+                self._clear_link_click()
+                if clicked_link and url == QUrl(clicked_link) and time.monotonic() <= deadline:
+                    self._open_external_link(url)
             return False
 
         def createWindow(self, window_type: object) -> object:
@@ -271,6 +360,20 @@ def create_conversation_window(history: ConversationHistory, settings: object,
             )
             page.permissionRequested.connect(lambda permission: permission.deny())
             page.newWindowRequested.connect(lambda request: None)
+
+            self.link_preview = QLabel(self.view)
+            self.link_preview.setObjectName("linkPreview")
+            self.link_preview.setTextFormat(Qt.TextFormat.PlainText)
+            self.link_preview.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            self.link_preview.setStyleSheet(
+                "QLabel { background: #222a34; color: #d7e0eb; border: 1px solid #3a4651;"
+                "border-top-right-radius: 4px; padding: 3px 6px; font-size: 11px; }"
+            )
+            self._preview_destination = ""
+            self.link_preview.hide()
+            self.view.installEventFilter(self)
+            page.linkHovered.connect(self._show_link_preview)
+            self.view.loadStarted.connect(lambda: self._show_link_preview(""))
 
             self.web_bridge = WebBridge()
             channel = QWebChannel(page)
@@ -389,6 +492,47 @@ def create_conversation_window(history: ConversationHistory, settings: object,
                 if screen is not None:
                     self.move(screen.availableGeometry().center() - self.rect().center())
             self.view.setHtml(HTML)
+            self.view.focusProxy().installEventFilter(page)
+            self.view.focusProxy().installEventFilter(self)
+
+        def _show_link_preview(self, destination: str) -> None:
+            url = QUrl(destination)
+            display = (
+                url.toLocalFile() if url.isLocalFile() and not url.authority() else destination
+            )
+            # Filenames can legally contain newlines and bidi controls. Keep
+            # the browser-style preview single-line and show those explicitly.
+            self._preview_destination = "".join(
+                f"\\u{ord(character):04x}" if (
+                    ord(character) < 0x20 or 0x7f <= ord(character) <= 0x9f
+                    or character in "\u061c\u200e\u200f\u2028\u2029\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
+                ) else character for character in display
+            )
+            self._position_link_preview()
+
+        def _position_link_preview(self) -> None:
+            if not self._preview_destination:
+                self.link_preview.clear()
+                self.link_preview.hide()
+                return
+            width = max(1, self.view.width() - 12)
+            text = self.link_preview.fontMetrics().elidedText(
+                self._preview_destination, Qt.TextElideMode.ElideMiddle, max(1, width - 14)
+            )
+            self.link_preview.setText(text)
+            self.link_preview.adjustSize()
+            self.link_preview.resize(min(width, self.link_preview.width()), self.link_preview.height())
+            self.link_preview.move(0, max(0, self.view.height() - self.link_preview.height()))
+            self.link_preview.show()
+            self.link_preview.raise_()
+
+        def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+            if event.type() in (QEvent.Type.Leave, QEvent.Type.Hide):
+                self._show_link_preview("")
+                self.view.page()._remember_hovered_link("")
+            elif watched is self.view and event.type() == QEvent.Type.Resize:
+                self._position_link_preview()
+            return super().eventFilter(watched, event)
 
         def _toggle_microphone(self) -> None:
             state = dict(microphone_state())

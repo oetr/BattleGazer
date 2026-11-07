@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Show a click-through gaze marker using a saved BattleGazer CNN checkpoint.
 
+Use --no-gaze to run conversation and desktop control without gaze models or cameras.
+
 Linux desktop dependencies: PySide6, opencv-python, mediapipe, numpy, torch,
 and pynput. Global Space/Enter listening generally requires an X11 session;
 Wayland may deny global input hooks or always-on-top surfaces.
@@ -956,12 +958,15 @@ class HotkeyBridge(QWidget):
 class OverlayApplication:
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
+        self.gaze_enabled = not args.no_gaze
         self.application = QApplication.instance() or QApplication([])
-        self.model, self.checkpoint, self.device = load_checkpoint(args.checkpoint)
-        self.camera_ids = [str(item) for item in self.checkpoint.get("camera_ids", [])]
-        if len(self.camera_ids) != 2:
-            raise ValueError("Checkpoint does not identify exactly two cameras")
-        self.expected_screens = sorted(tuple(map(int, row)) for row in self.checkpoint["screen_geometries"])
+        self.camera_ids: list[str] = []
+        if self.gaze_enabled:
+            self.model, self.checkpoint, self.device = load_checkpoint(args.checkpoint)
+            self.camera_ids = [str(item) for item in self.checkpoint.get("camera_ids", [])]
+            if len(self.camera_ids) != 2:
+                raise ValueError("Checkpoint does not identify exactly two cameras")
+            self.expected_screens = sorted(tuple(map(int, row)) for row in self.checkpoint["screen_geometries"])
         qt_screens = self.application.screens()
         self.screen_geometries = [
             (
@@ -977,15 +982,16 @@ class OverlayApplication:
             ),
             flush=True,
         )
-        if sorted(self.screen_geometries) != self.expected_screens:
-            raise RuntimeError(
-                "Current monitor geometry differs from the CNN training geometry. "
-                f"Checkpoint: {self.expected_screens}; current: {sorted(self.screen_geometries)}"
-            )
-        saved_desktop = tuple(map(int, self.checkpoint["desktop_geometry"]))
         self.geometry = desktop_geometry(self.screen_geometries)
-        if self.geometry != saved_desktop:
-            raise RuntimeError("Current desktop bounds do not match the CNN checkpoint")
+        if self.gaze_enabled:
+            if sorted(self.screen_geometries) != self.expected_screens:
+                raise RuntimeError(
+                    "Current monitor geometry differs from the CNN training geometry. "
+                    f"Checkpoint: {self.expected_screens}; current: {sorted(self.screen_geometries)}"
+                )
+            saved_desktop = tuple(map(int, self.checkpoint["desktop_geometry"]))
+            if self.geometry != saved_desktop:
+                raise RuntimeError("Current desktop bounds do not match the CNN checkpoint")
         qt_screens = self.application.screens()
         self.overlay = GazeOverlay(qt_screens[0], self.geometry)
         from conversation_window import ConversationHistory, create_conversation_window
@@ -1051,7 +1057,7 @@ class OverlayApplication:
         self.filtered_point: tuple[float, float] | None = None
         self.last_prediction_log = 0.0
         self._voice_snapshot = self.desktop_state()
-        cameras = discover_cameras()
+        cameras = discover_cameras() if self.gaze_enabled else {}
         extra_cameras = sorted(set(cameras) - set(self.camera_ids))
         if extra_cameras:
             print(
@@ -1078,7 +1084,8 @@ class OverlayApplication:
 
         self.timer = QTimer()
         self.timer.timeout.connect(self.update_prediction)
-        self.timer.start(30)
+        if self.gaze_enabled:
+            self.timer.start(30)
         self.snapshot_timer = QTimer()
         self.snapshot_timer.timeout.connect(self._refresh_voice_snapshot)
         self.snapshot_timer.start(30)
@@ -1087,12 +1094,20 @@ class OverlayApplication:
         self.application.aboutToQuit.connect(self.shutdown)
         session = os.environ.get("XDG_SESSION_TYPE", "unknown")
         print(f"Desktop control socket: {self.control_server.path}", flush=True)
+        if self.gaze_enabled:
+            print(
+                f"Using checkpoint desktop geometry {self.geometry}; camera order {self.camera_ids}.",
+                flush=True,
+            )
+        else:
+            print(
+                f"Using current desktop geometry {self.geometry}; gaze tracking disabled "
+                "(no gaze models loaded or cameras opened).",
+                flush=True,
+            )
+        marker_status = "click-through marker enabled" if self.gaze_enabled else "gaze marker disabled"
         print(
-            f"Using checkpoint desktop geometry {self.geometry}; camera order {self.camera_ids}.",
-            flush=True,
-        )
-        print(
-            f"Gaze overlay running on {session}; click-through marker enabled. "
+            f"Gaze overlay running on {session}; {marker_status}. "
             "Screenshots are requested through desktop control; keyboard input is delivered "
             "to the focused app.",
             flush=True,
@@ -1681,7 +1696,7 @@ class OverlayApplication:
         self.latest[serial] = (eyes, features, timestamp)
 
     def update_prediction(self) -> None:
-        if not all(serial in self.latest for serial in self.camera_ids):
+        if not self.camera_ids or not all(serial in self.latest for serial in self.camera_ids):
             return
         rows = [self.latest[serial] for serial in self.camera_ids]
         now = time.monotonic()
@@ -1754,6 +1769,8 @@ class OverlayApplication:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--no-gaze", action="store_true",
+                        help="disable gaze tracking; no checkpoint, landmarker, or cameras required")
     parser.add_argument("--checkpoint", type=Path, default=DEFAULT_CHECKPOINT)
     parser.add_argument("--landmarker", type=Path, default=DEFAULT_LANDMARKER)
     parser.add_argument("--socket", type=Path, default=default_socket_path())
@@ -1762,10 +1779,11 @@ def main() -> None:
     parser.add_argument("--voice-endpointing", choices=("client", "server"), default="client",
                         help="choose client RMS (default) or server endpointing")
     args = parser.parse_args()
-    if not args.checkpoint.is_file():
-        parser.error(f"CNN checkpoint not found: {args.checkpoint}; run train_gaze_cnn.py first")
-    if not args.landmarker.is_file():
-        parser.error(f"Face Landmarker model not found: {args.landmarker}")
+    if not args.no_gaze:
+        if not args.checkpoint.is_file():
+            parser.error(f"CNN checkpoint not found: {args.checkpoint}; run train_gaze_cnn.py first")
+        if not args.landmarker.is_file():
+            parser.error(f"Face Landmarker model not found: {args.landmarker}")
     try:
         overlay = OverlayApplication(args)
     except (ImportError, OSError, RuntimeError, ValueError) as exc:
