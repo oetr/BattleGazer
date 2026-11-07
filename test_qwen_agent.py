@@ -439,8 +439,12 @@ class QwenAgentTests(unittest.TestCase):
                 stopped.set()
             return {"ok": True}
 
+        def event(update):
+            if update.get("status") == "cancelled":
+                self.assertTrue(stopped.is_set())
+
         history = []
-        self.assertEqual(run_turn(history, ask, desktop, voice=voice), "Stopped.")
+        self.assertEqual(run_turn(history, ask, desktop, voice=voice, on_conversation_event=event), "Stopped.")
         self.assertTrue(stopped.is_set())
         self.assertNotIn("press_keys", actions)
         plan = next(message for message in history if message.get("tool_call_id") == "plan")
@@ -523,6 +527,98 @@ class QwenAgentTests(unittest.TestCase):
                 self.assertTrue(any(part.get("type") == "input_image" for item in converted
                                     for field in ("content", "output") if isinstance(item.get(field), list)
                                     for part in item[field]))
+
+    def test_batch_delays_space_actions_without_leading_or_trailing_waits(self) -> None:
+        for mode, gap in (("sequential", 0.25), ("parallel", 0.2)):
+            with self.subTest(mode=mode):
+                clock = [0.0]
+                starts = []
+                responses = iter(({"tool_calls": [{"id": "plan", "function": {
+                    "name": "run_tools", "arguments": json.dumps({"mode": mode, "delay_ms": 200,
+                        "calls": [{"name": "type_text", "arguments": {"text": "hello"}}] * 3})}}]},
+                    {"content": "Done."}))
+
+                def desktop(name, arguments):
+                    starts.append(clock[0])
+                    clock[0] += 0.05
+                    return {"ok": True}
+
+                def sleep(duration):
+                    clock[0] += duration
+
+                with patch.object(qwen_agent.time, "monotonic", side_effect=lambda: clock[0]), \
+                        patch.object(qwen_agent.time, "sleep", side_effect=sleep):
+                    run_turn([], lambda messages, tools: next(responses), desktop,
+                             on_conversation_event=lambda event: None)
+                self.assertEqual(len(starts), 3)
+                for actual, expected in zip(starts, (0, gap, gap * 2)):
+                    self.assertAlmostEqual(actual, expected)
+                self.assertAlmostEqual(clock[0], starts[-1] + 0.05)
+
+    def test_speech_can_stop_a_batch_during_a_delay(self) -> None:
+        voice = FakeVoice()
+        typed = []
+        requests = []
+
+        def ask(messages, tools):
+            requests.append(list(messages))
+            if len(requests) == 1:
+                return {"tool_calls": [{"id": "plan", "function": {"name": "run_tools", "arguments": json.dumps({
+                    "mode": "sequential", "delay_ms": 1000, "calls": [
+                        {"name": "type_text", "arguments": {"text": "first"}},
+                        {"name": "type_text", "arguments": {"text": "second"}}]})}}]}
+            if len(requests) == 2:
+                self.assertEqual(typed, ["first"])
+                return {"tool_calls": [{"id": "stop", "function": {"name": "stop_all_tools", "arguments": "{}"}}]}
+            return {"content": "Stopped."}
+
+        def desktop(name, arguments):
+            if name == "type_text":
+                typed.append(arguments["text"])
+            return {"ok": True}
+
+        def sleep(duration):
+            self.assertEqual(typed, ["first"])
+            voice.add("stop")
+
+        history = []
+        with patch.object(qwen_agent.time, "sleep", side_effect=sleep):
+            run_turn(history, ask, desktop, voice=voice)
+        self.assertEqual(typed, ["first"])
+        result = json.loads(next(message["content"] for message in history if message.get("tool_call_id") == "plan"))
+        self.assertTrue(result["results"][0]["result"]["ok"])
+        self.assertTrue(result["results"][1]["result"]["cancelled"])
+
+    def test_invalid_batches_are_rejected_before_any_action_runs(self) -> None:
+        valid = {"mode": "sequential", "calls": [{"name": "desktop_state", "arguments": {}}]}
+        for changes in ({"delay_ms": -1}, {"delay_ms": 1001}, {"delay_ms": True}, {"mode": "invalid"},
+                        {"calls": valid["calls"] + [{"name": "type_text", "arguments": {}}]},
+                        {"calls": [{"name": "run_tools", "arguments": {}}]}, {"calls": valid["calls"] * 3}):
+            with self.subTest(changes=changes):
+                responses = iter(({"tool_calls": [{"id": "plan", "function": {"name": "run_tools",
+                    "arguments": json.dumps({**valid, **changes})}}]}, {"content": "Invalid plan."}))
+                actions = []
+                history = []
+                run_turn(history, lambda messages, tools: next(responses),
+                         lambda name, arguments: (actions.append(name), {"ok": True})[1], max_calls=2)
+                self.assertEqual(actions, [])
+                result = next(message for message in history if message.get("role") == "tool")
+                self.assertFalse(json.loads(result["content"])["ok"])
+
+    def test_invalid_action_arguments_return_failed_results_without_crashing(self) -> None:
+        steps = [{"name": "press_keys", "arguments": {"keys": None}},
+                 {"name": "scroll", "arguments": {"dy": "down", "duration": "slow"}}]
+        responses = iter(({"tool_calls": [{"id": "plan", "function": {"name": "run_tools",
+            "arguments": json.dumps({"mode": "sequential", "calls": steps})}}]}, {"content": "Failed."}))
+
+        def desktop(name, arguments):
+            raise ValueError("Invalid arguments")
+
+        history = []
+        run_turn(history, lambda messages, tools: next(responses), desktop)
+        result = json.loads(next(message["content"] for message in history if message.get("role") == "tool"))
+        self.assertEqual(len(result["results"]), len(steps))
+        self.assertTrue(all(not item["result"]["ok"] for item in result["results"]))
 
     def test_speech_arriving_together_is_batched_into_one_reconsideration(self) -> None:
         voice = FakeVoice()
@@ -910,19 +1006,25 @@ class QwenAgentTests(unittest.TestCase):
         ])
 
     def test_tool_call_limit_stops_a_repeating_model(self) -> None:
-        calls = []
+        batch = json.dumps({"mode": "sequential", "calls": [{"name": "desktop_state", "arguments": {}}]})
+        for name, arguments, expected in (("desktop_state", "{}", 2), ("run_tools", batch, 2),
+                                          ("run_tools", "{}", 0), ("run_tools", "{", 0)):
+            with self.subTest(name=name, arguments=arguments):
+                calls = []
+                requests = []
 
-        def ask(messages, tools):
-            return {"tool_calls": [{"id": str(len(calls)), "function": {
-                "name": "desktop_state", "arguments": "{}"}}]}
+                def ask(messages, tools):
+                    requests.append(True)
+                    return {"tool_calls": [{"id": str(len(requests)), "function": {
+                        "name": name, "arguments": arguments}}]}
 
-        def desktop(name, arguments):
-            calls.append(name)
-            return {"ok": True}
+                def desktop(name, arguments):
+                    calls.append(name)
+                    return {"ok": True}
 
-        with self.assertRaisesRegex(RuntimeError, "Maximum of 2"):
-            run_turn([], ask, desktop, max_calls=2)
-        self.assertEqual(len(calls), 2)
+                with self.assertRaisesRegex(RuntimeError, "Maximum of 2"):
+                    run_turn([], ask, desktop, max_calls=2)
+                self.assertEqual(len(calls), expected)
 
     def test_context_compaction_keeps_recent_turns_and_summarized_memory(self) -> None:
         messages = [

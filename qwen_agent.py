@@ -162,6 +162,8 @@ SYSTEM_PROMPT = (
     "parallelize dependent keyboard or pointer actions. Put thinking_about first inside the same batch "
     "as the actions it announces. Submitted batches remain active across speech; do not resubmit "
     "them or repeat completed steps. Use stop_all_tools before replacing an active batch. "
+    "Use run_tools.delay_ms (0-1000, default 0) for a short gap between actions when the application "
+    "needs time to react, such as opening a command field before typing. "
     "End a batch at an observation whose result you need to choose subsequent actions. "
     "New live speech can reach you while tools are running. When the user asks you to stop, immediately "
     "call stop_all_tools; do not merely say you stopped. It cancels queued work and cooperatively stops "
@@ -324,9 +326,13 @@ TOOLS = [
          "work. sequential waits for each action to finish before the next; use it for opening a field, "
          "typing, then Enter. parallel overlaps independent actions, up to four at once; keyboard/mouse "
          "actions always share one input lane. Results are reported per action, in input order. "
+         "delay_ms defaults to 0 (range 0-1000): sequential waits this long after an action finishes "
+         "before the next; parallel spaces action launches. No delay before the first or after the last. "
+         "Delays remain interruptible by speech and stop_all_tools. "
          "New speech reaches you during execution: stop_all_tools cancels running and queued work. "
          "Do not replay a submitted batch; end plans at observations needed to choose further work.", {
         "mode": {"type": "string", "enum": ["sequential", "parallel"]},
+        "delay_ms": {"type": "integer", "minimum": 0, "maximum": 1000},
         "calls": {"type": "array", "minItems": 1, "maxItems": MAX_TOOL_CALLS, "items": {"anyOf": [
             {"type": "object", "description": function["description"], "properties": {
                 "name": {"type": "string", "enum": [name]}, "arguments": function["parameters"]},
@@ -1281,6 +1287,7 @@ class ToolBatch:
     arguments: dict[str, object]
     results: list[dict[str, object] | None]
     attachments: list[list[dict[str, object]]]
+    ready_at: float = 0.0
 
 
 def run_turn(messages: list[dict[str, object]],
@@ -1539,6 +1546,8 @@ def run_turn(messages: list[dict[str, object]],
                 batch.attachments[index] = content[1:]
                 content = content[0]["text"]
             batch.results[index] = {"name": name, "arguments": arguments, "result": json.loads(content)}
+            if batch.arguments["mode"] == "sequential":
+                batch.ready_at = time.monotonic() + batch.arguments.get("delay_ms", 0) / 1000
             if all(item is not None for item in batch.results):
                 del batches[batch_id]
                 summary = {"ok": all(item["result"].get("ok") for item in batch.results),
@@ -1639,10 +1648,13 @@ def run_turn(messages: list[dict[str, object]],
                             active.get("function", {}).get("name") in INPUT_TOOLS
                             for active, _, _ in running.values()))):
                     continue
-                if name not in ("stop_all_tools", "run_tools") and calls + 1 > max_calls:
+                if batch is not None and batch.ready_at > time.monotonic():
+                    time.sleep(min(0.02, max(0, batch.ready_at - time.monotonic())))
+                    continue
+                if name != "stop_all_tools" and calls + 1 > max_calls:
                     raise RuntimeError(f"Maximum of {max_calls} desktop tool calls reached")
                 pending_calls.pop(0)
-                calls += name != "run_tools"
+                calls += 1
                 try:
                     arguments = json.loads(function.get("arguments") or "{}")
                     if not isinstance(arguments, dict):
@@ -1662,13 +1674,21 @@ def run_turn(messages: list[dict[str, object]],
                       "description": event_tool_description(str(name), arguments), "status": "running"})
                 if name != "listen":
                     print(f"[tool] ABOUT TO EXECUTE {describe_tool_calls([call])} ({gate_result})", flush=True)
+                if batch is not None and execution_mode == "parallel":
+                    batch.ready_at = time.monotonic() + batch.arguments.get("delay_ms", 0) / 1000
 
                 if name == "run_tools":
                     steps = arguments.get("calls")
+                    delay = arguments.get("delay_ms", 0)
+                    remaining = max_calls - calls + 1
                     if arguments.get("mode") not in ("sequential", "parallel"):
                         result = {"ok": False, "error": "mode must be sequential or parallel"}
-                    elif not isinstance(steps, list) or not 1 <= len(steps) <= max_calls - calls:
-                        result = {"ok": False, "error": f"calls must contain 1..{max_calls - calls} actions"}
+                    elif isinstance(delay, bool) or not isinstance(delay, int) or not 0 <= delay <= 1000:
+                        result = {"ok": False, "error": "delay_ms must be an integer from 0 to 1000"}
+                    elif set(arguments) - {"mode", "calls", "delay_ms"}:
+                        result = {"ok": False, "error": "Unknown batch arguments"}
+                    elif not isinstance(steps, list) or not 1 <= len(steps) <= remaining:
+                        result = {"ok": False, "error": f"calls must contain 1..{remaining} actions"}
                     elif any(not isinstance(step, dict) or set(step) != {"name", "arguments"}
                              or not isinstance(step["name"], str) or step["name"] not in ACTION_FUNCTIONS
                              or not isinstance(step["arguments"], dict)
@@ -1676,6 +1696,7 @@ def run_turn(messages: list[dict[str, object]],
                              for step in steps):
                         result = {"ok": False, "error": "Each action needs a known name and its required arguments"}
                     else:
+                        calls -= 1
                         batch_id = event_identity(call)
                         batches[batch_id] = ToolBatch(call, arguments, [None] * len(steps), [[] for _ in steps])
                         children = [{"id": f"{batch_id}-{index}", "type": "function", "batch_id": batch_id,
@@ -1687,6 +1708,7 @@ def run_turn(messages: list[dict[str, object]],
                             emit_proposal(child)
                         result = None
                 elif name == "stop_all_tools":
+                    result = stop_running()
                     for pending in pending_calls:
                         if "batch_id" in pending:
                             finish_call(pending, json.loads(pending["function"]["arguments"]),
@@ -1696,7 +1718,6 @@ def run_turn(messages: list[dict[str, object]],
                                   "name": pending.get("function", {}).get("name", "tool"),
                                   "status": "cancelled"})
                     pending_calls.clear()
-                    result = stop_running()
                 elif name == "thinking_about":
                     message = arguments.get("message")
                     if not isinstance(message, str) or not message.strip():
@@ -1719,12 +1740,13 @@ def run_turn(messages: list[dict[str, object]],
                 if not pending_calls:
                     pending_response = None
         finally:
+            if running:
+                stop_running()
             for pending in pending_calls:
                 if "batch_id" in pending:
                     finish_call(pending, json.loads(pending["function"]["arguments"]),
                                 {"ok": False, "cancelled": True})
             if running:
-                stop_running()
                 wait(running)
                 for future, (call, arguments, _) in running.items():
                     result = {"ok": False, "cancelled": True} if future.cancelled() else future.result()
@@ -1747,7 +1769,8 @@ def short_action(name: str, arguments: dict[str, object]) -> str:
     if name == "move_pointer_delta":
         return f"move delta {arguments.get('dx')} {arguments.get('dy')}"
     if name == "press_keys":
-        return "keys " + "+".join(map(str, arguments.get("keys", [])))
+        keys = arguments.get("keys", [])
+        return "keys " + ("+".join(map(str, keys)) if isinstance(keys, list) else str(keys))
     if name == "type_text":
         text = str(arguments.get("text", ""))
         return f"type {text[:48]}"
@@ -1756,9 +1779,11 @@ def short_action(name: str, arguments: dict[str, object]) -> str:
         return f"{arguments.get('button')} click" + (" x2" if count == 2 else "" if count == 1 else f" x{count}")
     if name == "scroll":
         dx, dy = arguments.get("dx", 0), arguments.get("dy", 0)
+        duration = arguments.get("duration", 0.35)
+        if any(not isinstance(value, (int, float)) for value in (dx, dy, duration)):
+            return "scroll"
         direction = "down" if dy < 0 else "up" if dy > 0 else "right" if dx > 0 else "left"
         amount = abs(dy) if dy else abs(dx)
-        duration = arguments.get("duration", 0.35)
         return f"scroll {direction} {amount} px" + (f" over {duration:g}s" if duration else "")
     if name.startswith("screenshot_"):
         mode = arguments.get("mode", "desktop")
