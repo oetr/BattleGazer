@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import replace
 import json
 import os
@@ -13,6 +14,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+from threading import Event
 import time
 import urllib.error
 import urllib.parse
@@ -153,7 +155,16 @@ SYSTEM_PROMPT = (
     "use it again when a longer task changes phase or takes time. Keep updates factual and concise, "
     "and describe your plan or action rather than private reasoning. "
     "When the user asks you to operate something on the desktop, do it with the available tools "
-    "instead of merely explaining how. If visual context is insufficient to act confidently, inspect "
+    "instead of merely explaining how. Batch immediately-known actions into one response using "
+    "multiple tool calls: opening a command field, typing a known command, and pressing Enter should "
+    "normally be one batch. Execution defaults to sequential in each response. Use set_tool_execution "
+    "first to select parallel execution only for independent work; never parallelize dependent keyboard "
+    "or pointer actions. You may put thinking_about first in the same response as the actions it announces. "
+    "End a batch at an observation whose result you need to choose subsequent actions. "
+    "New live speech can reach you while tools are running. When the user asks you to stop, immediately "
+    "call stop_all_tools; do not merely say you stopped. It cancels queued work and cooperatively stops "
+    "active input, but cannot undo input already sent or interrupt an atomic OS operation. "
+    "If visual context is insufficient to act confidently, inspect "
     "the gaze area, pointer area, or relevant monitor before acting. References like this, that, here, "
     "what I'm looking at, or under the mouse normally call for the matching screenshot instead of guessing. "
     "Gaze screenshots show what the user is looking at; pointer screenshots show what is near the mouse; "
@@ -194,6 +205,8 @@ SYSTEM_PROMPT = (
     "to enter listening mode."
 )
 MAX_TOOL_CALLS = 100
+INPUT_TOOLS = {"move_pointer", "move_pointer_delta", "click", "click_in_screenshot",
+               "scroll", "press_keys", "type_text"}
 MAX_SCREENSHOT_CAPTURES = 10
 _screenshot_captures: dict[int, dict[str, object]] = {}
 _next_capture_id = 1
@@ -227,6 +240,16 @@ def tool(name: str, description: str, properties: dict[str, object] | None = Non
 
 
 TOOLS = [
+    tool("set_tool_execution", "Choose execution of the remaining calls in this response. "
+         "sequential (default) waits for each result before starting the next call, with no model "
+         "round trip between them. parallel overlaps independent calls, up to four at once. "
+         "Keyboard and mouse actions always share one input lane. Use sequential for dependencies, "
+         "such as opening a field, typing, then Enter. Put this selector first; it resets each response.", {
+        "mode": {"type": "string", "enum": ["sequential", "parallel"]}}, ["mode"]),
+    tool("stop_all_tools", "Cancel all queued calls and stop active typing and scrolling. "
+         "Use immediately when the user asks to stop, including while tools are running. "
+         "This also cancels remaining calls in this response. Already-sent input cannot be undone; "
+         "atomic operations may finish. New work requires a subsequent response."),
     tool("listen", "Listen briefly for new finalized speech. The timeout is a listening interval, not a deadline for the user to finish speaking.", {
         "silence_timeout_ms": {"type": "integer", "minimum": 0, "maximum": 1000}},
         ["silence_timeout_ms"]),
@@ -357,6 +380,8 @@ def call_desktop(name: str, arguments: dict[str, object],
         return call_desktop("click", {"button": arguments.get("button"), "count": 1}, send)
 
     commands = {
+        "stop_all_tools": ("stop_all_tools", {}),
+        "resume_tools": ("resume_tools", {}),
         "desktop_state": ("state", {}),
         "mute_microphone": ("mute_microphone", {}),
         "navigate_conversation": ("navigate_conversation", {"query": arguments.get("query")}),
@@ -480,7 +505,7 @@ def chat(messages: list[dict[str, object]], tools: list[dict[str, object]],
         "messages": messages,
         "tools": tools,
         "tool_choice": "auto",
-        "parallel_tool_calls": False,
+        "parallel_tool_calls": True,
         "stream": False,
         "temperature": 0.2,
     }
@@ -706,6 +731,7 @@ def codex_chat(messages: list[dict[str, object]], tools: list[dict[str, object]]
     body = {
         "model": model, "input": input_items, "tools": codex_tools(tools),
         "tool_choice": "auto", "stream": True, "store": False,
+        "parallel_tool_calls": True,
         "prompt_cache_key": session_id,
     }
     headers = {
@@ -1164,6 +1190,9 @@ RECONSIDERATION_INSTRUCTION = (
     "remains pending. Ambiguous speech must not automatically cancel valid work. Corrections, constraints, "
     "cancellation, changed referents, or additional instructions should modify the candidate appropriately. "
     "Speech recognition can be imperfect; do not turn ambiguous mumbling into consequential actions. "
+    "RUNNING CALLS have already started; do not return them again. To stop running work, call "
+    "stop_all_tools immediately. Omitting running calls does not stop them. Only UNEXECUTED "
+    "candidate calls may be kept or replaced by returning them. "
     "Return the reconsidered response normally, using tool calls for any remaining work. Examples: "
     "candidate click Save + 'great job' -> keep it; candidate click Save + 'wait, don't save yet' -> "
     "cancel or change it; candidate click Save + 'and then open Firefox' -> keep Save and incorporate "
@@ -1259,6 +1288,9 @@ def run_turn(messages: list[dict[str, object]],
     proposed_event_ids: set[str] = set()
     anonymous_call_number = 0
     anonymous_event_ids: dict[int, str] = {}
+    running: dict[Future, tuple[dict[str, object], dict[str, object], Event]] = {}
+    execution_mode = "sequential"
+    desktop_paused = False
 
     def event_identity(call: dict[str, object]) -> str:
         nonlocal anonymous_call_number
@@ -1370,6 +1402,8 @@ def run_turn(messages: list[dict[str, object]],
                 RECONSIDERATION_INSTRUCTION
                 + "\n\nUNEXECUTED CANDIDATE RESPONSE JSON:\n"
                 + json.dumps(candidate_copy, ensure_ascii=False, separators=(",", ":"))
+                + "\n\nRUNNING CALLS (already started; do not repeat):\n"
+                + json.dumps([call for call, _, _ in running.values()], ensure_ascii=False)
             ),
         }
         print("[reconsider] sending conversation + live speech + candidate to LLM", flush=True)
@@ -1409,112 +1443,28 @@ def run_turn(messages: list[dict[str, object]],
         debug_voice("sent a speech reconsideration request to the LLM")
         return response
 
-    while True:
-        if pending_response is None:
-            flush_screenshots()
-            collect_speech()
-            if before_ask is not None:
-                before_ask(messages)
-            collect_speech()
-            debug_voice(f"sending LLM request with {len(messages)} conversation messages")
-            pending_response = ask(messages, TOOLS)
-            pending_calls = list(pending_response.get("tool_calls") or [])
-            for pending in pending_calls:
-                emit_proposal(pending)
+    def response_calls(response: dict[str, object]) -> list[dict[str, object]]:
+        result = list(response.get("tool_calls") or [])
+        result.sort(key=lambda call: call.get("function", {}).get("name") != "stop_all_tools")
+        for call in result:
+            emit_proposal(call)
+        return result
 
-        if collect_speech():
-            pending_response = reconsider(pending_response, pending_calls)
-            pending_calls = list(pending_response.get("tool_calls") or [])
-            continue
-
-        if not pending_calls:
-            if collect_speech():
-                pending_response = reconsider(pending_response, pending_calls)
-                pending_calls = list(pending_response.get("tool_calls") or [])
-                continue
-            answer = pending_response.get("content")
-            if not isinstance(answer, str) or not answer.strip():
-                return None
-            answer = answer.strip()
-            messages.append(pending_response)
-            emit({"type": "message", "id": f"agent-{time.time_ns()}",
-                  "role": "assistant", "text": answer, "status": "sent"})
-            return answer
-
-        if collect_speech():
-            pending_response = reconsider(pending_response, pending_calls)
-            pending_calls = list(pending_response.get("tool_calls") or [])
-            continue
-
-        if calls + 1 > max_calls:
-            raise RuntimeError(f"Maximum of {max_calls} desktop tool calls reached")
-        call = pending_calls.pop(0)
-        function = call.get("function", {})
-        name = function.get("name", "")
+    def finish_call(call: dict[str, object], arguments: dict[str, object], result: dict[str, object]) -> None:
+        name = call.get("function", {}).get("name", "")
         call_id = call.get("id", "")
-        duration = 0
-        arguments: dict[str, object] = {}
-        arguments_valid = False
-        try:
-            arguments = json.loads(function.get("arguments") or "{}")
-            if not isinstance(arguments, dict):
-                raise ValueError("Tool arguments must be a JSON object")
-            arguments_valid = True
-        except (TypeError, json.JSONDecodeError, ValueError) as exc:
-            result = {"ok": False, "error": f"Malformed tool arguments: {exc}"}
-        if arguments_valid and collect_speech():
-            pending_response = reconsider(pending_response, [call, *pending_calls])
-            pending_calls = list(pending_response.get("tool_calls") or [])
-            continue
-        signature = tool_call_signature(call)
-        if signature in last_reconsideration_calls:
-            gate_result = "this call was returned by reconsideration"
-        elif last_reconsideration_calls:
-            gate_result = "this call was not in the reconsideration response"
-        else:
-            gate_result = "no new finalized speech observed at the execution gate"
-        tool_event_id = event_identity(call)
-        emit({
-            "type": "tool", "id": tool_event_id, "name": str(name),
-            "description": event_tool_description(str(name), arguments), "status": "running",
-        })
-        if name != "listen":
-            print(f"[tool] ABOUT TO EXECUTE {describe_tool_calls([call])} ({gate_result})", flush=True)
-        if last_reconsideration_calls:
-            last_reconsideration_calls.remove(signature)
-        if not last_reconsideration_calls:
-            last_reconsideration = None
-        messages.append({"role": "assistant", "tool_calls": [call]})
-        if arguments_valid:
-            if name == "listen":
-                result = listen(arguments)
-            elif name == "thinking_about":
-                message = arguments.get("message")
-                if not isinstance(message, str) or not message.strip():
-                    result = {"ok": False, "error": "message must be a non-empty string"}
-                else:
-                    if on_thinking is not None:
-                        on_thinking(message.strip())
-                    result = {"ok": True}
-            else:
-                result = desktop(name, arguments)
-            if result.get("ok") and name.startswith("screenshot_"):
-                result = register_screenshot(result)
-            duration = arguments.get("duration", 0.35) if name == "scroll" else 0
-        details = tool_details(name, arguments, result) if arguments_valid else ""
+        if result.get("ok") and name.startswith("screenshot_"):
+            result = register_screenshot(result)
+        details = tool_details(name, arguments, result)
         suffix = f" — {details}" if details else ""
         emit({
-            "type": "tool", "id": tool_event_id, "name": str(name),
+            "type": "tool", "id": event_identity(call), "name": str(name),
             "description": event_tool_description(str(name), arguments, result),
-            "status": "completed" if result.get("ok") else "failed",
+            "status": "cancelled" if result.get("cancelled") else "completed" if result.get("ok") else "failed",
         })
         if name != "listen":
             print(f"Tool {name}: {'OK' if result.get('ok') else 'FAILED'}{suffix}")
-        if (result.get("ok") and name == "scroll"
-                and isinstance(duration, (int, float)) and not isinstance(duration, bool)
-                and duration > 0):
-            time.sleep(duration)
-        calls += 1
+        messages.append({"role": "assistant", "tool_calls": [call]})
         tool_message: dict[str, object] = {
             "role": "tool", "tool_call_id": call_id,
             "name": name,
@@ -1554,10 +1504,158 @@ def run_turn(messages: list[dict[str, object]],
             except (KeyError, OSError, ValueError) as exc:
                 tool_message["content"] = json.dumps({"ok": False, "error": f"Could not load screenshot: {exc}"})
         messages.append(tool_message)
-        if name == "listen" and result.get("status") == "stopped":
-            return None
-        if not pending_calls:
-            pending_response = None
+
+    def perform(name: str, arguments: dict[str, object], cancelled: Event) -> dict[str, object]:
+        if cancelled.is_set():
+            return {"ok": False, "cancelled": True}
+        try:
+            result = desktop(name, arguments)
+            duration = arguments.get("duration", 0.35) if name == "scroll" else 0
+            if (result.get("ok") and isinstance(duration, (int, float))
+                    and not isinstance(duration, bool) and duration > 0 and cancelled.wait(duration)):
+                return {**result, "ok": False, "cancelled": True}
+            return result
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def stop_running() -> dict[str, object]:
+        nonlocal desktop_paused
+        for future, (_, _, cancelled) in running.items():
+            cancelled.set()
+            future.cancel()
+        desktop_paused = True
+        return desktop("stop_all_tools", {})
+
+    with ThreadPoolExecutor(max_workers=4, thread_name_prefix="agent-tool") as executor:
+        try:
+            while True:
+                if running:
+                    wait(running, timeout=0.02, return_when=FIRST_COMPLETED)
+                for future in list(running):
+                    if future.done():
+                        call, arguments, _ = running.pop(future)
+                        result = {"ok": False, "cancelled": True} if future.cancelled() else future.result()
+                        finish_call(call, arguments, result)
+                if desktop_paused and not running:
+                    resumed = desktop("resume_tools", {})
+                    if not resumed.get("ok"):
+                        raise RuntimeError(f"Could not resume tools: {resumed.get('error', 'unknown error')}")
+                    desktop_paused = False
+
+                stop_pending = any(call.get("function", {}).get("name") == "stop_all_tools"
+                                   for call in pending_calls)
+                if not stop_pending and (pending_response is not None or running) and collect_speech():
+                    pending_response = reconsider(pending_response or {"content": ""}, pending_calls)
+                    pending_calls = response_calls(pending_response)
+                    if running and not pending_calls:
+                        pending_response = None
+                    execution_mode = "sequential"
+                    continue
+
+                if pending_response is None:
+                    if running:
+                        continue
+                    flush_screenshots()
+                    collect_speech()
+                    if before_ask is not None:
+                        before_ask(messages)
+                    collect_speech()
+                    debug_voice(f"sending LLM request with {len(messages)} conversation messages")
+                    pending_response = ask(messages, TOOLS)
+                    pending_calls = response_calls(pending_response)
+                    execution_mode = "sequential"
+                    continue
+
+                if not pending_calls:
+                    if running:
+                        continue
+                    answer = pending_response.get("content")
+                    if not isinstance(answer, str) or not answer.strip():
+                        return None
+                    answer = answer.strip()
+                    messages.append(pending_response)
+                    emit({"type": "message", "id": f"agent-{time.time_ns()}",
+                          "role": "assistant", "text": answer, "status": "sent"})
+                    return answer
+
+                call = pending_calls[0]
+                function = call.get("function", {})
+                name = function.get("name", "")
+                control = name in ("stop_all_tools", "set_tool_execution", "thinking_about")
+                if not control and (desktop_paused or running and (
+                        execution_mode == "sequential" or len(running) == 4 or name == "listen"
+                        or name in INPUT_TOOLS and any(
+                            active.get("function", {}).get("name") in INPUT_TOOLS
+                            for active, _, _ in running.values()))):
+                    continue
+                if name != "stop_all_tools" and calls + 1 > max_calls:
+                    raise RuntimeError(f"Maximum of {max_calls} desktop tool calls reached")
+                pending_calls.pop(0)
+                calls += 1
+                try:
+                    arguments = json.loads(function.get("arguments") or "{}")
+                    if not isinstance(arguments, dict):
+                        raise ValueError("Tool arguments must be a JSON object")
+                except (TypeError, json.JSONDecodeError, ValueError) as exc:
+                    finish_call(call, {}, {"ok": False, "error": f"Malformed tool arguments: {exc}"})
+                    if not pending_calls:
+                        pending_response = None
+                    continue
+
+                signature = tool_call_signature(call)
+                gate_result = ("this call was returned by reconsideration" if signature in last_reconsideration_calls
+                               else "no new finalized speech observed at the execution gate")
+                if signature in last_reconsideration_calls:
+                    last_reconsideration_calls.remove(signature)
+                emit({"type": "tool", "id": event_identity(call), "name": str(name),
+                      "description": event_tool_description(str(name), arguments), "status": "running"})
+                if name != "listen":
+                    print(f"[tool] ABOUT TO EXECUTE {describe_tool_calls([call])} ({gate_result})", flush=True)
+
+                if name == "set_tool_execution":
+                    mode = arguments.get("mode")
+                    result = {"ok": mode in ("sequential", "parallel")}
+                    if result["ok"]:
+                        execution_mode = mode
+                    else:
+                        result["error"] = "mode must be sequential or parallel"
+                elif name == "stop_all_tools":
+                    for pending in pending_calls:
+                        emit({"type": "tool", "id": event_identity(pending),
+                              "name": pending.get("function", {}).get("name", "tool"),
+                              "status": "cancelled"})
+                    pending_calls.clear()
+                    result = stop_running()
+                elif name == "thinking_about":
+                    message = arguments.get("message")
+                    if not isinstance(message, str) or not message.strip():
+                        result = {"ok": False, "error": "message must be a non-empty string"}
+                    else:
+                        if on_thinking is not None:
+                            on_thinking(message.strip())
+                        result = {"ok": True}
+                elif name == "listen":
+                    result = listen(arguments)
+                else:
+                    cancelled = Event()
+                    future = executor.submit(perform, name, arguments, cancelled)
+                    running[future] = (call, arguments, cancelled)
+                    result = None
+                if result is not None:
+                    finish_call(call, arguments, result)
+                    if name == "listen" and result.get("status") == "stopped":
+                        return None
+                if not pending_calls:
+                    pending_response = None
+        finally:
+            if running:
+                stop_running()
+                wait(running)
+                for future, (call, arguments, _) in running.items():
+                    result = {"ok": False, "cancelled": True} if future.cancelled() else future.result()
+                    finish_call(call, arguments, result)
+            if desktop_paused:
+                desktop("resume_tools", {})
 
 
 def update_status(user: str, agent: str, action: str,

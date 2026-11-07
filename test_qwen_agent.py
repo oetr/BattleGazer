@@ -6,6 +6,7 @@ import unittest
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
+from threading import Barrier, Event
 from unittest.mock import patch
 
 import qwen_agent
@@ -375,6 +376,103 @@ class QwenAgentTests(unittest.TestCase):
         self.assertFalse(any('"id":"move"' in message.get("content", "")
                              for message in reconsideration_request if message["role"] == "user"))
 
+    def test_parallel_tools_overlap_but_input_actions_remain_serial(self) -> None:
+        for names, expected in (
+                (("desktop_state", "draw_overlay"), ["start", "start", "end", "end"]),
+                (("press_keys", "type_text"), ["start", "end", "start", "end"])):
+            with self.subTest(names=names):
+                events = []
+                barrier = Barrier(2)
+                responses = iter(({"tool_calls": [
+                    {"id": "mode", "function": {"name": "set_tool_execution", "arguments": '{"mode":"parallel"}'}},
+                    *({"id": name, "function": {"name": name, "arguments": "{}"}} for name in names),
+                ]}, {"content": "Done."}))
+
+                def desktop(name, arguments):
+                    events.append("start")
+                    if name not in qwen_agent.INPUT_TOOLS:
+                        barrier.wait(timeout=2)
+                    else:
+                        Event().wait(0.03)
+                    events.append("end")
+                    return {"ok": True}
+
+                history = []
+                run_turn(history, lambda messages, tools: next(responses), desktop)
+                self.assertEqual(events, expected)
+                self.assertTrue(all(json.loads(message["content"])["ok"]
+                                    for message in history if message.get("role") == "tool"))
+
+    def test_live_speech_can_stop_running_and_queued_tools(self) -> None:
+        voice = FakeVoice()
+        stopped = Event()
+        actions = []
+        requests = []
+        enter = {"id": "enter", "function": {"name": "press_keys", "arguments": '{"keys":["enter"]}'}}
+
+        def ask(messages, tools):
+            requests.append(list(messages))
+            if len(requests) == 1:
+                return {"tool_calls": [
+                    {"id": "typing", "function": {"name": "type_text", "arguments": '{"text":"long text"}'}},
+                    enter,
+                ]}
+            if len(requests) == 2:
+                self.assertFalse(stopped.is_set())
+                self.assertIn("RUNNING CALLS", messages[-1]["content"])
+                self.assertIn('"id": "typing"', messages[-1]["content"])
+                voice.add("stop now")
+                return {"tool_calls": [enter, {"id": "stop", "function": {
+                    "name": "stop_all_tools", "arguments": "{}"}}]}
+            self.assertTrue(stopped.is_set())
+            return {"content": "Stopped."}
+
+        def desktop(name, arguments):
+            actions.append(name)
+            if name == "type_text":
+                voice.add("stop")
+                if not stopped.wait(2):
+                    raise RuntimeError("LLM did not stop the running tool")
+                return {"ok": False, "cancelled": True, "characters": 3}
+            if name == "stop_all_tools":
+                stopped.set()
+            return {"ok": True}
+
+        history = []
+        self.assertEqual(run_turn(history, ask, desktop, voice=voice), "Stopped.")
+        self.assertTrue(stopped.is_set())
+        self.assertNotIn("press_keys", actions)
+        typing = next(message for message in history if message.get("tool_call_id") == "typing")
+        self.assertTrue(json.loads(typing["content"])["cancelled"])
+        converted = qwen_agent.codex_input(history)
+        self.assertEqual([item["call_id"] for item in converted if item.get("type") == "function_call"],
+                         [item["call_id"] for item in converted if item.get("type") == "function_call_output"])
+
+    def test_running_tool_results_reach_model_after_intervening_speech(self) -> None:
+        voice = FakeVoice()
+        release = Event()
+        requests = []
+
+        def ask(messages, tools):
+            requests.append(list(messages))
+            if len(requests) == 1:
+                return {"tool_calls": [{"id": "working", "function": {
+                    "name": "desktop_state", "arguments": "{}"}}]}
+            if len(requests) == 2:
+                release.set()
+                return {"content": ""}
+            result = next(message for message in messages if message.get("tool_call_id") == "working")
+            self.assertFalse(json.loads(result["content"])["ok"])
+            return {"content": "The tool failed."}
+
+        def desktop(name, arguments):
+            voice.add("great job")
+            release.wait(2)
+            return {"ok": False, "error": "Operation failed"}
+
+        self.assertEqual(run_turn([], ask, desktop, voice=voice), "The tool failed.")
+        self.assertEqual(len(requests), 3)
+
     def test_speech_arriving_together_is_batched_into_one_reconsideration(self) -> None:
         voice = FakeVoice()
         requests = []
@@ -453,14 +551,13 @@ class QwenAgentTests(unittest.TestCase):
             events.append("desktop")
             return {"ok": True}
 
-        def sleep(duration):
-            events.append(("sleep", duration))
-
-        with patch.object(qwen_agent.time, "sleep", side_effect=sleep):
+        with patch.object(qwen_agent, "Event") as event:
+            event.return_value.is_set.return_value = False
+            event.return_value.wait.side_effect = lambda duration: (events.append("scroll_finished"), False)[1]
             answer = run_turn([], ask, desktop)
 
         self.assertEqual(answer, "Done.")
-        self.assertEqual(events, ["ask", "desktop", ("sleep", 4), "ask"])
+        self.assertEqual(events, ["ask", "desktop", "scroll_finished", "ask"])
 
     def test_tool_names_and_results_are_printed(self) -> None:
         responses = iter((
@@ -1217,6 +1314,8 @@ class QwenAgentTests(unittest.TestCase):
         self.assertEqual(json.loads(deepseek_request.data)["model"], "deepseek-flash")
         self.assertEqual(json.loads(local_request.data)["messages"][0], messages[0])
         self.assertEqual(json.loads(deepseek_request.data)["messages"][0], messages[0])
+        self.assertTrue(json.loads(local_request.data)["parallel_tool_calls"])
+        self.assertTrue(json.loads(deepseek_request.data)["parallel_tool_calls"])
 
     def test_codex_converts_tool_conversation_to_responses_items(self) -> None:
         converted = qwen_agent.codex_input([
@@ -1296,22 +1395,33 @@ class QwenAgentTests(unittest.TestCase):
         for body, headers in requests:
             self.assertEqual(body["prompt_cache_key"], session_id)
             self.assertEqual(headers["Session-id"], session_id)
+            self.assertTrue(body["parallel_tool_calls"])
 
     def test_codex_stream_becomes_battle_gazer_assistant_message(self) -> None:
-        events = [
-            'data: {"type":"response.output_text.delta","delta":"Checking."}',
-            'data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"screen-1","name":"screenshot_gaze","arguments":""}}',
-            'data: {"type":"response.function_call_arguments.delta","output_index":0,"delta":"{}"}',
-            'data: {"type":"response.function_call_arguments.done","output_index":0,"arguments":"{}"}',
-            'data: {"type":"response.completed","response":{"output":[{"type":"function_call","call_id":"screen-1","name":"screenshot_gaze","arguments":"{}"}]}}',
-        ]
-        response = qwen_agent.parse_codex_events(events)
+        actions = [("press_keys", {"keys": ["t"]}), ("type_text", {"text": "/help"}),
+                   ("press_keys", {"keys": ["enter"]})]
+        items = [{"type": "function_call", "call_id": str(index), "name": name, "arguments": json.dumps(arguments)}
+                 for index, (name, arguments) in enumerate(actions)]
+        events = [{"type": "response.output_text.delta", "delta": "Checking."}]
+        for index, item in enumerate(items):
+            events.extend([
+                {"type": "response.output_item.added", "output_index": index, "item": {**item, "arguments": ""}},
+                {"type": "response.function_call_arguments.delta", "output_index": index, "delta": item["arguments"]},
+                {"type": "response.function_call_arguments.done", "output_index": index, "arguments": item["arguments"]},
+            ])
+        events.append({"type": "response.completed", "response": {"output": items}})
+        response = qwen_agent.parse_codex_events(["data: " + json.dumps(event) for event in events])
         self.assertEqual(response["role"], "assistant")
         self.assertEqual(response["content"], "Checking.")
-        self.assertEqual(response["tool_calls"], [{
-            "id": "screen-1", "type": "function",
-            "function": {"name": "screenshot_gaze", "arguments": "{}"},
-        }])
+        order = []
+        responses = iter((response, {"content": "Done."}))
+        history = []
+        run_turn(history, lambda messages, tools: (order.append("ask"), next(responses))[1],
+                 lambda name, arguments: (order.append((name, arguments)), {"ok": True})[1])
+        self.assertEqual(order, ["ask", *actions, "ask"])
+        converted = qwen_agent.codex_input(history)
+        self.assertEqual([item["call_id"] for item in converted if item.get("type") == "function_call"],
+                         [item["call_id"] for item in converted if item.get("type") == "function_call_output"])
 
     def test_codex_text_reply_can_be_replayed_as_a_later_turn(self) -> None:
         first = qwen_agent.parse_codex_events([
