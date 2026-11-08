@@ -409,6 +409,42 @@ class QwenAgentTests(unittest.TestCase):
                 self.assertTrue(all(json.loads(message["content"])["ok"]
                                     for message in history if message.get("role") == "tool"))
 
+    def test_kill_discards_inference_and_cancels_active_batches(self) -> None:
+        for phase in ("inference", "tools"):
+            with self.subTest(phase=phase):
+                killed = Event()
+                stopped = Event()
+                actions = []
+
+                def check():
+                    if killed.is_set():
+                        raise qwen_agent.AgentStopped()
+
+                def ask(messages, tools):
+                    self.assertFalse(actions, "Cancelled turns must not request more model work")
+                    if phase == "inference":
+                        killed.set()
+                    return {"tool_calls": [{"id": "plan", "function": {
+                        "name": "run_tools", "arguments": json.dumps({"mode": "sequential", "calls": [
+                            {"name": "type_text", "arguments": {"text": "working"}},
+                            {"name": "press_keys", "arguments": {"keys": ["enter"]}},
+                        ]})}}]}
+
+                def desktop(name, arguments):
+                    actions.append(name)
+                    if name == "type_text":
+                        killed.set()
+                        self.assertTrue(stopped.wait(2))
+                    if name == "stop_all_tools":
+                        stopped.set()
+                    return {"ok": True}
+
+                with self.assertRaises(qwen_agent.AgentStopped):
+                    run_turn([], ask, desktop, check_running=check)
+                self.assertNotIn("press_keys", actions)
+                self.assertNotIn("resume_tools", actions)
+                self.assertEqual(stopped.is_set(), phase == "tools")
+
     def test_live_speech_can_stop_running_and_queued_tools(self) -> None:
         voice = FakeVoice()
         stopped = Event()

@@ -62,10 +62,10 @@ class DesktopControlTests(unittest.TestCase):
                 envelope["response"] = {"ok": True}
                 envelope["done"].set()
 
-        from threading import Event
+        from threading import Event, Lock
         listener = Listener()
         server = DesktopSocketServer(Path("unused"), types.SimpleNamespace(
-            request=Signal(), cancelled=Event(), generation="test"))
+            request=Signal(), cancelled=Event(), generation="test", lock=Lock()))
         server.server = listener
         server.serve()
         server.clients.shutdown(wait=True)

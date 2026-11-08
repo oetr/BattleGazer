@@ -23,7 +23,7 @@ import uuid
 from pathlib import Path
 from typing import Callable
 
-from agent_control import ModelRequests
+from agent_control import AgentControl, AgentStopped, ModelRequests
 from desktop_control import send_command, socket_path
 from conversation_window import ConversationHistory
 from voice_input import SpeechEvent
@@ -861,7 +861,7 @@ def local_model_name(server_url: str) -> str:
             identifier = models[0].get("id")
             if isinstance(identifier, str) and identifier.strip():
                 return identifier.strip()
-    except (OSError, urllib.error.URLError, TimeoutError, ValueError, KeyError, AttributeError):
+    except (AgentStopped, OSError, urllib.error.URLError, TimeoutError, ValueError, KeyError, AttributeError):
         pass
     return "Local model"
 
@@ -921,6 +921,8 @@ def compact_history(messages: list[dict[str, object]], ask: Callable[..., dict[s
 
     try:
         before_tokens = token_count(messages)
+    except AgentStopped:
+        raise
     except Exception as exc:
         print(f"[compaction] status=failed tokens=unknown->unknown messages={len(messages)}->"
               f"{len(messages)} preserved_recent_messages=0 reason=estimate:{exc}", flush=True)
@@ -1081,6 +1083,8 @@ def compact_history(messages: list[dict[str, object]], ask: Callable[..., dict[s
         if after_tokens * 10 > before_tokens * 9:
             _last_unreducible_history = signature
             raise ValueError("compaction reduced estimated context by less than 10 percent")
+    except AgentStopped:
+        raise
     except Exception as exc:
         after_label = str(after_tokens) if after_tokens is not None else "unknown"
         print(f"[compaction] status=failed tokens={before_tokens}->{after_label} messages={len(messages)}->"
@@ -1309,7 +1313,8 @@ def run_turn(messages: list[dict[str, object]],
              voice: object | None = None,
              speech_cursor: list[int] | None = None,
              on_conversation_event: Callable[[dict[str, object]], None] | None = None,
-             take_typed_messages: Callable[[], list[dict[str, str]]] | None = None) -> str | None:
+             take_typed_messages: Callable[[], list[dict[str, str]]] | None = None,
+             check_running: Callable[[], None] = lambda: None) -> str | None:
     def emit(event: dict[str, object]) -> None:
         if event.get("type") == "tool" and event.get("name") == "listen":
             return
@@ -1330,6 +1335,7 @@ def run_turn(messages: list[dict[str, object]],
     running: dict[Future, tuple[dict[str, object], dict[str, object], Event]] = {}
     batches: dict[str, ToolBatch] = {}
     desktop_paused = False
+    killed = False
 
     def event_identity(call: dict[str, object]) -> str:
         nonlocal anonymous_call_number
@@ -1453,7 +1459,9 @@ def run_turn(messages: list[dict[str, object]],
         if attachments:
             reconsideration["content"] = [{"type": "text", "text": reconsideration["content"]}, *attachments]
         print("[reconsider] sending conversation + live input + candidate to LLM", flush=True)
+        check_running()
         response = ask([*messages, reconsideration], TOOLS)
+        check_running()
         returned_calls = list(response.get("tool_calls") or [])
         before_signature = [tool_call_signature(call) for call in unexecuted]
         after_signature = [tool_call_signature(call) for call in returned_calls]
@@ -1578,6 +1586,8 @@ def run_turn(messages: list[dict[str, object]],
             return {"ok": False, "cancelled": True}
         try:
             result = desktop(name, arguments)
+            if cancelled.is_set():
+                return {**result, "ok": False, "cancelled": True}
             duration = 0
             if name in ("scroll", "press_keys", "click", "click_in_screenshot"):
                 duration = arguments.get("duration", 0.35 if name == "scroll" else 0)
@@ -1599,6 +1609,7 @@ def run_turn(messages: list[dict[str, object]],
     with ThreadPoolExecutor(max_workers=4, thread_name_prefix="agent-tool") as executor:
         try:
             while True:
+                check_running()
                 if running:
                     wait(running, timeout=0.02, return_when=FIRST_COMPLETED)
                 for future in list(running):
@@ -1633,13 +1644,16 @@ def run_turn(messages: list[dict[str, object]],
                         before_ask(messages)
                     collect_input()
                     debug_voice(f"sending LLM request with {len(messages)} conversation messages")
+                    check_running()
                     pending_response = ask(messages, TOOLS)
+                    check_running()
                     pending_calls = response_calls(pending_response)
                     continue
 
                 if not pending_calls:
                     if running:
                         continue
+                    check_running()
                     answer = pending_response.get("content")
                     if not isinstance(answer, str) or not answer.strip():
                         return None
@@ -1666,6 +1680,7 @@ def run_turn(messages: list[dict[str, object]],
                     continue
                 if name != "stop_all_tools" and calls + 1 > max_calls:
                     raise RuntimeError(f"Maximum of {max_calls} desktop tool calls reached")
+                check_running()
                 pending_calls.pop(0)
                 calls += 1
                 try:
@@ -1752,6 +1767,9 @@ def run_turn(messages: list[dict[str, object]],
                         return None
                 if not pending_calls:
                     pending_response = None
+        except AgentStopped:
+            killed = True
+            raise
         finally:
             if running:
                 stop_running()
@@ -1759,12 +1777,16 @@ def run_turn(messages: list[dict[str, object]],
                 if "batch_id" in pending:
                     finish_call(pending, json.loads(pending["function"]["arguments"]),
                                 {"ok": False, "cancelled": True})
+                else:
+                    emit({"type": "tool", "id": event_identity(pending),
+                          "name": pending.get("function", {}).get("name", "tool"),
+                          "status": "cancelled"})
             if running:
                 wait(running)
                 for future, (call, arguments, _) in running.items():
                     result = {"ok": False, "cancelled": True} if future.cancelled() else future.result()
                     finish_call(call, arguments, result)
-            if desktop_paused:
+            if desktop_paused and not killed:
                 desktop("resume_tools", {})
 
 
@@ -1827,6 +1849,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.compact_when < 1:
         parser.error("--compact-when must be a positive token count")
+    control = AgentControl(args.socket)
+    model_requests.check = control.check
     deepseek_screenshots = args.backend == "deepseek"
     codex_backend = args.backend == "codex"
     server_url = args.server or (
@@ -1846,7 +1870,7 @@ def main() -> None:
             parser.error(str(exc))
     history: list[dict[str, object]] = [{"role": "system", "content": SYSTEM_PROMPT}]
     session_id = str(uuid.uuid4())
-    send = lambda request: send_command(request, args.socket)
+    send = control.send
     status = {"user": "", "agent": "ready", "action": ""}
     token_totals = {"context": 0, "input": 0, "cached": 0, "output": 0}
     context_tokens = 0
@@ -1863,15 +1887,16 @@ def main() -> None:
 
     def send_metadata(messages: list[dict[str, object]] | None = None) -> None:
         nonlocal context_tokens
-        context_tokens = estimate_retained_context(messages)
         try:
+            control.check()
+            context_tokens = estimate_retained_context(messages)
             send({
                 "command": "conversation_metadata",
                 "provider": provider,
                 "model": model_name,
                 "context_tokens": context_tokens,
             })
-        except (OSError, RuntimeError, ValueError):
+        except (AgentStopped, OSError, RuntimeError, ValueError):
             pass
 
     send_metadata()
@@ -1937,6 +1962,23 @@ def main() -> None:
         return pending
 
     while True:
+        state = control.state()
+        if state.get("generation") != control.generation:
+            control.generation = state.get("generation")
+            typed_messages.clear()
+            descriptor = sys.stdin.fileno()
+            blocking = os.get_blocking(descriptor)
+            os.set_blocking(descriptor, False)
+            try:
+                while sys.stdin.readline():
+                    pass
+            finally:
+                os.set_blocking(descriptor, blocking)
+        if state.get("stopped", True):
+            readable, _, _ = select.select([sys.stdin], [], [], 0.1)
+            if readable and not sys.stdin.readline():
+                return
+            continue
         typed_messages.extend(take_typed_messages())
         if typed_messages:
             typed_item = typed_messages.pop(0)
@@ -1947,7 +1989,8 @@ def main() -> None:
             user = None
         try:
             while user is None:
-                readable, _, _ = select.select([sys.stdin], [], [], 0.5)
+                control.check()
+                readable, _, _ = select.select([sys.stdin], [], [], 0.1)
                 if readable:
                     line = sys.stdin.readline()
                     if not line:
@@ -1963,6 +2006,10 @@ def main() -> None:
                     typed_item = typed_messages.pop(0)
                     user = typed_item["text"]
                     break
+            control.check()
+        except AgentStopped:
+            typed_messages.clear()
+            continue
         except (EOFError, KeyboardInterrupt):
             print()
             return
@@ -1999,7 +2046,13 @@ def main() -> None:
                 speech_cursor=speech_cursor,
                 on_conversation_event=send_event,
                 take_typed_messages=take_typed_messages,
+                check_running=control.check,
             )
+        except AgentStopped:
+            history.append({"role": "assistant", "content": "Stopped by the user. Pending work was cancelled."})
+            typed_messages.clear()
+            print("AI> Stopped.")
+            continue
         except RuntimeError as exc:
             send_metadata()
             print(f"AI> I stopped this request: {exc}")

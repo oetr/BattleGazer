@@ -256,6 +256,7 @@ class VoiceInput:
     def _clear_transcription_drafts(self, *, preserve_paused: bool = False) -> None:
         with self._lock:
             drafts = list(self._transcription_drafts.items())
+            drafts_to_clear = {draft_id for _, (draft_id, _) in drafts}
             if preserve_paused and self._paused_fragment is not None:
                 if self._paused_continuation_item_id is not None:
                     continuation = self._transcription_drafts.get(
@@ -267,10 +268,7 @@ class VoiceInput:
                         self._paused_fragment = (
                             self._paused_fragment[0], continuation[1],
                         )
-                preserved_draft_id = self._paused_fragment[0]
-                drafts_to_clear = [
-                    draft for draft in drafts if draft[1][0] != preserved_draft_id
-                ]
+                drafts_to_clear.discard(self._paused_fragment[0])
                 self._paused_had_draft = True
                 self._paused_base_text = self._paused_fragment[1]
                 self._paused_source_text = ""
@@ -279,7 +277,8 @@ class VoiceInput:
                 self._paused_source_generation = None
                 self._paused_continuation_item_id = None
             else:
-                drafts_to_clear = drafts
+                if self._paused_fragment is not None:
+                    drafts_to_clear.add(self._paused_fragment[0])
                 self._paused_fragment = None
                 self._paused_had_draft = False
                 self._paused_base_text = ""
@@ -292,7 +291,7 @@ class VoiceInput:
             self._legacy_transcription_id = None
             self._audio_generation = -1
             self._discarded_transcription_ids.update(item_id for item_id, _ in drafts)
-        for _, (draft_id, _) in drafts_to_clear:
+        for draft_id in drafts_to_clear:
             self._notify_transcription({"type": "speech", "id": draft_id, "status": "clear", "text": ""})
 
     def _notify_state(self, status: str | None = None, available: bool | None = None) -> None:
