@@ -25,6 +25,7 @@ import subprocess
 import sys
 from threading import Event, Lock, Thread
 import time
+import uuid
 from pathlib import Path
 import tempfile
 from typing import Sequence
@@ -374,12 +375,29 @@ class DesktopControlBridge(QObject):
     def __init__(self, controller: DesktopController) -> None:
         super().__init__()
         self.controller = controller
+        self.stopped = False
+        self.generation = uuid.uuid4().hex
         self.cancelled = Event()
         self.typing: dict[str, object] | None = None
         self.characters = 0
         self.type_timer = QTimer(self)
         self.type_timer.timeout.connect(self.type_tick)
         self.request.connect(self.execute, Qt.ConnectionType.QueuedConnection)
+
+    def stop_tools(self) -> None:
+        self.cancelled.set()
+        self.finish_typing({"ok": False, "cancelled": True})
+        self.controller.desktop.timed_scroller.stop()
+        self.controller.desktop.key_hold.stop()
+        self.controller.desktop.mouse_hold.stop()
+
+    def set_enabled(self, enabled: bool) -> None:
+        self.stopped = not enabled
+        self.generation = uuid.uuid4().hex
+        if enabled:
+            self.cancelled = Event()
+        else:
+            self.stop_tools()
 
     @staticmethod
     def finish(envelope: dict[str, object], response: dict[str, object]) -> None:
@@ -415,15 +433,17 @@ class DesktopControlBridge(QObject):
         try:
             request = envelope["request"]
             command = request.get("command") if isinstance(request, dict) else None
-            if envelope["expired"].is_set() or (
-                    command in INPUT_COMMANDS and envelope["cancelled"].is_set()):
+            if command == "agent_state":
+                response = {"ok": True, "stopped": self.stopped, "generation": self.generation}
+            elif command == "conversation_event" and request.get("event", {}).get("status") == "cancelled":
+                response = self.controller.dispatch(request)
+            elif (self.stopped or envelope["generation"] != self.generation
+                  or request.get("generation", self.generation) != self.generation
+                  or envelope["expired"].is_set()
+                  or command in INPUT_COMMANDS and envelope["cancelled"].is_set()):
                 response = {"ok": False, "cancelled": True}
             elif command == "stop_all_tools":
-                self.cancelled.set()
-                self.finish_typing({"ok": False, "cancelled": True})
-                self.controller.desktop.timed_scroller.stop()
-                self.controller.desktop.key_hold.stop()
-                self.controller.desktop.mouse_hold.stop()
+                self.stop_tools()
                 response = {"ok": True}
             elif command == "resume_tools":
                 self.cancelled = Event()
@@ -574,10 +594,11 @@ class DesktopSocketServer:
                         if len(line) > MAX_CONTROL_LINE or not line.endswith(b"\n"):
                             raise ValueError("Request line is too long")
                         request = json.loads(line)
-                        if isinstance(request, dict) and request.get("command") == "stop_all_tools":
+                        if (isinstance(request, dict) and request.get("command") == "stop_all_tools"
+                                and request.get("generation", self.bridge.generation) == self.bridge.generation):
                             self.bridge.cancelled.set()
                         envelope = {"request": request, "done": Event(), "expired": Event(),
-                                    "cancelled": self.bridge.cancelled}
+                                    "cancelled": self.bridge.cancelled, "generation": self.bridge.generation}
                         self.bridge.request.emit(envelope)
                         if not envelope["done"].wait(29):
                             envelope["expired"].set()
@@ -1041,6 +1062,7 @@ class OverlayApplication:
             self.conversation_history, self.conversation_settings,
             self.current_microphone_state, self.set_microphone_muted,
             self.submit_typed_message, lambda: dict(self.conversation_metadata_state),
+            self.set_agent_enabled,
         )
         self.conversation_window.show()
         self.camera_threads: list[CameraThread] = []
@@ -1263,7 +1285,19 @@ class OverlayApplication:
     def mute_microphone(self) -> dict[str, object]:
         return self.set_microphone_muted(True)
 
+    def set_agent_enabled(self, enabled: bool) -> None:
+        self.control_bridge.set_enabled(enabled)
+        self.take_typed_messages()
+        if self.voice is not None:
+            with self.voice._lock:
+                self.voice._events.clear()
+        if not enabled:
+            self.set_microphone_muted(True)
+        self.conversation_window.set_agent_enabled(enabled)
+
     def submit_typed_message(self, text: str) -> None:
+        if self.control_bridge.stopped:
+            return
         text = text.strip()
         if text:
             identifier = f"typed-{time.time_ns()}"

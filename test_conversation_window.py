@@ -427,6 +427,7 @@ class ConversationWindowTests(unittest.TestCase):
         microphone = {"muted": True, "available": False, "request_generation": 0}
         muted_requests = []
         submitted = []
+        enabled_requests = []
         def set_microphone_muted(muted, generation):
             muted_requests.append((muted, generation))
             microphone.update(muted=muted, request_generation=generation)
@@ -434,7 +435,7 @@ class ConversationWindowTests(unittest.TestCase):
 
         window = create_conversation_window(
             history, QSettings("BattleGazerTests", "NativeControls"), lambda: microphone,
-            set_microphone_muted, submitted.append,
+            set_microphone_muted, submitted.append, set_agent_enabled=enabled_requests.append,
         )
         self.assertTrue(window.message_input and window.send_button and window.microphone_button)
         from PySide6.QtGui import QPalette
@@ -512,6 +513,15 @@ class ConversationWindowTests(unittest.TestCase):
         self.assertEqual(window.context_tokens.text(), "≈27.1k context")
         window._toggle_microphone()
         self.assertEqual(muted_requests[-1], (True, 2))
+        window.stop_button.click()
+        self.assertFalse(window.message_input.isEnabled())
+        window.message_input.setPlainText("Cannot restart through chat")
+        window.message_input.send_requested.emit()
+        self.assertEqual(len(submitted), 1)
+        self.assertTrue(window.start_button.isEnabled())
+        window.start_button.click()
+        self.assertTrue(window.message_input.isEnabled())
+        self.assertEqual(enabled_requests, [False, True])
         window.close()
         app.processEvents()
 

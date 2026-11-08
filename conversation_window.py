@@ -123,7 +123,8 @@ def create_conversation_window(history: ConversationHistory, settings: object,
                                microphone_state: object,
                                set_microphone_muted: object,
                                submit_message: object,
-                               conversation_metadata: object | None = None) -> object:
+                               conversation_metadata: object | None = None,
+                               set_agent_enabled: object | None = None) -> object:
     from PySide6.QtCore import QByteArray, QEvent, QObject, QSize, Qt, QTimer, Signal, Slot, QUrl
     from PySide6.QtGui import QColor, QDesktopServices, QIcon, QKeyEvent, QPainter, QPalette, QPixmap
     from PySide6.QtSvg import QSvgRenderer
@@ -414,6 +415,15 @@ def create_conversation_window(history: ConversationHistory, settings: object,
             identity.addWidget(self.agent_status)
             header_layout.addLayout(identity)
             header_layout.addStretch(1)
+            self.stop_button = QPushButton("■ Stop", header)
+            self.stop_button.setObjectName("stopButton")
+            self.stop_button.setToolTip("Stop all tools and model work until Start is pressed")
+            self.stop_button.clicked.connect(lambda: self._set_agent_enabled(False))
+            self.start_button = QPushButton("▶ Start", header)
+            self.start_button.setObjectName("startButton")
+            self.start_button.clicked.connect(lambda: self._set_agent_enabled(True))
+            header_layout.addWidget(self.stop_button)
+            header_layout.addWidget(self.start_button)
             self.microphone_icon = microphone_icon(False)
             self.muted_icon = microphone_icon(True)
             self.microphone_button = QToolButton(header)
@@ -466,6 +476,13 @@ def create_conversation_window(history: ConversationHistory, settings: object,
                 #sendButton { border: 1px solid #3a4651; border-radius: 10px;
                     background: #222a34; padding: 8px 12px; }
                 #sendButton:hover { background: #2b3540; }
+                #stopButton, #startButton { border: 1px solid #3a4651; border-radius: 6px;
+                    color: #ffffff; padding: 8px 12px; font-weight: 600; }
+                #stopButton { background: #a63240; }
+                #stopButton:hover { background: #c13d4c; }
+                #startButton { background: #365e58; }
+                #startButton:hover { background: #477c70; }
+                #stopButton:disabled, #startButton:disabled { background: #222a34; color: #717b87; }
                 #messageInput { border: 1px solid #37414d; border-radius: 10px;
                     background: #11151b; color: #edf1f6; selection-background-color: #365e58;
                     selection-color: #edf1f6; padding: 8px 10px; }
@@ -475,6 +492,7 @@ def create_conversation_window(history: ConversationHistory, settings: object,
             initial_metadata = conversation_metadata() if conversation_metadata else {}
             self.set_conversation_metadata(initial_metadata)
             self.set_microphone_state(microphone_state())
+            self.set_agent_enabled(True)
 
             geometry = settings.value("geometry")
             if geometry is not None:
@@ -541,7 +559,22 @@ def create_conversation_window(history: ConversationHistory, settings: object,
                 generation = 0
             set_microphone_muted(state.get("muted") is False, generation + 1)
 
+        def _set_agent_enabled(self, enabled: bool) -> None:
+            if set_agent_enabled is not None:
+                set_agent_enabled(enabled)
+            self.set_agent_enabled(enabled)
+
+        def set_agent_enabled(self, enabled: bool) -> None:
+            self.stop_button.setEnabled(enabled)
+            self.start_button.setEnabled(not enabled)
+            self.message_input.setEnabled(enabled)
+            self.send_button.setEnabled(enabled)
+            self.microphone_button.setEnabled(enabled)
+            self.agent_status.setText("● Ready" if enabled else "■ Stopped")
+
         def _submit_message(self) -> None:
+            if not self.message_input.isEnabled():
+                return
             text = self.message_input.toPlainText().strip()
             if text:
                 submit_message(text)
@@ -575,8 +608,9 @@ def create_conversation_window(history: ConversationHistory, settings: object,
             self.microphone_button.setAccessibleName(action)
 
         def set_agent_status(self, status: str) -> None:
-            label = STATUS_LABELS.get(status.strip().lower(), status)
-            self.agent_status.setText(f"● {label}")
+            if self.stop_button.isEnabled():
+                label = STATUS_LABELS.get(status.strip().lower(), status)
+                self.agent_status.setText(f"● {label}")
 
         def set_conversation_metadata(self, metadata: Mapping[str, object]) -> None:
             provider = metadata.get("provider", "Provider")

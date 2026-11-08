@@ -64,7 +64,8 @@ class DesktopControlTests(unittest.TestCase):
 
         from threading import Event
         listener = Listener()
-        server = DesktopSocketServer(Path("unused"), types.SimpleNamespace(request=Signal(), cancelled=Event()))
+        server = DesktopSocketServer(Path("unused"), types.SimpleNamespace(
+            request=Signal(), cancelled=Event(), generation="test"))
         server.server = listener
         server.serve()
         server.clients.shutdown(wait=True)
@@ -121,6 +122,20 @@ class DesktopControlTests(unittest.TestCase):
                 resumed = clients.submit(send_command, {"command": "type", "text": "new"}, path)
                 self.assertTrue(wait(resumed)["ok"])
                 self.assertEqual(typed[-1], "new")
+
+                generation = bridge.generation
+                bridge.set_enabled(False)
+                for command in ("resume_tools", "state", "type"):
+                    blocked = clients.submit(send_command, {"command": command, "text": "blocked"}, path)
+                    self.assertTrue(wait(blocked)["cancelled"])
+                bridge.set_enabled(True)
+                stale = clients.submit(send_command, {
+                    "command": "type", "text": "stale", "generation": generation,
+                }, path)
+                self.assertTrue(wait(stale)["cancelled"])
+                fresh = clients.submit(send_command, {"command": "type", "text": "fresh"}, path)
+                self.assertTrue(wait(fresh)["ok"])
+                self.assertEqual(typed[-1], "fresh")
             finally:
                 server.stop()
 
