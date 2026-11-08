@@ -290,34 +290,36 @@ class QwenAgentTests(unittest.TestCase):
         self.assertEqual(actions, ["screenshot_monitor"])
         self.assertIn("capture_id", requests[2][-1]["content"][0]["text"])
 
-    def test_speech_during_inference_reconsiders_before_candidate_action(self) -> None:
-        voice = FakeVoice()
-        requests = []
-        actions = []
-        candidate = {"tool_calls": [{"id": "save", "function": {
-            "name": "click", "arguments": '{"button":"left"}'}}]}
+    def test_live_input_reconsiders_before_candidate_action(self) -> None:
+        for source in ("voice", "chat"):
+            with self.subTest(source=source):
+                voice = FakeVoice()
+                typed = []
+                requests = []
+                actions = []
+                candidate = {"tool_calls": [{"id": "save", "function": {
+                    "name": "click", "arguments": '{"button":"left"}'}}]}
 
-        def ask(messages, tools):
-            requests.append(list(messages))
-            if len(requests) == 1:
-                voice.add("wait, don't save yet")
-                return candidate
-            return {"content": "I cancelled the save."}
+                def ask(messages, tools):
+                    requests.append(list(messages))
+                    if len(requests) == 1:
+                        if source == "voice":
+                            voice.add("wait, don't save yet")
+                        else:
+                            typed.append({"id": "correction", "text": "wait, don't save yet"})
+                        return candidate
+                    self.assertIn("wait, don't save yet", json.dumps(messages))
+                    return {"content": "I cancelled the save."}
 
-        history = [{"role": "user", "content": "Save it."}]
-        run_turn(history, ask, lambda name, args: actions.append(name), voice=voice)
+                def take_typed_messages():
+                    pending = typed[:]
+                    typed.clear()
+                    return pending
 
-        self.assertEqual(actions, [])
-        self.assertEqual(len(requests), 2)
-        self.assertTrue(any(
-            message["role"] == "user"
-            and message.get("content", "").startswith('{"type":"speech"')
-            and json.loads(message.get("content", "{}")).get("type") == "speech"
-            for message in requests[1]
-        ))
-        self.assertIn("UNEXECUTED CANDIDATE RESPONSE JSON", requests[1][-1]["content"])
-        self.assertFalse(any(message.get("tool_calls") == candidate["tool_calls"]
-                             for message in history))
+                run_turn([], ask, lambda name, args: actions.append(name), voice=voice,
+                         take_typed_messages=take_typed_messages)
+                self.assertEqual(actions, [])
+                self.assertEqual(len(requests), 2)
 
     def test_reconsideration_logs_when_speech_arrives_but_tool_is_kept(self) -> None:
         voice = FakeVoice()

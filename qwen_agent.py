@@ -165,7 +165,7 @@ SYSTEM_PROMPT = (
     "Use run_tools.delay_ms (0-1000, default 0) for a short gap between actions when the application "
     "needs time to react, such as opening a command field before typing. "
     "End a batch at an observation whose result you need to choose subsequent actions. "
-    "New live speech can reach you while tools are running. When the user asks you to stop, immediately "
+    "New live speech and chat can reach you while tools are running. When the user asks you to stop, immediately "
     "call stop_all_tools; do not merely say you stopped. It cancels queued work and cooperatively stops "
     "active input, but cannot undo input already sent or interrupt an atomic OS operation. "
     "If visual context is insufficient to act confidently, inspect "
@@ -1211,8 +1211,8 @@ def tool_details(name: str, arguments: dict[str, object], result: dict[str, obje
 
 
 RECONSIDERATION_INSTRUCTION = (
-    "Reconsider the unexecuted candidate in light of the new LIVE USER SPEECH in the conversation. "
-    "Concurrent speech does not itself cancel work: keep the previous candidate unless the speech "
+    "Reconsider the unexecuted candidate in light of the new LIVE USER INPUT in the conversation. "
+    "Concurrent input does not itself cancel work: keep the previous candidate unless the input "
     "materially changes it. Praise, commentary, thinking aloud, and unrelated remarks normally leave "
     "the candidate unchanged. Explicit corrections to the target, selection state, expected result, or "
     "action validity take precedence over the existing plan. Do not repeat a contradicted pending action "
@@ -1310,7 +1310,8 @@ def run_turn(messages: list[dict[str, object]],
              deepseek_screenshots: bool = False,
              voice: object | None = None,
              speech_cursor: list[int] | None = None,
-             on_conversation_event: Callable[[dict[str, object]], None] | None = None) -> str | None:
+             on_conversation_event: Callable[[dict[str, object]], None] | None = None,
+             take_typed_messages: Callable[[], list[dict[str, str]]] | None = None) -> str | None:
     def emit(event: dict[str, object]) -> None:
         if event.get("type") == "tool" and event.get("name") == "listen":
             return
@@ -1394,14 +1395,15 @@ def run_turn(messages: list[dict[str, object]],
             f"({len(events)} utterance(s)) to the agent conversation"
         )
 
-    def collect_speech() -> bool:
-        if voice is None:
-            return False
-        events = voice.events_since(speech_cursor[0])
-        if not events:
-            return False
+    def collect_input() -> bool:
+        typed = take_typed_messages() if take_typed_messages is not None else []
+        for item in typed:
+            messages.append({"role": "user", "content": item["text"]})
+            emit({"type": "message", "id": item["id"], "role": "user",
+                  "text": item["text"], "status": "sent"})
+        events = voice.events_since(speech_cursor[0]) if voice is not None else []
         consume_speech(events)
-        return True
+        return bool(typed or events)
 
     def listen(arguments: dict[str, object]) -> dict[str, object]:
         timeout_ms = arguments.get("silence_timeout_ms")
@@ -1429,7 +1431,7 @@ def run_turn(messages: list[dict[str, object]],
         flush_screenshots()
         if before_ask is not None:
             before_ask(messages)
-        collect_speech()
+        collect_input()
         candidate_copy = dict(candidate)
         candidate_copy["tool_calls"] = unexecuted
         print("[reconsider] PAUSING before executing pending work", flush=True)
@@ -1452,7 +1454,7 @@ def run_turn(messages: list[dict[str, object]],
         attachments = [part for batch in batches.values() for parts in batch.attachments for part in parts]
         if attachments:
             reconsideration["content"] = [{"type": "text", "text": reconsideration["content"]}, *attachments]
-        print("[reconsider] sending conversation + live speech + candidate to LLM", flush=True)
+        print("[reconsider] sending conversation + live input + candidate to LLM", flush=True)
         response = ask([*messages, reconsideration], TOOLS)
         returned_calls = list(response.get("tool_calls") or [])
         before_signature = [tool_call_signature(call) for call in unexecuted]
@@ -1614,7 +1616,7 @@ def run_turn(messages: list[dict[str, object]],
 
                 stop_pending = any(call.get("function", {}).get("name") == "stop_all_tools"
                                    for call in pending_calls)
-                if not stop_pending and (pending_response is not None or running) and collect_speech():
+                if not stop_pending and (pending_response is not None or running) and collect_input():
                     queued = [call for call in pending_calls if "batch_id" in call]
                     unexecuted = [call for call in pending_calls if "batch_id" not in call]
                     pending_response = reconsider(pending_response or {"content": ""}, unexecuted)
@@ -1628,10 +1630,10 @@ def run_turn(messages: list[dict[str, object]],
                     if running:
                         continue
                     flush_screenshots()
-                    collect_speech()
+                    collect_input()
                     if before_ask is not None:
                         before_ask(messages)
-                    collect_speech()
+                    collect_input()
                     debug_voice(f"sending LLM request with {len(messages)} conversation messages")
                     pending_response = ask(messages, TOOLS)
                     pending_calls = response_calls(pending_response)
@@ -1680,7 +1682,7 @@ def run_turn(messages: list[dict[str, object]],
 
                 signature = tool_call_signature(call)
                 gate_result = ("this call was returned by reconsideration" if signature in last_reconsideration_calls
-                               else "no new finalized speech observed at the execution gate")
+                               else "no new user input observed at the execution gate")
                 if signature in last_reconsideration_calls:
                     last_reconsideration_calls.remove(signature)
                 emit({"type": "tool", "id": event_identity(call), "name": str(name),
@@ -1925,15 +1927,19 @@ def main() -> None:
 
     voice = RemoteVoice(args.socket)
     speech_cursor = [voice.revision]
-    typed_messages: list[str] = []
+    typed_messages: list[dict[str, str]] = []
+
+    def take_typed_messages() -> list[dict[str, str]]:
+        try:
+            typed_messages.extend(send({"command": "take_typed_messages"}).get("messages", []))
+        except (OSError, RuntimeError, ValueError):
+            pass
+        pending = typed_messages[:]
+        typed_messages.clear()
+        return pending
 
     while True:
-        try:
-            pending = send({"command": "take_typed_messages"}).get("messages", [])
-        except (OSError, RuntimeError, ValueError):
-            pending = []
-        if pending:
-            typed_messages.extend(pending)
+        typed_messages.extend(take_typed_messages())
         if typed_messages:
             typed_item = typed_messages.pop(0)
             user = typed_item["text"]
@@ -1954,12 +1960,8 @@ def main() -> None:
                 if voice.events_since(speech_cursor[0]):
                     user = ""
                     break
-                try:
-                    pending = send({"command": "take_typed_messages"}).get("messages", [])
-                except (OSError, RuntimeError, ValueError):
-                    pending = []
-                if pending:
-                    typed_messages.extend(pending)
+                typed_messages.extend(take_typed_messages())
+                if typed_messages:
                     typed_item = typed_messages.pop(0)
                     user = typed_item["text"]
                     break
@@ -1998,6 +2000,7 @@ def main() -> None:
                 voice=voice,
                 speech_cursor=speech_cursor,
                 on_conversation_event=send_event,
+                take_typed_messages=take_typed_messages,
             )
         except RuntimeError as exc:
             send_metadata()
