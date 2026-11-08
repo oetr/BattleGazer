@@ -1548,20 +1548,14 @@ class QwenAgentTests(unittest.TestCase):
             'data: {"type":"response.completed","response":{"usage":{"input_tokens":10,"output_tokens":1}}}',
         ]
 
-        class Response:
-            def __enter__(self):
-                return iter(events)
-            def __exit__(self, *args):
-                return None
-
         def request_body_and_headers(session_id):
             with patch.object(qwen_agent, "codex_auth", return_value={"access": "test"}), \
-                    patch.object(qwen_agent.urllib.request, "urlopen", return_value=Response()) as urlopen:
+                    patch.object(qwen_agent.model_requests, "read", return_value="\n".join(events).encode()) as read:
                 qwen_agent.codex_chat([], [], "test-model", session_id=session_id)
                 qwen_agent.codex_chat([], [], "test-model", session_id=session_id)
             return [
                 (json.loads(call.args[0].data), call.args[0].headers)
-                for call in urlopen.call_args_list
+                for call in read.call_args_list
             ]
 
         session_id = "stable-session"

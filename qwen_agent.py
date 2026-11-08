@@ -23,9 +23,12 @@ import uuid
 from pathlib import Path
 from typing import Callable
 
+from agent_control import ModelRequests
 from desktop_control import send_command, socket_path
 from conversation_window import ConversationHistory
 from voice_input import SpeechEvent
+
+model_requests = ModelRequests()
 
 
 class RemoteVoice:
@@ -502,8 +505,7 @@ def codex_auth(auth_path: str | Path | None = None) -> dict[str, object]:
         CODEX_REFRESH_URL, data=body,
         headers={"Content-Type": "application/x-www-form-urlencoded"}, method="POST",
     )
-    with urllib.request.urlopen(request, timeout=30) as response:
-        refreshed = json.loads(response.read())
+    refreshed = json.loads(model_requests.read(request, timeout=30))
     access, refresh, expires_in = (
         refreshed.get("access_token"), refreshed.get("refresh_token"), refreshed.get("expires_in")
     )
@@ -546,8 +548,7 @@ def chat(messages: list[dict[str, object]], tools: list[dict[str, object]],
     request = urllib.request.Request(
         server_url, data=json.dumps(request_body).encode(), headers=headers, method="POST"
     )
-    with urllib.request.urlopen(request, timeout=180) as response:
-        payload = json.loads(response.read())
+    payload = json.loads(model_requests.read(request, timeout=180))
     if on_usage is not None and isinstance(payload.get("usage"), dict):
         on_usage(payload["usage"])
     return payload["choices"][0]["message"]
@@ -772,18 +773,17 @@ def codex_chat(messages: list[dict[str, object]], tools: list[dict[str, object]]
     request = urllib.request.Request(
         CODEX_SERVER_URL, data=json.dumps(body).encode(), headers=headers, method="POST",
     )
-    try:
-        with urllib.request.urlopen(request, timeout=180) as response:
-            try:
-                def record_request_usage(usage: dict[str, object]) -> None:
-                    if on_usage is not None:
-                        measured = dict(usage)
-                        measured["_codex_image_count"] = image_count
-                        on_usage(measured)
+    def record_request_usage(usage: dict[str, object]) -> None:
+        if on_usage is not None:
+            measured = dict(usage)
+            measured["_codex_image_count"] = image_count
+            on_usage(measured)
 
-                return parse_codex_events(response, record_request_usage if on_usage else None)
-            except RuntimeError as exc:
-                raise urllib.error.URLError(str(exc)) from exc
+    try:
+        return parse_codex_events(model_requests.read(request, timeout=180).splitlines(),
+                                  record_request_usage if on_usage else None)
+    except RuntimeError as exc:
+        raise urllib.error.URLError(str(exc)) from exc
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace").strip()
         raise urllib.error.URLError(
@@ -849,16 +849,14 @@ def estimate_tokens(messages: list[dict[str, object]], server_url: str = SERVER_
             data=json.dumps({"content": text}).encode(),
             headers={"Content-Type": "application/json"}, method="POST",
         )
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            token_count = len(json.loads(response.read())["tokens"])
+        token_count = len(json.loads(model_requests.read(request, timeout=timeout))["tokens"])
     return token_count + sum(image_tokens(message) for message in messages)
 
 
 def local_model_name(server_url: str) -> str:
     models_url = server_url.removesuffix("/v1/chat/completions").removesuffix("/chat/completions") + "/v1/models"
     try:
-        with urllib.request.urlopen(models_url, timeout=2) as response:
-            models = json.loads(response.read()).get("data", [])
+        models = json.loads(model_requests.read(models_url, timeout=2)).get("data", [])
         if isinstance(models, list) and models and isinstance(models[0], dict):
             identifier = models[0].get("id")
             if isinstance(identifier, str) and identifier.strip():
