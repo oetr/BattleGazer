@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import base64
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import glob
 import json
 import os
@@ -301,7 +302,9 @@ class DesktopController:
                     request.get("dx", 0), request.get("dy", 0), request.get("duration", 0)
                 )}
             if command == "keys":
-                return {"ok": True, **self.desktop.press_keys(request.get("keys"))}
+                return {"ok": True, **self.desktop.press_keys(
+                    request.get("keys"), request.get("duration", 0)
+                )}
             if command == "type":
                 return {"ok": True, **self.desktop.type_text(request.get("text"))}
             if command == "status":
@@ -417,6 +420,7 @@ class DesktopControlBridge(QObject):
                 self.cancelled.set()
                 self.finish_typing({"ok": False, "cancelled": True})
                 self.controller.desktop.timed_scroller.stop()
+                self.controller.desktop.release_keys()
                 response = {"ok": True}
             elif command == "resume_tools":
                 self.cancelled = Event()
@@ -1053,6 +1057,11 @@ class OverlayApplication:
         self.last_pair: tuple[float, float] | None = None
         self.scroll_output = ScrollOutput(self._emit_wheel_notches)
         self.timed_scroller = TimedScroller(self._emit_scroll)
+        self.key_release = ExitStack()
+        self.key_timer = QTimer()
+        self.key_timer.setSingleShot(True)
+        self.key_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self.key_timer.timeout.connect(self.release_keys)
         self.gaze_filter = OneEuroGazeFilter()
         self.filtered_point: tuple[float, float] | None = None
         self.last_prediction_log = 0.0
@@ -1386,9 +1395,16 @@ class OverlayApplication:
         return {"dx": dx, "dy": dy, "duration": duration, "units": "nominal_pixels",
                 "high_resolution": self.scroll_output.high_resolution}
 
-    def press_keys(self, keys: object) -> dict[str, object]:
+    def release_keys(self) -> None:
+        self.key_timer.stop()
+        self.key_release.close()
+
+    def press_keys(self, keys: object, duration: object = 0) -> dict[str, object]:
         if not isinstance(keys, list) or not keys or any(not isinstance(key, str) for key in keys):
             raise ValueError("keys must be a non-empty list of key names")
+        duration = self._number(duration, "duration")
+        if not 0 <= duration <= 1:
+            raise ValueError("duration must be between 0 and 1 second")
         self.assert_keyboard_target_allowed()
         from pynput.keyboard import Controller, Key
         modifiers = []
@@ -1406,19 +1422,15 @@ class OverlayApplication:
             else:
                 raise ValueError(f"Unknown key: {keys[-1]}")
         controller = Controller()
-        pressed = []
-        try:
-            for modifier in modifiers:
-                controller.press(modifier)
-                pressed.append(modifier)
-            try:
-                controller.press(final_key)
-            finally:
-                controller.release(final_key)
-        finally:
-            for modifier in reversed(pressed):
-                controller.release(modifier)
-        return {"keys": [key.lower() for key in keys]}
+        self.release_keys()
+        with ExitStack() as release:
+            for key in [*modifiers, final_key]:
+                release.callback(controller.release, key)
+                controller.press(key)
+            if duration:
+                self.key_timer.start(round(duration * 1000))
+                self.key_release = release.pop_all()
+        return {"keys": [key.lower() for key in keys], "duration": duration}
 
     def type_text(self, text: object) -> dict[str, object]:
         if not isinstance(text, str):
@@ -1754,6 +1766,7 @@ class OverlayApplication:
         self.timer.stop()
         self.snapshot_timer.stop()
         self.timed_scroller.timer.stop()
+        self.release_keys()
         self.scroll_output.close()
         self.bridge.stop()
         self.control_server.stop()

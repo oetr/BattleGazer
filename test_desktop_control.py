@@ -6,6 +6,7 @@ import time
 import types
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
@@ -79,7 +80,8 @@ class DesktopControlTests(unittest.TestCase):
         desktop = types.SimpleNamespace(
             type_text=lambda text: (typed.append(text), {"characters": len(text)})[1],
             desktop_state=lambda: {"available": True},
-            timed_scroller=types.SimpleNamespace(stop=lambda: stopped.append(True)),
+            timed_scroller=types.SimpleNamespace(stop=lambda: stopped.append("scroll")),
+            release_keys=lambda: stopped.append("keys"),
         )
         bridge = DesktopControlBridge(DesktopController(desktop))
 
@@ -110,7 +112,7 @@ class DesktopControlTests(unittest.TestCase):
                 self.assertTrue(result["cancelled"])
                 self.assertEqual(result["characters"], len("".join(typed)))
                 self.assertLess(result["characters"], 100000)
-                self.assertTrue(stopped)
+                self.assertCountEqual(stopped, ["scroll", "keys"])
                 rejected = clients.submit(send_command, {"command": "type", "text": "late"}, path)
                 self.assertTrue(wait(rejected)["cancelled"])
                 resume = clients.submit(send_command, {"command": "resume_tools"}, path)
@@ -380,7 +382,13 @@ class DesktopControlTests(unittest.TestCase):
         self.assertEqual(controller.dispatch({"command": "move", "monitor": 0, "x": 5, "y": 6}),
                          {"ok": True, "mouse": {"monitor": 0, "x": 5, "y": 6}})
 
-    def test_input_mappings_cover_buttons_keys_and_scroll(self) -> None:
+    def test_input_mappings_and_key_hold_lifecycle(self) -> None:
+        from PySide6.QtCore import QTimer
+        from PySide6.QtTest import QTest
+        from PySide6.QtWidgets import QApplication
+
+        app = QApplication.instance() or QApplication([])
+
         class FakeKey:
             ctrl = object()
             down = object()
@@ -394,9 +402,9 @@ class DesktopControlTests(unittest.TestCase):
             def scroll(self, dx, dy): self.calls.append(("scroll", dx, dy))
 
         class FakeKeyboard:
-            def __init__(self): self.calls = []
-            def press(self, key): self.calls.append(("press", key))
-            def release(self, key): self.calls.append(("release", key))
+            def __init__(self): self.calls = []; self.held = set()
+            def press(self, key): self.calls.append(("press", key)); self.held.add(key)
+            def release(self, key): self.calls.append(("release", key)); self.held.remove(key)
 
         mouse, keyboard = FakeMouse(), FakeKeyboard()
         mouse_module = types.ModuleType("pynput.mouse")
@@ -408,10 +416,30 @@ class DesktopControlTests(unittest.TestCase):
             desktop.screen_geometries = [(0, 0, 1920, 1080)]
             desktop.timed_scroller = types.SimpleNamespace(start=lambda dx, dy, duration: mouse.scroll(dx, dy))
             desktop.scroll_output = types.SimpleNamespace(high_resolution=False)
+            desktop.key_release = ExitStack()
+            desktop.key_timer = QTimer()
+            desktop.key_timer.setSingleShot(True)
+            desktop.key_timer.timeout.connect(desktop.release_keys)
             click_result = desktop.click("left")
             for button in ("right", "middle"):
                 desktop.click(button)
             desktop.press_keys(["ctrl", "down"])
+            self.assertFalse(keyboard.held)
+            keyboard.calls.clear()
+            controller = DesktopController(desktop)
+            request = {"command": "keys", "keys": ["ctrl", "down"]}
+            for duration in (-1, 2, float("inf"), float("nan"), True, "slow"):
+                self.assertFalse(controller.dispatch({**request, "duration": duration})["ok"])
+            self.assertEqual(keyboard.calls, [])
+            for cancel in (False, True):
+                with self.subTest(cancel=cancel):
+                    self.assertTrue(controller.dispatch({**request, "duration": 1 if cancel else 0.02})["ok"])
+                    self.assertEqual(keyboard.held, {FakeKey.ctrl, FakeKey.down})
+                    if cancel:
+                        desktop.release_keys()
+                    else:
+                        QTest.qWait(100)
+                    self.assertFalse(keyboard.held)
             desktop.scroll(2, -3)
         self.assertEqual(click_result, {"button": "left", "count": 1, "monitor": 0,
                                         "mouse": {"monitor": 0, "x": 12, "y": 34}})
