@@ -208,7 +208,7 @@ SYSTEM_PROMPT = (
     "the same question. Silence is a valid and often preferable outcome. Do not call thinking_about merely "
     "to enter listening mode."
 )
-MAX_TOOL_CALLS = 100
+MAX_TOOL_CALLS = 10000
 INPUT_TOOLS = {"move_pointer", "move_pointer_delta", "click", "click_in_screenshot",
                "scroll", "press_keys", "type_text"}
 MAX_SCREENSHOT_CAPTURES = 10
