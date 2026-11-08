@@ -6,12 +6,12 @@ import time
 import types
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
 from gaze_overlay import (
-    DesktopController, DesktopControlBridge, DesktopSocketServer, OverlayApplication, overlay_local_rect, paint_annotation,
+    DesktopController, DesktopControlBridge, DesktopSocketServer, OverlayApplication, TimedPress,
+    overlay_local_rect, paint_annotation,
     global_to_monitor_local, monitor_local_to_global, screenshot_crop, screenshot_image,
 )
 from voice_input import SpeechEvent, VoiceInput
@@ -81,7 +81,8 @@ class DesktopControlTests(unittest.TestCase):
             type_text=lambda text: (typed.append(text), {"characters": len(text)})[1],
             desktop_state=lambda: {"available": True},
             timed_scroller=types.SimpleNamespace(stop=lambda: stopped.append("scroll")),
-            release_keys=lambda: stopped.append("keys"),
+            key_hold=types.SimpleNamespace(stop=lambda: stopped.append("keys")),
+            mouse_hold=types.SimpleNamespace(stop=lambda: stopped.append("mouse")),
         )
         bridge = DesktopControlBridge(DesktopController(desktop))
 
@@ -112,7 +113,7 @@ class DesktopControlTests(unittest.TestCase):
                 self.assertTrue(result["cancelled"])
                 self.assertEqual(result["characters"], len("".join(typed)))
                 self.assertLess(result["characters"], 100000)
-                self.assertCountEqual(stopped, ["scroll", "keys"])
+                self.assertCountEqual(stopped, ["scroll", "keys", "mouse"])
                 rejected = clients.submit(send_command, {"command": "type", "text": "late"}, path)
                 self.assertTrue(wait(rejected)["cancelled"])
                 resume = clients.submit(send_command, {"command": "resume_tools"}, path)
@@ -382,8 +383,7 @@ class DesktopControlTests(unittest.TestCase):
         self.assertEqual(controller.dispatch({"command": "move", "monitor": 0, "x": 5, "y": 6}),
                          {"ok": True, "mouse": {"monitor": 0, "x": 5, "y": 6}})
 
-    def test_input_mappings_and_key_hold_lifecycle(self) -> None:
-        from PySide6.QtCore import QTimer
+    def test_input_mappings_and_hold_lifecycle(self) -> None:
         from PySide6.QtTest import QTest
         from PySide6.QtWidgets import QApplication
 
@@ -397,9 +397,11 @@ class DesktopControlTests(unittest.TestCase):
             left, right, middle = object(), object(), object()
 
         class FakeMouse:
-            def __init__(self): self.calls = []; self.position = (12, 34)
+            def __init__(self): self.calls = []; self.position = (12, 34); self.held = set()
             def click(self, button, count): self.calls.append(("click", button, count))
             def scroll(self, dx, dy): self.calls.append(("scroll", dx, dy))
+            def press(self, button): self.held.add(button)
+            def release(self, button): self.held.remove(button)
 
         class FakeKeyboard:
             def __init__(self): self.calls = []; self.held = set()
@@ -416,32 +418,38 @@ class DesktopControlTests(unittest.TestCase):
             desktop.screen_geometries = [(0, 0, 1920, 1080)]
             desktop.timed_scroller = types.SimpleNamespace(start=lambda dx, dy, duration: mouse.scroll(dx, dy))
             desktop.scroll_output = types.SimpleNamespace(high_resolution=False)
-            desktop.key_release = ExitStack()
-            desktop.key_timer = QTimer()
-            desktop.key_timer.setSingleShot(True)
-            desktop.key_timer.timeout.connect(desktop.release_keys)
+            desktop.key_hold = TimedPress()
+            desktop.mouse_hold = TimedPress()
             click_result = desktop.click("left")
-            for button in ("right", "middle"):
-                desktop.click(button)
+            for button, count in (("right", 2), ("middle", 3)):
+                desktop.click(button, count)
             desktop.press_keys(["ctrl", "down"])
             self.assertFalse(keyboard.held)
-            keyboard.calls.clear()
             controller = DesktopController(desktop)
-            request = {"command": "keys", "keys": ["ctrl", "down"]}
-            for duration in (-1, 2, float("inf"), float("nan"), True, "slow"):
-                self.assertFalse(controller.dispatch({**request, "duration": duration})["ok"])
-            self.assertEqual(keyboard.calls, [])
-            for cancel in (False, True):
-                with self.subTest(cancel=cancel):
-                    self.assertTrue(controller.dispatch({**request, "duration": 1 if cancel else 0.02})["ok"])
-                    self.assertEqual(keyboard.held, {FakeKey.ctrl, FakeKey.down})
-                    if cancel:
-                        desktop.release_keys()
-                    else:
-                        QTest.qWait(100)
-                    self.assertFalse(keyboard.held)
+            requests = [
+                ({"command": "keys", "keys": ["ctrl", "down"]}, keyboard,
+                 {FakeKey.ctrl, FakeKey.down}, desktop.key_hold),
+                *[({"command": "click", "button": button}, mouse, {getattr(FakeButton, button)}, desktop.mouse_hold)
+                  for button in ("left", "right", "middle")],
+            ]
+            for request, device, held, hold in requests:
+                with self.subTest(request=request):
+                    calls = len(device.calls)
+                    for duration in (-1, 2, float("inf"), float("nan"), True, "slow"):
+                        self.assertFalse(controller.dispatch({**request, "duration": duration})["ok"])
+                    self.assertEqual(len(device.calls), calls)
+                    for cancel in (False, True):
+                        self.assertTrue(controller.dispatch({**request, "duration": 1 if cancel else 0.02})["ok"])
+                        self.assertEqual(device.held, held)
+                        if cancel:
+                            hold.stop()
+                        else:
+                            QTest.qWait(100)
+                        self.assertFalse(device.held)
+            self.assertFalse(controller.dispatch({"command": "click", "button": "left", "count": 2,
+                                                 "duration": 0.5})["ok"])
             desktop.scroll(2, -3)
-        self.assertEqual(click_result, {"button": "left", "count": 1, "monitor": 0,
+        self.assertEqual(click_result, {"button": "left", "count": 1, "duration": 0, "monitor": 0,
                                         "mouse": {"monitor": 0, "x": 12, "y": 34}})
         self.assertEqual([call[0] for call in mouse.calls], ["click"] * 3 + ["scroll"])
         self.assertEqual(mouse.calls[-1], ("scroll", 2, -3))

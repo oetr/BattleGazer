@@ -296,7 +296,9 @@ class DesktopController:
             if command == "move_delta":
                 return {"ok": True, **self.desktop.move_pointer_delta(request.get("dx"), request.get("dy"))}
             if command == "click":
-                return {"ok": True, **self.desktop.click(request.get("button"), request.get("count", 1))}
+                return {"ok": True, **self.desktop.click(
+                    request.get("button"), request.get("count", 1), request.get("duration", 0)
+                )}
             if command == "scroll":
                 return {"ok": True, **self.desktop.scroll(
                     request.get("dx", 0), request.get("dy", 0), request.get("duration", 0)
@@ -420,7 +422,8 @@ class DesktopControlBridge(QObject):
                 self.cancelled.set()
                 self.finish_typing({"ok": False, "cancelled": True})
                 self.controller.desktop.timed_scroller.stop()
-                self.controller.desktop.release_keys()
+                self.controller.desktop.key_hold.stop()
+                self.controller.desktop.mouse_hold.stop()
                 response = {"ok": True}
             elif command == "resume_tools":
                 self.cancelled = Event()
@@ -451,6 +454,29 @@ class VoiceUpdateBridge(QObject):
     @Slot(object)
     def dispatch(self, update: object) -> None:
         self.callback(update)
+
+
+class TimedPress:
+    def __init__(self) -> None:
+        self.cleanup = ExitStack()
+        self.timer = QTimer()
+        self.timer.setSingleShot(True)
+        self.timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self.timer.timeout.connect(self.stop)
+
+    def start(self, controller: object, inputs: Sequence[object], duration: float) -> None:
+        self.stop()
+        with ExitStack() as release:
+            for item in inputs:
+                release.callback(controller.release, item)
+                controller.press(item)
+            if duration:
+                self.timer.start(round(duration * 1000))
+                self.cleanup = release.pop_all()
+
+    def stop(self) -> None:
+        self.timer.stop()
+        self.cleanup.close()
 
 
 class TimedScroller(QObject):
@@ -1057,11 +1083,8 @@ class OverlayApplication:
         self.last_pair: tuple[float, float] | None = None
         self.scroll_output = ScrollOutput(self._emit_wheel_notches)
         self.timed_scroller = TimedScroller(self._emit_scroll)
-        self.key_release = ExitStack()
-        self.key_timer = QTimer()
-        self.key_timer.setSingleShot(True)
-        self.key_timer.setTimerType(Qt.TimerType.PreciseTimer)
-        self.key_timer.timeout.connect(self.release_keys)
+        self.key_hold = TimedPress()
+        self.mouse_hold = TimedPress()
         self.gaze_filter = OneEuroGazeFilter()
         self.filtered_point: tuple[float, float] | None = None
         self.last_prediction_log = 0.0
@@ -1324,6 +1347,12 @@ class OverlayApplication:
             raise ValueError(f"{name} must be a finite number")
         return float(value)
 
+    def _hold_duration(self, duration: object) -> float:
+        duration = self._number(duration, "duration")
+        if not 0 <= duration <= 1:
+            raise ValueError("duration must be between 0 and 1 second")
+        return duration
+
     def move_pointer(self, monitor: object, x: object, y: object) -> dict[str, object]:
         global_x, global_y = monitor_local_to_global(self.screen_geometries, monitor, x, y)
         self.assert_mouse_target_allowed(global_x, global_y)
@@ -1342,18 +1371,26 @@ class OverlayApplication:
             raise ValueError("Pointer target is outside all monitors")
         return self.move_pointer(target["monitor"], target["x"], target["y"])
 
-    def click(self, button: object, count: object = 1) -> dict[str, object]:
+    def click(self, button: object, count: object = 1, duration: object = 0) -> dict[str, object]:
         from pynput.mouse import Button, Controller
         if not isinstance(button, str) or button not in MOUSE_BUTTONS:
             raise ValueError("button must be left, right, or middle")
         if isinstance(count, bool) or not isinstance(count, int) or count not in (1, 2, 3):
             raise ValueError("count must be an integer from 1 to 3")
+        duration = self._hold_duration(duration)
+        if duration and count != 1:
+            raise ValueError("duration requires count=1")
         mouse = Controller()
         position = mouse.position
         self.assert_mouse_target_allowed(*position)
-        mouse.click(getattr(Button, button), count)
+        if duration:
+            self.mouse_hold.start(mouse, [getattr(Button, button)], duration)
+        else:
+            self.mouse_hold.stop()
+            mouse.click(getattr(Button, button), count)
         mouse_local = global_to_monitor_local(self.screen_geometries, *position)
-        return {"button": button, "count": count, "monitor": None if mouse_local is None else mouse_local["monitor"],
+        return {"button": button, "count": count, "duration": duration,
+                "monitor": None if mouse_local is None else mouse_local["monitor"],
                 "mouse": mouse_local}
 
     def _emit_wheel_notches(self, dx: int, dy: int) -> None:
@@ -1395,16 +1432,10 @@ class OverlayApplication:
         return {"dx": dx, "dy": dy, "duration": duration, "units": "nominal_pixels",
                 "high_resolution": self.scroll_output.high_resolution}
 
-    def release_keys(self) -> None:
-        self.key_timer.stop()
-        self.key_release.close()
-
     def press_keys(self, keys: object, duration: object = 0) -> dict[str, object]:
         if not isinstance(keys, list) or not keys or any(not isinstance(key, str) for key in keys):
             raise ValueError("keys must be a non-empty list of key names")
-        duration = self._number(duration, "duration")
-        if not 0 <= duration <= 1:
-            raise ValueError("duration must be between 0 and 1 second")
+        duration = self._hold_duration(duration)
         self.assert_keyboard_target_allowed()
         from pynput.keyboard import Controller, Key
         modifiers = []
@@ -1421,15 +1452,7 @@ class OverlayApplication:
                 final_key = final_name
             else:
                 raise ValueError(f"Unknown key: {keys[-1]}")
-        controller = Controller()
-        self.release_keys()
-        with ExitStack() as release:
-            for key in [*modifiers, final_key]:
-                release.callback(controller.release, key)
-                controller.press(key)
-            if duration:
-                self.key_timer.start(round(duration * 1000))
-                self.key_release = release.pop_all()
+        self.key_hold.start(Controller(), [*modifiers, final_key], duration)
         return {"keys": [key.lower() for key in keys], "duration": duration}
 
     def type_text(self, text: object) -> dict[str, object]:
@@ -1766,7 +1789,8 @@ class OverlayApplication:
         self.timer.stop()
         self.snapshot_timer.stop()
         self.timed_scroller.timer.stop()
-        self.release_keys()
+        self.key_hold.stop()
+        self.mouse_hold.stop()
         self.scroll_output.close()
         self.bridge.stop()
         self.control_server.stop()

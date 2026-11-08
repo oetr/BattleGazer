@@ -72,6 +72,7 @@ def main() -> None:
     click = add_command("click")
     click.add_argument("button", choices=("left", "middle", "right"))
     click.add_argument("--count", type=int, default=1, choices=(1, 2, 3))
+    click.add_argument("--duration", type=float, default=0, help="hold time in seconds (0-1); requires count=1")
     scroll = add_command("scroll")
     scroll.add_argument("dx", type=int, help="total horizontal distance in nominal pixels")
     scroll.add_argument("dy", type=int, help="total vertical distance in nominal pixels; negative is down")
@@ -111,7 +112,7 @@ def main() -> None:
     elif args.command == "move-delta":
         request.update(dx=args.dx, dy=args.dy)
     elif args.command == "click":
-        request.update(button=args.button, count=args.count)
+        request.update(button=args.button, count=args.count, duration=args.duration)
     elif args.command == "scroll":
         request.update(dx=args.dx, dy=args.dy, duration=args.duration)
     elif args.command == "keys":
