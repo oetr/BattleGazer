@@ -1496,7 +1496,14 @@ class OverlayApplication:
             if len(final_name) == 1:
                 final_key = final_name
             else:
-                raise ValueError(f"Unknown key: {keys[-1]}")
+                from Xlib import XK
+                from pynput.keyboard import KeyCode
+
+                XK.load_keysym_group("xkb")
+                keysym = XK.string_to_keysym(keys[-1])
+                if not keysym:
+                    raise ValueError(f"Unknown key: {keys[-1]}")
+                final_key = KeyCode.from_vk(keysym)
         self.key_hold.start(Controller(), [*modifiers, final_key], duration)
         return {"keys": [key.lower() for key in keys], "duration": duration}
 

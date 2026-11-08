@@ -401,6 +401,7 @@ class DesktopControlTests(unittest.TestCase):
     def test_input_mappings_and_hold_lifecycle(self) -> None:
         from PySide6.QtTest import QTest
         from PySide6.QtWidgets import QApplication
+        from Xlib.keysymdef.xkb import XK_dead_circumflex
 
         app = QApplication.instance() or QApplication([])
 
@@ -428,6 +429,7 @@ class DesktopControlTests(unittest.TestCase):
         mouse_module.Button, mouse_module.Controller = FakeButton, lambda: mouse
         keyboard_module = types.ModuleType("pynput.keyboard")
         keyboard_module.Key, keyboard_module.Controller = FakeKey, lambda: keyboard
+        keyboard_module.KeyCode = types.SimpleNamespace(from_vk=lambda vk: vk)
         with patch.dict(sys.modules, {"pynput.mouse": mouse_module, "pynput.keyboard": keyboard_module}):
             desktop = object.__new__(OverlayApplication)
             desktop.screen_geometries = [(0, 0, 1920, 1080)]
@@ -444,6 +446,9 @@ class DesktopControlTests(unittest.TestCase):
             requests = [
                 ({"command": "keys", "keys": ["ctrl", "down"]}, keyboard,
                  {FakeKey.ctrl, FakeKey.down}, desktop.key_hold),
+                ({"command": "keys", "keys": ["a"]}, keyboard, {"a"}, desktop.key_hold),
+                ({"command": "keys", "keys": ["dead_circumflex"]}, keyboard,
+                 {XK_dead_circumflex}, desktop.key_hold),
                 *[({"command": "click", "button": button}, mouse, {getattr(FakeButton, button)}, desktop.mouse_hold)
                   for button in ("left", "right", "middle")],
             ]
@@ -461,6 +466,7 @@ class DesktopControlTests(unittest.TestCase):
                         else:
                             QTest.qWait(100)
                         self.assertFalse(device.held)
+            self.assertFalse(controller.dispatch({"command": "keys", "keys": ["not_a_key"]})["ok"])
             self.assertFalse(controller.dispatch({"command": "click", "button": "left", "count": 2,
                                                  "duration": 0.5})["ok"])
             desktop.scroll(2, -3)
