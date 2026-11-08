@@ -274,8 +274,10 @@ ACTION_TOOLS = [
         "dx": {"type": "integer", "minimum": -2400, "maximum": 2400},
         "dy": {"type": "integer", "minimum": -2400, "maximum": 2400},
         "duration": {"type": "number", "minimum": 0, "maximum": 10}}),
-    tool("press_keys", "Press named keys or modifiers, e.g. [down], [ctrl, c], [shift, tab].", {
-        "keys": {"type": "array", "items": {"type": "string"}, "minItems": 1}}, ["keys"]),
+    tool("press_keys", "Press named keys or modifiers, e.g. [down], [ctrl, c], [shift, tab]. "
+         "Optional duration holds the combination for up to 1 second; default 0 releases immediately.", {
+        "keys": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+        "duration": {"type": "number", "minimum": 0, "maximum": 1}}, ["keys"]),
     tool("type_text", "Type literal text into the focused application.", {
         "text": {"type": "string"}}, ["text"]),
     tool("screenshot_gaze", "Capture the gaze region; results include a capture_id, monitor-relative region, and image dimensions. Use click_in_screenshot for image positions without adding offsets. Monitor-relative positions use move_pointer or draw_overlay. Screenshots may become stale; inspect again if the interface has changed. desktop: screen only; combined: screen + drawings; overlays: drawing layer only.", {
@@ -340,7 +342,7 @@ TOOLS = [
             for name, function in ACTION_FUNCTIONS.items()
         ]}},
     }, ["mode", "calls"]),
-    tool("stop_all_tools", "Cancel all queued calls and stop active typing and scrolling. "
+    tool("stop_all_tools", "Cancel all queued calls and stop active typing, scrolling, and key holds. "
          "Use immediately when the user asks to stop, including while tools or batches are running. "
          "This also cancels remaining calls in this response. Already-sent input cannot be undone; "
          "atomic operations may finish. New work requires a subsequent response."),
@@ -412,7 +414,7 @@ def call_desktop(name: str, arguments: dict[str, object],
         "click": ("click", {"button": arguments.get("button"), "count": arguments.get("count", 1)}),
         "scroll": ("scroll", {"dx": arguments.get("dx", 0), "dy": arguments.get("dy", 0),
                                 "duration": arguments.get("duration", 0.35)}),
-        "press_keys": ("keys", {"keys": arguments.get("keys")}),
+        "press_keys": ("keys", {"keys": arguments.get("keys"), "duration": arguments.get("duration", 0)}),
         "type_text": ("type", {"text": arguments.get("text")}),
         "screenshot_gaze": ("screenshot_gaze", {"mode": arguments.get("mode", "desktop")}),
         "screenshot_pointer": ("screenshot_pointer", {"mode": arguments.get("mode", "desktop")}),
@@ -1157,7 +1159,9 @@ def tool_details(name: str, arguments: dict[str, object], result: dict[str, obje
         return f"text: {arguments.get('text', '')!r}"
     if name == "press_keys":
         keys = arguments.get("keys", [])
-        return "keys: " + "+".join(map(str, keys)) if isinstance(keys, list) else f"keys: {keys}"
+        keys = "+".join(map(str, keys)) if isinstance(keys, list) else str(keys)
+        duration = arguments.get("duration", 0)
+        return f"keys: {keys}" + (f" for {duration}s" if duration else "")
     if name == "move_pointer":
         position = result.get("mouse")
         if isinstance(position, dict):
@@ -1567,7 +1571,9 @@ def run_turn(messages: list[dict[str, object]],
             return {"ok": False, "cancelled": True}
         try:
             result = desktop(name, arguments)
-            duration = arguments.get("duration", 0.35) if name == "scroll" else 0
+            duration = 0
+            if name in ("scroll", "press_keys"):
+                duration = arguments.get("duration", 0.35 if name == "scroll" else 0)
             if (result.get("ok") and isinstance(duration, (int, float))
                     and not isinstance(duration, bool) and duration > 0 and cancelled.wait(duration)):
                 return {**result, "ok": False, "cancelled": True}
@@ -1770,7 +1776,9 @@ def short_action(name: str, arguments: dict[str, object]) -> str:
         return f"move delta {arguments.get('dx')} {arguments.get('dy')}"
     if name == "press_keys":
         keys = arguments.get("keys", [])
-        return "keys " + ("+".join(map(str, keys)) if isinstance(keys, list) else str(keys))
+        keys = "+".join(map(str, keys)) if isinstance(keys, list) else str(keys)
+        duration = arguments.get("duration", 0)
+        return f"keys {keys}" + (f" for {duration}s" if duration else "")
     if name == "type_text":
         text = str(arguments.get("text", ""))
         return f"type {text[:48]}"
