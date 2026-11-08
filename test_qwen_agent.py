@@ -37,6 +37,9 @@ class FakeVoice:
 
 
 class QwenAgentTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.enterContext(patch.object(qwen_agent, "publish_conversation_event", return_value=True))
+
     def test_remote_voice_baselines_after_temporarily_unavailable_qt_service(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             calls = []
