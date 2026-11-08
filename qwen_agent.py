@@ -257,16 +257,19 @@ ACTION_TOOLS = [
     tool("move_pointer", "Move to monitor-relative coordinates; every monitor starts at (0, 0).", {
         "monitor": {"type": "integer", "minimum": 0},
         "x": {"type": "number"}, "y": {"type": "number"}}, ["monitor", "x", "y"]),
-    tool("click_in_screenshot", "Click pixel coordinates within a specific screenshot, using its capture_id. x and y start at the image's top-left; the tool adds the crop origin. Do not add screenshot offsets yourself. Screenshots describe capture-time observations; inspect again if the interface may have changed.", {
+    tool("click_in_screenshot", "Click pixel coordinates within a specific screenshot, using its capture_id. x and y start at the image's top-left; the tool adds the crop origin. Do not add screenshot offsets yourself. Screenshots describe capture-time observations; inspect again if the interface may have changed. Optional duration holds the button for up to 1 second; default 0 releases immediately.", {
         "capture_id": {"type": "integer", "minimum": 1},
         "x": {"type": "integer", "minimum": 0}, "y": {"type": "integer", "minimum": 0},
-        "button": {"type": "string", "enum": ["left", "right", "middle"]}},
+        "button": {"type": "string", "enum": ["left", "right", "middle"]},
+        "duration": {"type": "number", "minimum": 0, "maximum": 1}},
         ["capture_id", "x", "y", "button"]),
     tool("move_pointer_delta", "Move by a displacement from the current pointer position. The returned pointer position is monitor-relative.", {
         "dx": {"type": "number"}, "dy": {"type": "number"}}, ["dx", "dy"]),
-    tool("click", "Click at the pointer. The returned pointer position is monitor-relative. left, right, or middle; count=2 double-clicks.", {
+    tool("click", "Click at the pointer. The returned pointer position is monitor-relative. left, right, or middle; count=2 double-clicks. "
+         "Optional duration holds the button for up to 1 second and requires count=1; default 0 releases immediately.", {
         "button": {"type": "string", "enum": ["left", "right", "middle"]},
-        "count": {"type": "integer", "minimum": 1, "maximum": 3}}, ["button"]),
+        "count": {"type": "integer", "minimum": 1, "maximum": 3},
+        "duration": {"type": "number", "minimum": 0, "maximum": 1}}, ["button"]),
     tool("scroll", "Scroll at the pointer by a total approximate pixel distance, not wheel steps. "
          "Positive dy is up and negative dy is down. Start with 100-300 pixels, inspect the result, "
          "and repeat only if needed. Default duration=0.35s animates the total distance once; "
@@ -342,7 +345,7 @@ TOOLS = [
             for name, function in ACTION_FUNCTIONS.items()
         ]}},
     }, ["mode", "calls"]),
-    tool("stop_all_tools", "Cancel all queued calls and stop active typing, scrolling, and key holds. "
+    tool("stop_all_tools", "Cancel all queued calls and stop active typing, scrolling, and key or mouse button holds. "
          "Use immediately when the user asks to stop, including while tools or batches are running. "
          "This also cancels remaining calls in this response. Already-sent input cannot be undone; "
          "atomic operations may finish. New work requires a subsequent response."),
@@ -399,7 +402,8 @@ def call_desktop(name: str, arguments: dict[str, object],
         if not movement.get("ok"):
             return {"ok": False, "error": "Pointer movement failed; click was not sent",
                     "move_result": movement}
-        return call_desktop("click", {"button": arguments.get("button"), "count": 1}, send)
+        return call_desktop("click", {"button": arguments.get("button"), "count": 1,
+                                      "duration": arguments.get("duration", 0)}, send)
 
     commands = {
         "stop_all_tools": ("stop_all_tools", {}),
@@ -411,7 +415,8 @@ def call_desktop(name: str, arguments: dict[str, object],
             key: arguments.get(key) for key in ("x", "y", "width", "height")}),
         "move_pointer": ("move", {key: arguments.get(key) for key in ("monitor", "x", "y")}),
         "move_pointer_delta": ("move_delta", {key: arguments.get(key) for key in ("dx", "dy")}),
-        "click": ("click", {"button": arguments.get("button"), "count": arguments.get("count", 1)}),
+        "click": ("click", {"button": arguments.get("button"), "count": arguments.get("count", 1),
+                            "duration": arguments.get("duration", 0)}),
         "scroll": ("scroll", {"dx": arguments.get("dx", 0), "dy": arguments.get("dy", 0),
                                 "duration": arguments.get("duration", 0.35)}),
         "press_keys": ("keys", {"keys": arguments.get("keys"), "duration": arguments.get("duration", 0)}),
@@ -1137,6 +1142,9 @@ def maybe_compact_codex(messages: list[dict[str, object]], compact_when: int,
 
 
 def tool_details(name: str, arguments: dict[str, object], result: dict[str, object]) -> str:
+    duration = arguments.get("duration", 0)
+    hold_suffix = f" for {duration}s" if duration else ""
+
     def point(value: object) -> str | None:
         if isinstance(value, dict) and {"monitor", "x", "y"} <= value.keys():
             return f"monitor {value['monitor']} ({value['x']}, {value['y']})"
@@ -1149,19 +1157,18 @@ def tool_details(name: str, arguments: dict[str, object], result: dict[str, obje
 
     if name == "click":
         count = arguments.get("count", 1)
-        action = f"{arguments.get('button', 'left')} click" + (f" x{count}" if count != 1 else "")
+        action = f"{arguments.get('button', 'left')} click" + (f" x{count}" if count != 1 else "") + hold_suffix
         position = point(result.get("mouse"))
         return f"{action} at {position}" if position else action
     if name == "click_in_screenshot":
         return (f"{arguments.get('button', 'left')} click from screenshot {arguments.get('capture_id')} "
-                f"at image ({arguments.get('x')}, {arguments.get('y')})")
+                f"at image ({arguments.get('x')}, {arguments.get('y')}){hold_suffix}")
     if name == "type_text":
         return f"text: {arguments.get('text', '')!r}"
     if name == "press_keys":
         keys = arguments.get("keys", [])
         keys = "+".join(map(str, keys)) if isinstance(keys, list) else str(keys)
-        duration = arguments.get("duration", 0)
-        return f"keys: {keys}" + (f" for {duration}s" if duration else "")
+        return f"keys: {keys}{hold_suffix}"
     if name == "move_pointer":
         position = result.get("mouse")
         if isinstance(position, dict):
@@ -1572,7 +1579,7 @@ def run_turn(messages: list[dict[str, object]],
         try:
             result = desktop(name, arguments)
             duration = 0
-            if name in ("scroll", "press_keys"):
+            if name in ("scroll", "press_keys", "click", "click_in_screenshot"):
                 duration = arguments.get("duration", 0.35 if name == "scroll" else 0)
             if (result.get("ok") and isinstance(duration, (int, float))
                     and not isinstance(duration, bool) and duration > 0 and cancelled.wait(duration)):
@@ -1770,6 +1777,9 @@ def update_status(user: str, agent: str, action: str,
 
 
 def short_action(name: str, arguments: dict[str, object]) -> str:
+    duration = arguments.get("duration", 0)
+    hold_suffix = f" for {duration}s" if duration else ""
+
     if name == "move_pointer":
         return f"move monitor {arguments.get('monitor')} {arguments.get('x')} {arguments.get('y')}"
     if name == "move_pointer_delta":
@@ -1777,14 +1787,13 @@ def short_action(name: str, arguments: dict[str, object]) -> str:
     if name == "press_keys":
         keys = arguments.get("keys", [])
         keys = "+".join(map(str, keys)) if isinstance(keys, list) else str(keys)
-        duration = arguments.get("duration", 0)
-        return f"keys {keys}" + (f" for {duration}s" if duration else "")
+        return f"keys {keys}{hold_suffix}"
     if name == "type_text":
         text = str(arguments.get("text", ""))
         return f"type {text[:48]}"
-    if name == "click":
+    if name in ("click", "click_in_screenshot"):
         count = arguments.get("count", 1)
-        return f"{arguments.get('button')} click" + (" x2" if count == 2 else "" if count == 1 else f" x{count}")
+        return f"{arguments.get('button')} click" + (f" x{count}" if count != 1 else "") + hold_suffix
     if name == "scroll":
         dx, dy = arguments.get("dx", 0), arguments.get("dy", 0)
         duration = arguments.get("duration", 0.35)

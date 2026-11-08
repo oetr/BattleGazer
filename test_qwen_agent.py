@@ -689,7 +689,11 @@ class QwenAgentTests(unittest.TestCase):
         for name, arguments, duration in (
                 ("scroll", {"dy": -120, "duration": 4}, 4),
                 ("press_keys", {"keys": ["down"], "duration": 0.5}, 0.5),
-                ("press_keys", {"keys": ["down"]}, 0)):
+                ("press_keys", {"keys": ["down"]}, 0),
+                ("click", {"button": "left", "duration": 0.5}, 0.5),
+                ("click", {"button": "left"}, 0),
+                ("click_in_screenshot", {"capture_id": 1, "x": 0, "y": 0,
+                                         "button": "left", "duration": 0.5}, 0.5)):
             with self.subTest(name=name, arguments=arguments):
                 events = []
                 responses = iter((
@@ -703,11 +707,14 @@ class QwenAgentTests(unittest.TestCase):
                     return next(responses)
 
                 def send(request):
+                    if request["command"] == "move":
+                        return {"ok": True}
                     events.append("desktop")
                     self.assertEqual(request["duration"], duration)
                     return {"ok": True}
 
-                with patch.object(qwen_agent, "Event") as event:
+                with patch.object(qwen_agent, "Event") as event, patch.dict(qwen_agent._screenshot_captures, {
+                        1: {"monitor": 0, "region": {"x": 0, "y": 0}, "width": 10, "height": 10}}, clear=True):
                     event.return_value.is_set.return_value = False
                     event.return_value.wait.side_effect = lambda seconds: (events.append("finished"), False)[1]
                     answer = run_turn([], ask, lambda name, args: qwen_agent.call_desktop(name, args, send))
