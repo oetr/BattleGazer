@@ -34,8 +34,9 @@ model_requests = ModelRequests()
 class RemoteVoice:
     """Agent-side view of finalized speech owned by the Qt application."""
 
-    def __init__(self, socket: Path) -> None:
+    def __init__(self, socket: Path, on_listening: Callable[[bool], None] = lambda active: None) -> None:
         self.socket = socket
+        self.on_listening = on_listening
         self._revision: int | None = None
         self._remote_revision: int | None = None
         self._revision_offset = 0
@@ -126,20 +127,29 @@ class RemoteVoice:
                 or not 0 <= timeout_ms <= 1000):
             raise ValueError("timeout_ms must be an integer from 0 to 1000")
         deadline = time.monotonic() + timeout_ms / 1000
-        while True:
-            events = self.events_since(revision)
-            if events:
-                return "speech", events
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                if not self._available:
-                    return "unavailable", []
-                if self.muted:
-                    return "muted", []
-                if not self._service_available:
-                    return "unavailable", []
-                return "timeout", []
-            time.sleep(min(0.1, remaining))
+        listening = False
+        try:
+            while True:
+                events = self.events_since(revision)
+                if events:
+                    return "speech", events
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    if not self._available:
+                        return "unavailable", []
+                    if self.muted:
+                        return "muted", []
+                    if not self._service_available:
+                        return "unavailable", []
+                    return "timeout", []
+                active = self._available and self._service_available and not self.muted
+                if active != listening:
+                    listening = active
+                    self.on_listening(active)
+                time.sleep(min(0.1, remaining))
+        finally:
+            if listening:
+                self.on_listening(False)
 
     def acknowledge(self, revision: int) -> None:
         try:
@@ -1948,7 +1958,8 @@ def main() -> None:
             show_status(agent="tool error", action=str(result.get("error", "failed"))[:64])
         return result
 
-    voice = RemoteVoice(args.socket)
+    voice = RemoteVoice(args.socket, lambda active: show_status(
+        agent="listening" if active else "thinking", action=""))
     speech_cursor = [voice.revision]
     typed_messages: list[dict[str, str]] = []
 
@@ -2063,12 +2074,10 @@ def main() -> None:
             print(f"AI error: {exc}", file=sys.stderr)
             show_status(agent="error", action=str(exc)[:72])
             continue
-        send_metadata()
-        if answer is None:
-            show_status(agent="listening" if voice is not None else "ready", action="")
-        else:
+        show_status(agent="ready", action="")
+        if answer is not None:
             print(f"AI> {answer}")
-            show_status(agent="done", action="")
+        send_metadata()
 
 
 if __name__ == "__main__":

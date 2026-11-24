@@ -914,6 +914,22 @@ class QwenAgentTests(unittest.TestCase):
         ))
         self.assertEqual(voice.events_since(cursor[0]), [])
 
+    def test_listening_indicator_only_spans_a_timed_wait_for_available_speech(self) -> None:
+        states = []
+        snapshot = {"ok": True, "instance_id": "qt", "revision": 0, "events": [],
+                    "available": True, "muted": False}
+        with patch.object(qwen_agent, "send_command", return_value=snapshot):
+            voice = RemoteVoice(Path("unused.sock"), states.append)
+            self.assertEqual(voice.wait_for_events_since(0, 0), ("timeout", []))
+            self.assertEqual(states, [])
+            with patch.object(qwen_agent.time, "sleep", side_effect=lambda _: self.assertEqual(states, [True])), \
+                    patch.object(qwen_agent.time, "monotonic", side_effect=[0, 0, 1]):
+                self.assertEqual(voice.wait_for_events_since(0, 800), ("timeout", []))
+            self.assertEqual(states, [True, False])
+            snapshot["muted"] = True
+            self.assertEqual(voice.wait_for_events_since(0, 1), ("muted", []))
+            self.assertEqual(states, [True, False])
+
     def test_listen_timeout_is_returned_as_a_tool_result_without_a_reply(self) -> None:
         voice = FakeVoice()
         requests = []

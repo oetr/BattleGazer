@@ -18,7 +18,7 @@ STATUS_LABELS = {
     "ready": "Ready",
     "thinking": "Thinking…",
     "working": "Working…",
-    "listening": "Waiting",
+    "listening": "Listening...",
     "error": "Error",
 }
 

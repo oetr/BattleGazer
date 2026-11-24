@@ -499,6 +499,10 @@ class ConversationWindowTests(unittest.TestCase):
         self.assertEqual(window.agent_status.text(), "● Ready")
         window.set_agent_status("working")
         self.assertEqual(window.agent_status.text(), "● Working…")
+        window.set_agent_status("listening")
+        self.assertEqual(window.agent_status.text(), "● Listening...")
+        window.set_agent_status("ready")
+        self.assertEqual(window.agent_status.text(), "● Ready")
         window.set_conversation_metadata({
             "provider": "Codex", "model": "gpt-6.1-sol", "context_tokens": 27100,
         })
