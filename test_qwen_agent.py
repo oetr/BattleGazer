@@ -40,6 +40,50 @@ class QwenAgentTests(unittest.TestCase):
     def setUp(self) -> None:
         self.enterContext(patch.object(qwen_agent, "publish_conversation_event", return_value=True))
 
+    def test_conversation_profiles_keep_the_same_tool_boundary_after_an_interruption(self) -> None:
+        from desktop_control import ToolProfile
+
+        for profile, expected in (
+            (ToolProfile.COMPANION, {"listen", "thinking_about", "mute_microphone", "draw_overlay",
+                                     "clear_overlays", "set_status"}),
+            (ToolProfile.CHAT, {"listen"}),
+        ):
+            voice, requests, dispatched = FakeVoice(), [], []
+
+            def call(name, arguments):
+                return {"id": name, "function": {"name": name, "arguments": json.dumps(arguments)}}
+
+            def ask(messages, tools):
+                self.assertEqual({item["function"]["name"] for item in tools}, expected)
+                requests.append(list(messages))
+                if len(requests) == 1:
+                    voice.add("Actually, just a sketch.")
+                    return {"content": "Here is an idea."}
+                if len(requests) == 2:
+                    self.assertIn(qwen_agent.MODEL_PROFILES[profile].reconsideration, messages[-1]["content"])
+                    return {"tool_calls": [
+                        call("click", {"button": "left"}), call("screenshot_monitor", {"monitor": 0}),
+                        call("run_tools", {"mode": "sequential", "calls": [
+                            {"name": "clear_overlays", "arguments": {}}, {"name": "click", "arguments": {}}]}),
+                        call("stop_all_tools", {}), call("resume_tools", {}),
+                        call("draw_overlay", {"monitor": 0, "elements": []}),
+                    ]}
+                return {"content": ""}
+
+            with self.subTest(profile=profile):
+                self.assertIsNone(run_turn([], ask,
+                    lambda name, args: (dispatched.append(name), {"ok": True})[1], voice=voice, profile=profile))
+                self.assertEqual(len(requests), 3)
+                self.assertEqual(dispatched, ["draw_overlay"] if profile is ToolProfile.COMPANION else [])
+                for result in (msg for msg in requests[-1] if msg["role"] == "tool"):
+                    self.assertEqual(json.loads(result["content"])["ok"], result["name"] in dispatched)
+
+    def test_drawing_arguments_cannot_replace_the_socket_command(self) -> None:
+        sent = []
+        qwen_agent.call_desktop("draw_overlay", {"command": "clear_overlays", "monitor": 1, "elements": []},
+                                lambda request: (sent.append(request), {"ok": True})[1])
+        self.assertEqual(sent, [{"command": "draw_overlay", "monitor": 1, "elements": []}])
+
     def test_remote_voice_baselines_after_temporarily_unavailable_qt_service(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             calls = []

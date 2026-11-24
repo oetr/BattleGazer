@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Callable
 
 from agent_control import AgentControl, AgentStopped, ModelRequests
-from desktop_control import send_command, socket_path
+from desktop_control import ToolProfile, send_command, socket_path
 from conversation_window import ConversationHistory
 from voice_input import SpeechEvent
 
@@ -161,7 +161,7 @@ class RemoteVoice:
     def debug_log(self, message: str) -> None:
         return None
 
-SYSTEM_PROMPT = (
+DESKTOP_INSTRUCTIONS = (
     "You are a desktop assistant sharing the user's desktop. Tools let you see what the user sees: "
     "the gaze area, the pointer area, or full monitors, and move/click/scroll/type/press keys. "
     "Before starting desktop work, you MUST call thinking_about with a brief user-facing update; "
@@ -207,7 +207,10 @@ SYSTEM_PROMPT = (
     "by looking at its screenshot. Be smart about which monitor to screenshot; you can ask for desktop_state. "
     "For live speech, use gaze and pointer coordinates attached to that specific utterance when resolving "
     "references such as this, that, there, or the one I'm looking at; do not substitute the later gaze. "
-    "Do not claim success unless tool results support it. Keep replies concise. "
+    "Do not claim success unless tool results support it. Keep replies concise."
+)
+
+VOICE_INSTRUCTIONS = (
     "You are participating in a continuous spoken conversation. A recognized utterance is not "
     "necessarily a completed request: the user may pause for several seconds while thinking, and "
     "incomplete sentences, fillers, hesitation, and corrections are normal. When the user's intention "
@@ -218,9 +221,11 @@ SYSTEM_PROMPT = (
     "the listen timeout is only a listening interval, not a deadline for the user to finish speaking. "
     "When enough information exists to act, act normally. Ask a clarifying question only when genuinely "
     "necessary to proceed, not whenever information is temporarily incomplete, and do not repeatedly ask "
-    "the same question. Silence is a valid and often preferable outcome. Do not call thinking_about merely "
-    "to enter listening mode."
+    "the same question. If the user is still formulating a thought, don't act on it. You can listen "
+    "briefly, or end the turn with no text and no tool calls to return to Ready. A timeout does not "
+    "require a reply. The app shows Listening... during the wait; don't announce it with a separate call."
 )
+SYSTEM_PROMPT = DESKTOP_INSTRUCTIONS + "\n\n" + VOICE_INSTRUCTIONS
 MAX_TOOL_CALLS = 10000
 INPUT_TOOLS = {"move_pointer", "move_pointer_delta", "click", "click_in_screenshot",
                "scroll", "press_keys", "type_text"}
@@ -338,6 +343,10 @@ ACTION_TOOLS = [
         "action": {"type": "string"}}),
 ]
 ACTION_FUNCTIONS = {definition["function"]["name"]: definition["function"] for definition in ACTION_TOOLS}
+LISTEN_TOOL = tool("listen", "Wait briefly for newly finalized speech. A timeout is not a deadline for "
+                   "the user to finish speaking.", {
+                       "silence_timeout_ms": {"type": "integer", "minimum": 0, "maximum": 1000}},
+                   ["silence_timeout_ms"])
 TOOLS = [
     tool("run_tools", "Run a known action plan in ONE tool call, without model round trips between steps. "
          "Use for all desktop actions, including one action. Include thinking_about first when announcing "
@@ -362,9 +371,7 @@ TOOLS = [
          "Use immediately when the user asks to stop, including while tools or batches are running. "
          "This also cancels remaining calls in this response. Already-sent input cannot be undone; "
          "atomic operations may finish. New work requires a subsequent response."),
-    tool("listen", "Listen briefly for new finalized speech. The timeout is a listening interval, not a deadline for the user to finish speaking.", {
-        "silence_timeout_ms": {"type": "integer", "minimum": 0, "maximum": 1000}},
-        ["silence_timeout_ms"]),
+    LISTEN_TOOL,
 ]
 
 
@@ -440,7 +447,7 @@ def call_desktop(name: str, arguments: dict[str, object],
             **{key: arguments[key] for key in ("monitor", "x", "y", "width", "height") if key in arguments},
             "mode": arguments.get("mode", "desktop")
         }),
-        "draw_overlay": ("draw_overlay", arguments),
+        "draw_overlay": ("draw_overlay", {key: arguments.get(key) for key in ("monitor", "elements")}),
         "clear_overlays": ("clear_overlays", {}),
         "set_status": ("status", {key: arguments.get(key, "") for key in ("user", "agent", "action")}),
     }
@@ -1244,6 +1251,37 @@ RECONSIDERATION_INSTRUCTION = (
 )
 
 
+@dataclass(frozen=True)
+class ModelProfile:
+    prompt: str
+    reconsideration: str
+    tools: list[dict[str, object]]
+
+
+def conversation_profile(profile: ToolProfile, instructions: str) -> ModelProfile:
+    return ModelProfile(
+        "Help the user think things through and answer clear questions directly. You cannot inspect "
+        "the live screen or operate other applications. Ask for a description if necessary. "
+        + instructions + "\n\n" + VOICE_INSTRUCTIONS,
+        "Reconsider the pending response in light of the new user input. Respect corrections, do not "
+        "repeat work already started, and do not act on an unfinished thought. You may listen or "
+        "yield silently rather than interrupting.",
+        [LISTEN_TOOL, *(item for item in ACTION_TOOLS if profile.allows_action(item["function"]["name"]))],
+    )
+
+
+MODEL_PROFILES = {
+    ToolProfile.DESKTOP: ModelProfile(SYSTEM_PROMPT, RECONSIDERATION_INSTRUCTION, TOOLS),
+    ToolProfile.CHAT: conversation_profile(ToolProfile.CHAT, "Your only tool is listening."),
+    ToolProfile.COMPANION: conversation_profile(ToolProfile.COMPANION,
+        "You are a conversational companion. Sketch spontaneously on the overlay when a diagram "
+        "would clarify the discussion. To mark a particular screen location, use known monitor-relative "
+        "coordinates. A gaze or pointer location attached to speech is a point, not a view of what is there. "
+        "Clear all annotations or mute the microphone only when asked. Use progress and status updates "
+        "only when they add something useful."),
+}
+
+
 def tool_call_signature(call: dict[str, object]) -> tuple[str, str]:
     function = call.get("function", {})
     name = str(function.get("name", ""))
@@ -1324,7 +1362,13 @@ def run_turn(messages: list[dict[str, object]],
              speech_cursor: list[int] | None = None,
              on_conversation_event: Callable[[dict[str, object]], None] | None = None,
              take_typed_messages: Callable[[], list[dict[str, str]]] | None = None,
-             check_running: Callable[[], None] = lambda: None) -> str | None:
+             check_running: Callable[[], None] = lambda: None,
+             profile: ToolProfile = ToolProfile.DESKTOP) -> str | None:
+    model_profile = MODEL_PROFILES[profile]
+
+    def is_stop(call: dict[str, object]) -> bool:
+        return profile is ToolProfile.DESKTOP and call.get("function", {}).get("name") == "stop_all_tools"
+
     def emit(event: dict[str, object]) -> None:
         if event.get("type") == "tool" and event.get("name") == "listen":
             return
@@ -1430,6 +1474,7 @@ def run_turn(messages: list[dict[str, object]],
             status, events = voice.wait_for_events_since(speech_cursor[0], timeout_ms)
         except (AttributeError, ValueError):
             return {"status": "unavailable", "utterances": []}
+        check_running()
         if status == "speech":
             consume_speech(events, append_to_messages=False)
             return {"status": "speech", "utterances": speech_utterances(events)}
@@ -1455,22 +1500,22 @@ def run_turn(messages: list[dict[str, object]],
         reconsideration = {
             "role": "user",
             "content": (
-                RECONSIDERATION_INSTRUCTION
+                model_profile.reconsideration
                 + "\n\nUNEXECUTED CANDIDATE RESPONSE JSON:\n"
                 + json.dumps(candidate_copy, ensure_ascii=False, separators=(",", ":"))
                 + "\n\nRUNNING CALLS (already started; do not repeat):\n"
                 + json.dumps([call for call, _, _ in running.values()], ensure_ascii=False)
-                + "\n\nRUNNING BATCHES (do not resubmit; stop_all_tools cancels them):\n"
-                + json.dumps([{"call": batch.call, "results": batch.results}
-                              for batch in batches.values()], ensure_ascii=False)
             ),
         }
+        if batches:
+            reconsideration["content"] += "\n\nRUNNING BATCHES (do not resubmit; stop_all_tools cancels them):\n" + json.dumps(
+                [{"call": batch.call, "results": batch.results} for batch in batches.values()], ensure_ascii=False)
         attachments = [part for batch in batches.values() for parts in batch.attachments for part in parts]
         if attachments:
             reconsideration["content"] = [{"type": "text", "text": reconsideration["content"]}, *attachments]
         print("[reconsider] sending conversation + live input + candidate to LLM", flush=True)
         check_running()
-        response = ask([*messages, reconsideration], TOOLS)
+        response = ask([*messages, reconsideration], model_profile.tools)
         check_running()
         returned_calls = list(response.get("tool_calls") or [])
         before_signature = [tool_call_signature(call) for call in unexecuted]
@@ -1509,7 +1554,7 @@ def run_turn(messages: list[dict[str, object]],
 
     def response_calls(response: dict[str, object]) -> list[dict[str, object]]:
         result = list(response.get("tool_calls") or [])
-        result.sort(key=lambda call: call.get("function", {}).get("name") != "stop_all_tools")
+        result.sort(key=lambda call: not is_stop(call))
         for call in result:
             emit_proposal(call)
         return result
@@ -1633,14 +1678,13 @@ def run_turn(messages: list[dict[str, object]],
                         raise RuntimeError(f"Could not resume tools: {resumed.get('error', 'unknown error')}")
                     desktop_paused = False
 
-                stop_pending = any(call.get("function", {}).get("name") == "stop_all_tools"
-                                   for call in pending_calls)
+                stop_pending = any(is_stop(call) for call in pending_calls)
                 if not stop_pending and (pending_response is not None or running) and collect_input():
                     queued = [call for call in pending_calls if "batch_id" in call]
                     unexecuted = [call for call in pending_calls if "batch_id" not in call]
                     pending_response = reconsider(pending_response or {"content": ""}, unexecuted)
                     pending_calls = [*queued, *response_calls(pending_response)]
-                    pending_calls.sort(key=lambda call: call.get("function", {}).get("name") != "stop_all_tools")
+                    pending_calls.sort(key=lambda call: not is_stop(call))
                     if running and not pending_calls:
                         pending_response = None
                     continue
@@ -1655,7 +1699,7 @@ def run_turn(messages: list[dict[str, object]],
                     collect_input()
                     debug_voice(f"sending LLM request with {len(messages)} conversation messages")
                     check_running()
-                    pending_response = ask(messages, TOOLS)
+                    pending_response = ask(messages, model_profile.tools)
                     check_running()
                     pending_calls = response_calls(pending_response)
                     continue
@@ -1678,7 +1722,7 @@ def run_turn(messages: list[dict[str, object]],
                 name = function.get("name", "")
                 batch = batches.get(call.get("batch_id"))
                 execution_mode = batch.arguments["mode"] if batch is not None else "sequential"
-                control = name == "stop_all_tools" or name == "thinking_about" and batch is None
+                control = is_stop(call) or name == "thinking_about" and batch is None
                 if not control and (desktop_paused or running and (
                         execution_mode == "sequential" or len(running) == 4 or name == "listen"
                         or name in INPUT_TOOLS and any(
@@ -1688,11 +1732,16 @@ def run_turn(messages: list[dict[str, object]],
                 if batch is not None and batch.ready_at > time.monotonic():
                     time.sleep(min(0.02, max(0, batch.ready_at - time.monotonic())))
                     continue
-                if name != "stop_all_tools" and calls + 1 > max_calls:
+                if not is_stop(call) and calls + 1 > max_calls:
                     raise RuntimeError(f"Maximum of {max_calls} desktop tool calls reached")
                 check_running()
                 pending_calls.pop(0)
                 calls += 1
+                if not profile.allows_action(name):
+                    finish_call(call, {}, {"ok": False, "error": f"{name} is disabled in the {profile.value} profile"})
+                    if not pending_calls:
+                        pending_response = None
+                    continue
                 try:
                     arguments = json.loads(function.get("arguments") or "{}")
                     if not isinstance(arguments, dict):
