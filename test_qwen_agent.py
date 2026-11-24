@@ -84,6 +84,57 @@ class QwenAgentTests(unittest.TestCase):
                                 lambda request: (sent.append(request), {"ok": True})[1])
         self.assertEqual(sent, [{"command": "draw_overlay", "monitor": 1, "elements": []}])
 
+    def test_companion_launch_listens_then_yields_to_ready_without_an_assistant_message(self) -> None:
+        from desktop_control import ToolProfile
+
+        companion = qwen_agent.MODEL_PROFILES[ToolProfile.COMPANION]
+        incoming = [{"id": "fragment", "text": "I was thinking we could…"}]
+        states, events = [], []
+
+        def send(request, *args, **kwargs):
+            command = request["command"]
+            if command == "agent_state":
+                return {"ok": True, "stopped": False, "generation": "gui", "profile": "companion"}
+            if command == "take_typed_messages":
+                return {"ok": True, "messages": [incoming.pop()] if incoming else []}
+            if command == "speech_events":
+                return {"ok": True, "instance_id": "mic", "revision": 0, "available": True,
+                        "muted": False, "events": []}
+            if command == "status":
+                states.append(request["agent"])
+            if command == "conversation_event":
+                events.append(request["event"])
+            return {"ok": True}
+
+        replies = iter((
+            {"tool_calls": [{"id": "wait", "function": {"name": "listen", "arguments": '{"silence_timeout_ms":50}'}}]},
+            {"content": ""},
+        ))
+
+        def chat(messages, tools, *args):
+            self.assertEqual(messages[0], {"role": "system", "content": companion.prompt})
+            self.assertEqual(tools, companion.tools)
+            return next(replies)
+
+        def estimate(messages, server_url, key, tools, **kwargs):
+            self.assertEqual(tools, companion.tools)
+            return 100
+
+        with (
+            patch("agent_control.send_command", side_effect=send),
+            patch.object(qwen_agent, "send_command", side_effect=send),
+            patch.object(qwen_agent.model_requests, "check", None),
+            patch.object(qwen_agent, "estimate_tokens", side_effect=estimate),
+            patch.object(qwen_agent, "chat", side_effect=chat) as ask,
+            patch.object(qwen_agent.sys, "argv", ["qwen_agent.py", "--model", "test"]),
+            patch.object(qwen_agent.sys, "stdin", StringIO()),
+            patch.object(qwen_agent.select, "select", return_value=([qwen_agent.sys.stdin], [], [])),
+        ):
+            qwen_agent.main()
+        self.assertEqual(ask.call_count, 2)
+        self.assertEqual(states, ["thinking", "listening", "thinking", "ready"])
+        self.assertEqual([(event["type"], event["role"]) for event in events], [("message", "user")])
+
     def test_remote_voice_baselines_after_temporarily_unavailable_qt_service(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             calls = []

@@ -1119,7 +1119,8 @@ def compact_history(messages: list[dict[str, object]], ask: Callable[..., dict[s
 def maybe_compact(messages: list[dict[str, object]], server_url: str,
                   compact_when: int, api_key: str | None = None,
                   model: str | None = None,
-                  on_usage: Callable[[dict[str, object]], None] | None = None) -> bool:
+                  on_usage: Callable[[dict[str, object]], None] | None = None,
+                  *, tools: list[dict[str, object]] | None = None) -> bool:
     return compact_history(
         messages,
         lambda prompt, tools: chat(
@@ -1127,7 +1128,7 @@ def maybe_compact(messages: list[dict[str, object]], server_url: str,
             {"thinking": {"type": "disabled"}} if api_key is not None else None,
             on_usage,
         ),
-        lambda current: estimate_tokens(current, server_url, api_key, TOOLS),
+        lambda current: estimate_tokens(current, server_url, api_key, TOOLS if tools is None else tools),
         compact_when,
     )
 
@@ -1143,7 +1144,7 @@ def estimate_codex_tokens(messages: list[dict[str, object]],
             content = " ".join(str(part.get("text", "[image]")) for part in content)
         normalized.append({key: value for key, value in message.items() if key != "content"} |
                           {"content": content})
-    text = json.dumps({"messages": normalized, "tools": codex_tools(tools or TOOLS)},
+    text = json.dumps({"messages": normalized, "tools": codex_tools(TOOLS if tools is None else tools)},
                       ensure_ascii=False, separators=(",", ":"))
     return max(1, len(text) // 4) + images * 2048
 
@@ -1151,12 +1152,12 @@ def estimate_codex_tokens(messages: list[dict[str, object]],
 def maybe_compact_codex(messages: list[dict[str, object]], compact_when: int,
                        model: str,
                        on_usage: Callable[[dict[str, object]], None] | None = None,
-                       *, session_id: str) -> bool:
+                       *, session_id: str, tools: list[dict[str, object]] | None = None) -> bool:
     return compact_history(
         messages, lambda prompt, tools: codex_chat(
             prompt, tools, model, on_usage, session_id=session_id,
         ),
-        estimate_codex_tokens, compact_when,
+        lambda current: estimate_codex_tokens(current, tools), compact_when,
     )
 
 
@@ -1927,8 +1928,9 @@ def main() -> None:
             api_key = deepseek_api_key()
         except RuntimeError as exc:
             parser.error(str(exc))
-    history: list[dict[str, object]] = [{"role": "system", "content": SYSTEM_PROMPT}]
-    session_id = str(uuid.uuid4())
+    history: list[dict[str, object]] = []
+    profile: ToolProfile | None = None
+    tools: list[dict[str, object]] = []
     send = control.send
     status = {"user": "", "agent": "ready", "action": ""}
     token_totals = {"context": 0, "input": 0, "cached": 0, "output": 0}
@@ -1938,9 +1940,9 @@ def main() -> None:
     def estimate_retained_context(messages: list[dict[str, object]] | None = None) -> int:
         retained = history if messages is None else messages
         if codex_backend:
-            return estimate_codex_tokens(retained)
+            return estimate_codex_tokens(retained, tools)
         try:
-            return estimate_tokens(retained, server_url, api_key, TOOLS, timeout=2)
+            return estimate_tokens(retained, server_url, api_key, tools, timeout=2)
         except (OSError, urllib.error.URLError, TimeoutError, ValueError, KeyError):
             return context_tokens
 
@@ -1958,13 +1960,11 @@ def main() -> None:
         except (AgentStopped, OSError, RuntimeError, ValueError):
             pass
 
-    send_metadata()
-
     def compact_before_ask(current: list[dict[str, object]]) -> None:
         compacted = maybe_compact_codex(
-            current, args.compact_when, model, record_usage, session_id=session_id,
+            current, args.compact_when, model, record_usage, session_id=session_id, tools=tools,
         ) if codex_backend else maybe_compact(
-            current, server_url, args.compact_when, api_key, model, record_usage,
+            current, server_url, args.compact_when, api_key, model, record_usage, tools=tools,
         )
         if compacted:
             retained = current[:-1] if current and current[-1].get("role") == "user" else current
@@ -2001,10 +2001,10 @@ def main() -> None:
         action = short_action(name, arguments)
         show_status(agent="working", action=action)
         result = call_desktop(name, arguments, send)
-        if result.get("ok"):
-            show_status(agent="working", action="")
-        else:
+        if not result.get("ok"):
             show_status(agent="tool error", action=str(result.get("error", "failed"))[:64])
+        elif name != "set_status":
+            show_status(agent="working", action="")
         return result
 
     voice = RemoteVoice(args.socket, lambda active: show_status(
@@ -2039,6 +2039,20 @@ def main() -> None:
             if readable and not sys.stdin.readline():
                 return
             continue
+        try:
+            selected_profile = ToolProfile(state.get("profile"))
+        except ValueError:
+            parser.error(f"GUI reported an unsupported tool profile: {state.get('profile')!r}; restart the GUI and agent")
+        if selected_profile is not profile:
+            # A GUI restart must not carry screenshots or desktop instructions into a restricted profile.
+            profile = selected_profile
+            model_profile = MODEL_PROFILES[profile]
+            tools = model_profile.tools
+            history = [{"role": "system", "content": model_profile.prompt}]
+            _screenshot_captures.clear()
+            session_id = str(uuid.uuid4())
+            context_tokens = 0
+            send_metadata()
         typed_messages.extend(take_typed_messages())
         if typed_messages:
             typed_item = typed_messages.pop(0)
@@ -2107,6 +2121,7 @@ def main() -> None:
                 on_conversation_event=send_event,
                 take_typed_messages=take_typed_messages,
                 check_running=control.check,
+                profile=profile,
             )
         except AgentStopped:
             history.append({"role": "assistant", "content": "Stopped by the user. Pending work was cancelled."})
