@@ -30,6 +30,7 @@ from pathlib import Path
 import tempfile
 from typing import Sequence
 
+from desktop_control import ToolProfile
 from smooth_scroll import ScrollOutput
 
 import numpy as np
@@ -372,9 +373,10 @@ class DesktopController:
 class DesktopControlBridge(QObject):
     request = Signal(object)
 
-    def __init__(self, controller: DesktopController) -> None:
+    def __init__(self, controller: DesktopController, profile: ToolProfile = ToolProfile.DESKTOP) -> None:
         super().__init__()
         self.controller = controller
+        self.profile = profile
         self.lock = Lock()
         self.stopped = False
         self.generation = uuid.uuid4().hex
@@ -436,7 +438,8 @@ class DesktopControlBridge(QObject):
             request = envelope["request"]
             command = request.get("command") if isinstance(request, dict) else None
             if command == "agent_state":
-                response = {"ok": True, "stopped": self.stopped, "generation": self.generation}
+                response = {"ok": True, "stopped": self.stopped, "generation": self.generation,
+                            "profile": self.profile.value}
             elif (command == "conversation_event" and request.get("event", {}).get("type") == "tool"
                   and request["event"].get("status") in ("completed", "failed", "cancelled")):
                 response = self.controller.dispatch(request)
@@ -452,6 +455,8 @@ class DesktopControlBridge(QObject):
                 with self.lock:
                     self.cancelled = Event()
                 response = {"ok": True}
+            elif not self.profile.allows_command(command):
+                response = {"ok": False, "error": f"{command} is disabled in the {self.profile.value} profile"}
             elif command == "type" and isinstance(request.get("text"), str):
                 if self.typing is not None:
                     response = {"ok": False, "error": "Typing is already active"}
@@ -1105,7 +1110,8 @@ class OverlayApplication:
             self.conversation_window.set_microphone_state(self.current_microphone_state())
             print(f"Voice input unavailable: {exc}", file=sys.stderr, flush=True)
         self.desktop_controller = DesktopController(self)
-        self.control_bridge = DesktopControlBridge(self.desktop_controller)
+        profile = ToolProfile(getattr(args, "profile", ToolProfile.DESKTOP))
+        self.control_bridge = DesktopControlBridge(self.desktop_controller, profile)
         self.control_server = DesktopSocketServer(args.socket, self.control_bridge)
         self.control_server.start()
         self.latest: dict[str, tuple[np.ndarray, np.ndarray, float]] = {}
@@ -1155,6 +1161,7 @@ class OverlayApplication:
         self.application.aboutToQuit.connect(self.shutdown)
         session = os.environ.get("XDG_SESSION_TYPE", "unknown")
         print(f"Desktop control socket: {self.control_server.path}", flush=True)
+        print(f"Tool profile: {profile.value}", flush=True)
         if self.gaze_enabled:
             print(
                 f"Using checkpoint desktop geometry {self.geometry}; camera order {self.camera_ids}.",
@@ -1858,6 +1865,13 @@ class OverlayApplication:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--profile", choices=[profile.value for profile in ToolProfile],
+                       help="desktop: full control (default); companion: chat and annotations, no screen capture "
+                            "or desktop input; chat: conversation and listening only")
+    modes.add_argument("--no-tools", dest="profile", action="store_const", const=ToolProfile.CHAT.value,
+                       help="disable all model actions except listening (--profile chat)")
+    parser.set_defaults(profile=ToolProfile.DESKTOP.value)
     parser.add_argument("--no-gaze", action="store_true",
                         help="disable gaze tracking; no checkpoint, landmarker, or cameras required")
     parser.add_argument("--checkpoint", type=Path, default=DEFAULT_CHECKPOINT)

@@ -4,11 +4,35 @@
 from __future__ import annotations
 
 import argparse
+from enum import Enum
 import json
 import os
 import socket
 import tempfile
 from pathlib import Path
+
+
+_CONVERSATION_COMMANDS = frozenset({
+    "status", "conversation_event", "conversation_metadata", "take_typed_messages",
+    "microphone_state", "speech_events", "acknowledge_speech",
+})
+_COMPANION_GUI_ACTIONS = frozenset({"mute_microphone", "draw_overlay", "clear_overlays"})
+_COMPANION_ACTIONS = _COMPANION_GUI_ACTIONS | {"thinking_about", "set_status"}
+
+
+class ToolProfile(str, Enum):
+    DESKTOP = "desktop"
+    COMPANION = "companion"
+    CHAT = "chat"
+
+    def allows_action(self, name: str) -> bool:
+        return (self is ToolProfile.DESKTOP or name == "listen"
+                or self is ToolProfile.COMPANION and name in _COMPANION_ACTIONS)
+
+    def allows_command(self, name: str) -> bool:
+        # Chat transport and agent status are needed even when the model has no action tools.
+        return (self is ToolProfile.DESKTOP or name in _CONVERSATION_COMMANDS
+                or self is ToolProfile.COMPANION and name in _COMPANION_GUI_ACTIONS)
 
 
 def socket_path() -> Path:

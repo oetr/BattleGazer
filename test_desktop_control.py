@@ -7,7 +7,10 @@ import types
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from unittest.mock import patch
+from threading import Event
+from unittest.mock import Mock, patch
+
+from desktop_control import ToolProfile
 
 from gaze_overlay import (
     DesktopController, DesktopControlBridge, DesktopSocketServer, OverlayApplication, TimedPress,
@@ -18,6 +21,35 @@ from voice_input import SpeechEvent, VoiceInput
 
 
 class DesktopControlTests(unittest.TestCase):
+    def test_restricted_gui_profiles_gate_commands_before_dispatch_or_typing(self) -> None:
+        from PySide6.QtWidgets import QApplication
+
+        app = QApplication.instance() or QApplication([])
+        desktop = Mock()
+        desktop.draw_overlay.return_value = {"elements": 1}
+        desktop.take_typed_messages.return_value = [{"text": "hello"}]
+        for profile in (ToolProfile.COMPANION, ToolProfile.CHAT):
+            bridge = DesktopControlBridge(DesktopController(desktop), profile)
+
+            def request(command, **fields):
+                envelope = {"request": {"command": command, **fields}, "done": Event(),
+                            "expired": Event(), "cancelled": Event(), "generation": bridge.generation}
+                bridge.execute(envelope)
+                return envelope["response"]
+
+            with self.subTest(profile=profile):
+                self.assertEqual(request("agent_state")["profile"], profile.value)
+                self.assertEqual(request("take_typed_messages")["messages"], [{"text": "hello"}])
+                for command in ("state", "screenshot_pointer", "click", "type", "scroll", "navigate_conversation"):
+                    self.assertFalse(request(command, text="blocked")["ok"], command)
+                self.assertIsNone(bridge.typing)
+                self.assertFalse(bridge.type_timer.isActive())
+                self.assertEqual(request("draw_overlay", monitor=0, elements=[{}])["ok"],
+                                 profile is ToolProfile.COMPANION)
+        desktop.draw_overlay.assert_called_once()
+        desktop.click.assert_not_called()
+        desktop.type_text.assert_not_called()
+
     def test_server_survives_client_disconnect_during_response(self) -> None:
         class Stream:
             def __enter__(self):
