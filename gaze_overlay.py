@@ -1174,12 +1174,11 @@ class OverlayApplication:
                 flush=True,
             )
         marker_status = "click-through marker enabled" if self.gaze_enabled else "gaze marker disabled"
-        print(
-            f"Gaze overlay running on {session}; {marker_status}. "
-            "Screenshots are requested through desktop control; keyboard input is delivered "
-            "to the focused app.",
-            flush=True,
+        control_status = (
+            "Screenshots are requested through desktop control; keyboard input is delivered to the focused app."
+            if profile is ToolProfile.DESKTOP else "Screen capture and desktop input commands are disabled."
         )
+        print(f"Gaze overlay running on {session}; {marker_status}. {control_status}", flush=True)
         if session.lower() == "wayland":
             print(
                 "Warning: Wayland compositors may block global hotkeys, screenshots, "
