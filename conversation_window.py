@@ -415,15 +415,11 @@ def create_conversation_window(history: ConversationHistory, settings: object,
             identity.addWidget(self.agent_status)
             header_layout.addLayout(identity)
             header_layout.addStretch(1)
-            self.stop_button = QPushButton("■ Stop", header)
-            self.stop_button.setObjectName("stopButton")
-            self.stop_button.setToolTip("Stop all tools and model work until Start is pressed")
-            self.stop_button.clicked.connect(lambda: self._set_agent_enabled(False))
-            self.start_button = QPushButton("▶ Start", header)
-            self.start_button.setObjectName("startButton")
-            self.start_button.clicked.connect(lambda: self._set_agent_enabled(True))
-            header_layout.addWidget(self.stop_button)
-            header_layout.addWidget(self.start_button)
+            self.agent_toggle_button = QPushButton(header)
+            self.agent_toggle_button.setObjectName("agentToggleButton")
+            self.agent_toggle_button.setCheckable(True)
+            self.agent_toggle_button.clicked.connect(self._set_agent_enabled)
+            header_layout.addWidget(self.agent_toggle_button)
             self.microphone_icon = microphone_icon(False)
             self.muted_icon = microphone_icon(True)
             self.microphone_button = QToolButton(header)
@@ -476,13 +472,11 @@ def create_conversation_window(history: ConversationHistory, settings: object,
                 #sendButton { border: 1px solid #3a4651; border-radius: 10px;
                     background: #222a34; padding: 8px 12px; }
                 #sendButton:hover { background: #2b3540; }
-                #stopButton, #startButton { border: 1px solid #3a4651; border-radius: 6px;
-                    color: #ffffff; padding: 8px 12px; font-weight: 600; }
-                #stopButton { background: #a63240; }
-                #stopButton:hover { background: #c13d4c; }
-                #startButton { background: #365e58; }
-                #startButton:hover { background: #477c70; }
-                #stopButton:disabled, #startButton:disabled { background: #222a34; color: #717b87; }
+                #agentToggleButton { border: 1px solid #3a4651; border-radius: 6px;
+                    background: #365e58; color: #ffffff; padding: 8px 12px; font-weight: 600; }
+                #agentToggleButton:hover { background: #477c70; }
+                #agentToggleButton:checked { background: #a63240; }
+                #agentToggleButton:checked:hover { background: #c13d4c; }
                 #messageInput { border: 1px solid #37414d; border-radius: 10px;
                     background: #11151b; color: #edf1f6; selection-background-color: #365e58;
                     selection-color: #edf1f6; padding: 8px 10px; }
@@ -565,8 +559,13 @@ def create_conversation_window(history: ConversationHistory, settings: object,
             self.set_agent_enabled(enabled)
 
         def set_agent_enabled(self, enabled: bool) -> None:
-            self.stop_button.setEnabled(enabled)
-            self.start_button.setEnabled(not enabled)
+            self.agent_toggle_button.setChecked(enabled)
+            self.agent_toggle_button.setText("■ Stop" if enabled else "▶ Start")
+            self.agent_toggle_button.setAccessibleName("Stop" if enabled else "Start")
+            self.agent_toggle_button.setToolTip(
+                "Stop all tools and model work until Start is pressed" if enabled
+                else "Resume tools and model work"
+            )
             self.message_input.setEnabled(enabled)
             self.send_button.setEnabled(enabled)
             self.microphone_button.setEnabled(enabled)
@@ -608,7 +607,7 @@ def create_conversation_window(history: ConversationHistory, settings: object,
             self.microphone_button.setAccessibleName(action)
 
         def set_agent_status(self, status: str) -> None:
-            if self.stop_button.isEnabled():
+            if self.agent_toggle_button.isChecked():
                 label = STATUS_LABELS.get(status.strip().lower(), status)
                 self.agent_status.setText(f"● {label}")
 

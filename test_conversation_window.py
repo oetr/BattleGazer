@@ -418,7 +418,7 @@ class ConversationWindowTests(unittest.TestCase):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         os.environ.setdefault("QTWEBENGINE_DISABLE_SANDBOX", "1")
         from PySide6.QtCore import QEventLoop, QSettings, QTimer, Qt
-        from PySide6.QtWidgets import QApplication
+        from PySide6.QtWidgets import QApplication, QPushButton
 
         app = QApplication.instance() or QApplication([])
         app.setQuitOnLastWindowClosed(False)
@@ -517,14 +517,24 @@ class ConversationWindowTests(unittest.TestCase):
         self.assertEqual(window.context_tokens.text(), "≈27.1k context")
         window._toggle_microphone()
         self.assertEqual(muted_requests[-1], (True, 2))
-        window.stop_button.click()
+        button = window.agent_toggle_button
+        self.assertEqual([b for b in window.findChildren(QPushButton)
+                          if b.text() in ("■ Stop", "▶ Start")], [button])
+        self.assertEqual(button.text(), "■ Stop")
+        button.click()
+        self.assertEqual(button.text(), "▶ Start")
+        window.set_agent_status("working")
+        self.assertEqual(window.agent_status.text(), "■ Stopped")
         self.assertFalse(window.message_input.isEnabled())
         window.message_input.setPlainText("Cannot restart through chat")
         window.message_input.send_requested.emit()
         self.assertEqual(len(submitted), 1)
-        self.assertTrue(window.start_button.isEnabled())
-        window.start_button.click()
+        button.click()
+        self.assertEqual(button.text(), "■ Stop")
         self.assertTrue(window.message_input.isEnabled())
+        self.assertEqual(enabled_requests, [False, True])
+        window.set_agent_enabled(False)
+        self.assertEqual(button.text(), "▶ Start")
         self.assertEqual(enabled_requests, [False, True])
         window.close()
         app.processEvents()
