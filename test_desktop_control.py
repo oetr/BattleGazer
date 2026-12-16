@@ -14,7 +14,7 @@ from desktop_control import ToolProfile
 
 from gaze_overlay import (
     DesktopController, DesktopControlBridge, DesktopSocketServer, OverlayApplication, TimedPress,
-    overlay_local_rect, paint_annotation,
+    clown_vision_image, overlay_local_rect, paint_annotation,
     global_to_monitor_local, monitor_local_to_global, screenshot_crop, screenshot_image,
 )
 from voice_input import SpeechEvent, VoiceInput
@@ -367,6 +367,26 @@ class DesktopControlTests(unittest.TestCase):
         self.assertEqual(annotations_only.pixelColor(1, 1).alpha(), 0)
         self.assertEqual(combined.pixelColor(0, 0), QColor("red"))
         self.assertEqual(combined.pixelColor(1, 1), QColor("blue"))
+
+    def test_clown_vision_blends_candy_colors_without_changing_alpha_or_source(self) -> None:
+        from PySide6.QtGui import QColor, QImage
+
+        colors = [
+            ("#000000", "#360964"), ("#404040", "#9a388d"), ("#808080", "#ff66b6"),
+            ("#ffffff", "#fff552"), ("#ff0000", "#00e8ff"), ("#00ff00", "#ff5b00"),
+            ("#0000ff", "#69ff00"),
+        ]
+        source = QImage(len(colors), 1, QImage.Format.Format_RGBA8888)
+        for x, (original, _) in enumerate(colors):
+            source.setPixelColor(x, 0, QColor(original))
+        source.setPixelColor(0, 0, QColor(0, 0, 0, 90))
+        before = source.copy()
+        result = clown_vision_image(source)
+        self.assertEqual(source, before)
+        self.assertEqual(result.size(), source.size())
+        self.assertEqual(result.pixelColor(0, 0).alpha(), 90)
+        self.assertEqual([result.pixelColor(x, 0).name() for x in range(len(colors))],
+                         [expected for _, expected in colors])
 
     def test_agent_can_only_mute_microphone_through_controller(self) -> None:
         calls = []

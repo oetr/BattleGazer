@@ -52,6 +52,15 @@ GAZE_FEATURE_COUNT = 22
 SCREENSHOT_WIDTH = 480
 SCREENSHOT_HEIGHT = 320
 SCREENSHOT_MODES = ("desktop", "overlays", "combined")
+
+# Neutral lightness runs from grape through bubblegum to banana. Each RGB
+# primary instead contributes cyan, orange or lime as the color gets stronger.
+_CANDY_GRAYS = np.vstack((
+    np.linspace((54, 9, 100), (255, 102, 182), 128, endpoint=False, dtype=np.float32),
+    np.linspace((255, 102, 182), (255, 245, 82), 128, dtype=np.float32),
+))
+_CANDY_PRIMARIES = np.array([(0, 232, 255), (255, 91, 0), (105, 255, 0)], dtype=np.float32)
+
 MOUSE_BUTTONS = ("left", "middle", "right")
 MODIFIER_KEYS = {"ctrl": "ctrl", "control": "ctrl", "alt": "alt", "shift": "shift", "super": "cmd", "cmd": "cmd"}
 SPECIAL_KEYS = {
@@ -276,6 +285,31 @@ def screenshot_image(mode: str, desktop_image: object, annotation_canvas: QImage
     painter.drawImage(0, 0, annotations)
     painter.end()
     return desktop
+
+
+def clown_vision_image(image: QImage | QPixmap) -> QImage:
+    if isinstance(image, QPixmap):
+        image = image.toImage()
+    # Straight RGBA keeps the remap independent of overlay opacity.
+    result = image.convertToFormat(QImage.Format.Format_RGBA8888)
+    pixels = np.ndarray((result.height(), result.width(), 4), dtype=np.uint8,
+                        buffer=result.bits(), strides=(result.bytesPerLine(), 4, 1))
+    # Bound temporary storage even for a whole high-resolution monitor.
+    for start in range(0, result.height(), 64):
+        channels = np.moveaxis(pixels[start:start + 64, :, :3], -1, 0)
+        red, green, blue = channels
+        low = np.minimum(np.minimum(red, green), blue)
+        high = np.maximum(np.maximum(red, green), blue)
+        lightness = (low.astype(np.uint16) + high) // 2
+        strength = (high - low).astype(np.float32) / 255
+        # Only the color above the common gray component contributes to hue.
+        r, g, b = [(channel - low).astype(np.float32) for channel in channels]
+        total = np.maximum(r + g + b, 1)
+        for output, grays, (cr, cg, cb) in zip(channels, _CANDY_GRAYS.T, _CANDY_PRIMARIES.T):
+            neutral = grays[lightness]
+            hue = (r * cr + g * cg + b * cb) / total
+            output[:] = np.rint(neutral + strength * (hue - neutral))
+    return result
 
 
 class DesktopController:
