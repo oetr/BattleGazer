@@ -33,6 +33,7 @@ import tempfile
 from typing import Sequence
 
 from desktop_control import ToolProfile
+from python_sandbox import DEFAULT_SECONDS, SandboxJob
 from smooth_scroll import MouseOutput
 
 import numpy as np
@@ -429,11 +430,17 @@ def checked_deltas(dx: object, dy: object, duration: object, units: str) -> tupl
 
 class DesktopControlBridge(QObject):
     request = Signal(object)
+    python_done = Signal(object, object)
 
-    def __init__(self, controller: DesktopController, profile: ToolProfile = ToolProfile.DESKTOP) -> None:
+    def __init__(self, controller: DesktopController, profile: ToolProfile = ToolProfile.DESKTOP,
+                 python_mode: str | None = None) -> None:
         super().__init__()
         self.controller = controller
         self.profile = profile
+        self.python_mode = python_mode if profile is ToolProfile.DESKTOP else None
+        self.python_job: SandboxJob | None = None
+        self.python_envelope: dict | None = None
+        self.python_done.connect(self.finish_python, Qt.ConnectionType.QueuedConnection)
         self.lock = Lock()
         self.stopped = False
         self.generation = uuid.uuid4().hex
@@ -450,11 +457,59 @@ class DesktopControlBridge(QObject):
 
     def stop_tools(self) -> None:
         self.cancelled.set()
+        if self.python_job is not None:
+            self.finish_python(self.python_job, {"ok": False, "cancelled": True})
+        self.stop_inputs()
+
+    def stop_inputs(self) -> None:
         self.finish_typing({"ok": False, "cancelled": True})
         self.finish_motion({"ok": False, "cancelled": True})
         self.controller.desktop.timed_scroller.stop()
         self.controller.desktop.key_hold.stop()
         self.controller.desktop.mouse_hold.stop()
+
+    def start_python(self, envelope: dict) -> None:
+        request = envelope["request"]
+        if self.python_mode not in ("observe", "control") or request.get("generation") != self.generation:
+            raise ValueError("Python sandbox is not enabled for this agent")
+        if self.python_job is not None or self.typing is not None or self.motion is not None:
+            raise RuntimeError("Another Python or input action is active")
+        job = SandboxJob(request.get("code"), request.get("timeout", DEFAULT_SECONDS))
+
+        def send(command: dict) -> dict:
+            job.check()
+            generation = envelope["generation"]
+            child = {"request": {**command, "generation": generation}, "generation": generation,
+                     "cancelled": envelope["cancelled"], "expired": job.cancelled,
+                     "job": job, "done": Event()}
+            self.request.emit(child)
+            while not child["done"].wait(0.02):
+                job.check()
+            return child["response"]
+
+        def run() -> None:
+            result = job.run_desktop(send, self.python_mode == "control")
+            if not job.cancelled.is_set():
+                job.cancelled.set()  # Expire any queued call before notifying the GUI.
+                self.python_done.emit(job, result)
+
+        self.python_job, self.python_envelope = job, envelope
+        try:
+            Thread(target=run, name="python-supervisor", daemon=False).start()
+        except RuntimeError:
+            self.python_job = self.python_envelope = None
+            raise
+
+    @Slot(object, object)
+    def finish_python(self, job: SandboxJob, result: dict) -> None:
+        if job is not self.python_job:
+            return
+        job.cancelled.set()
+        envelope = self.python_envelope
+        self.python_job = self.python_envelope = None
+        if not result.get("ok") and not result.get("cancelled") and self.python_mode == "control":
+            self.stop_inputs()
+        self.finish(envelope, result)
 
     def set_enabled(self, enabled: bool) -> None:
         with self.lock:
@@ -549,16 +604,21 @@ class DesktopControlBridge(QObject):
         try:
             request = envelope["request"]
             command = request.get("command") if isinstance(request, dict) else None
+            job = envelope.get("job")
             if command == "agent_state":
                 response = {"ok": True, "stopped": self.stopped, "generation": self.generation,
                             "profile": self.profile.value}
+                if self.python_mode:
+                    response["python_sandbox"] = self.python_mode
             elif (command == "conversation_event" and request.get("event", {}).get("type") == "tool"
                   and request["event"].get("status") in ("completed", "failed", "cancelled")):
                 response = self.controller.dispatch(request)
             elif (self.stopped or envelope["generation"] != self.generation
                   or request.get("generation", self.generation) != self.generation
                   or envelope["expired"].is_set()
-                  or command in INPUT_COMMANDS and envelope["cancelled"].is_set()):
+                  or job is not None and (job is not self.python_job or time.monotonic() >= job.deadline)
+                  or (job is not None or command in INPUT_COMMANDS or command == "run_python")
+                  and envelope["cancelled"].is_set()):
                 response = {"ok": False, "cancelled": True}
             elif command == "stop_all_tools":
                 self.stop_tools()
@@ -569,6 +629,11 @@ class DesktopControlBridge(QObject):
                 response = {"ok": True}
             elif not self.profile.allows_command(command):
                 response = {"ok": False, "error": f"{command} is disabled in the {self.profile.value} profile"}
+            elif command == "run_python":
+                self.start_python(envelope)
+                return
+            elif command in INPUT_COMMANDS and self.python_job is not None and job is None:
+                response = {"ok": False, "error": "Python has the input lane"}
             elif command in INPUT_COMMANDS and self.motion is not None:
                 response = {"ok": False, "error": "Relative mouse motion is already active"}
             elif command == "move_mouse_relative":
@@ -1233,7 +1298,7 @@ class OverlayApplication:
             self.conversation_window.set_microphone_state(self.current_microphone_state())
             print(f"Voice input unavailable: {exc}", file=sys.stderr, flush=True)
         self.desktop_controller = DesktopController(self)
-        self.control_bridge = DesktopControlBridge(self.desktop_controller, profile)
+        self.control_bridge = DesktopControlBridge(self.desktop_controller, profile, getattr(args, "python_sandbox", None))
         self.control_server = DesktopSocketServer(args.socket, self.control_bridge)
         self.control_server.start()
         self.latest: dict[str, tuple[np.ndarray, np.ndarray, float]] = {}
@@ -1996,6 +2061,9 @@ def main() -> None:
     modes.add_argument("--no-tools", dest="profile", action="store_const", const=ToolProfile.CHAT.value,
                        help="disable all model actions except listening (--profile chat)")
     parser.set_defaults(profile=ToolProfile.DESKTOP.value)
+    parser.add_argument("--python-sandbox", choices=("observe", "control"),
+                        help="opt into isolated Python in desktop mode (Linux, bwrap and libseccomp); "
+                             "control also permits real keyboard and mouse input into other applications")
     parser.add_argument("--no-gaze", action="store_true",
                         help="disable gaze tracking; no checkpoint, landmarker, or cameras required")
     parser.add_argument("--checkpoint", type=Path, default=DEFAULT_CHECKPOINT)
@@ -2006,6 +2074,8 @@ def main() -> None:
     parser.add_argument("--voice-endpointing", choices=("client", "server"), default="client",
                         help="choose client RMS (default) or server endpointing")
     args = parser.parse_args()
+    if args.python_sandbox and args.profile != ToolProfile.DESKTOP.value:
+        parser.error("--python-sandbox requires the desktop profile")
     if not args.no_gaze:
         if not args.checkpoint.is_file():
             parser.error(f"CNN checkpoint not found: {args.checkpoint}; run train_gaze_cnn.py first")

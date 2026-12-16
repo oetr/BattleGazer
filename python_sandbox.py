@@ -15,12 +15,15 @@ import sysconfig
 from threading import Event
 import time
 
+from desktop_control import INPUT_TOOLS, dispatch_action, input_delay
+
 
 MAX_SOURCE = 32768
 MAX_OUTPUT = 16384
 MAX_REQUEST = 32768
 MAX_SECONDS = 25  # The enclosing desktop request expires at 29 seconds.
 DEFAULT_SECONDS = 10
+OBSERVATION_TOOLS = {"desktop_state"}
 
 
 def validate_script(code: object, timeout: object) -> None:
@@ -66,6 +69,21 @@ class SandboxJob:
             raise InterruptedError("Python stopped")
         if time.monotonic() >= self.deadline:
             raise TimeoutError("Python timed out")
+
+    def run_desktop(self, send: Callable[[dict], dict], allow_input: bool) -> dict:
+        captures = {}
+
+        def dispatch(name: str, arguments: dict) -> dict:
+            if name not in OBSERVATION_TOOLS and not (allow_input and name in INPUT_TOOLS):
+                return {"ok": False, "error": "Tool not permitted in this Python sandbox"}
+            result = dispatch_action(name, arguments, send, captures)
+            delay = input_delay(name, arguments)
+            if result.get("ok") and delay:
+                self.cancelled.wait(min(delay, self.deadline - time.monotonic()))
+                self.check()
+            return result
+
+        return self.run(dispatch)
 
     def run(self, dispatch: Callable[[str, dict], dict]) -> dict:
         output = bytearray()
