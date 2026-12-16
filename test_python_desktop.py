@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+import json
 import os
 from pathlib import Path
 import subprocess
+import tempfile
 from threading import Event
 import time
 import unittest
@@ -14,7 +17,7 @@ from PySide6.QtGui import QColor, QImage
 from PySide6.QtWidgets import QApplication
 
 from desktop_control import ToolProfile
-from gaze_overlay import DesktopController, DesktopControlBridge, OverlayApplication
+from gaze_overlay import DesktopController, DesktopControlBridge, DesktopSocketServer, OverlayApplication
 
 
 class PythonDesktopTests(unittest.TestCase):
@@ -118,6 +121,37 @@ for mode in ('desktop','combined','overlays'):
         self.assertTrue(self.result(run)["cancelled"])
         self.assertIsNone(desktop.overlay.temporary_canvas)
         self.assertEqual(desktop.overlay.annotation_canvas, before)
+
+    @unittest.skipUnless(Path("/usr/bin/bwrap").exists(), "needs Bubblewrap")
+    def test_model_batch_runs_through_agent_control_and_returns_only_summary(self):
+        from agent_control import AgentControl
+        from qwen_agent import call_desktop, run_turn
+
+        def turn():
+            agent = AgentControl(path)
+            history = []
+            step = {"name": "run_python", "arguments": {"code": (
+                "import battlegazer as bg\nprint(next(bg.frames(0, (0,0,320,240))).shape)")}}
+            replies = iter(({"tool_calls": [{"id": "batch", "function": {"name": "run_tools",
+                "arguments": json.dumps({"mode": "sequential", "calls": [step]})}}]}, {"content": "Done"}))
+            run_turn(history, lambda messages, tools: next(replies),
+                     lambda name, args: call_desktop(name, args, agent.send),
+                     check_running=agent.check, python_mode=agent.state()["python_sandbox"],
+                     on_conversation_event=lambda event: None)
+            return json.loads(next(m["content"] for m in history if m["role"] == "tool"))
+
+        self.frame_desktop()
+        with tempfile.TemporaryDirectory() as directory, ThreadPoolExecutor(max_workers=1) as clients:
+            path = Path(directory) / "desktop.sock"
+            server = DesktopSocketServer(path, self.bridge)
+            server.start()
+            try:
+                future = clients.submit(turn)
+                self.wait(future.done)
+                result = future.result()["results"][0]["result"]
+                self.assertEqual(result, {"ok": True, "output": "(240, 320, 3)\n"})
+            finally:
+                server.stop()
 
     def test_requires_opt_in_desktop_profile_and_current_generation(self):
         self.assertFalse(self.script("print(1)", timeout=26)["response"]["ok"])

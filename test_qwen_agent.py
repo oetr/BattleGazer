@@ -481,6 +481,8 @@ class QwenAgentTests(unittest.TestCase):
     def test_parallel_tools_overlap_but_input_actions_remain_serial(self) -> None:
         for actions, expected in (
                 ([("desktop_state", {}), ("clear_overlays", {})], ["start", "start", "end", "end"]),
+                ([("run_python", {"code": "print(1)"}), ("click", {"button": "left"})],
+                 ["start", "end", "start", "end"]),
                 ([("move_mouse_relative", {"dx": -5, "dy": 0}), ("click", {"button": "right"})],
                  ["start", "end", "start", "end"]),
                 ([("press_keys", {"keys": ["t"]}), ("type_text", {"text": "hello"})],
@@ -495,7 +497,7 @@ class QwenAgentTests(unittest.TestCase):
 
                 def desktop(name, arguments):
                     events.append("start")
-                    if name not in qwen_agent.INPUT_TOOLS:
+                    if name in ("desktop_state", "clear_overlays"):
                         barrier.wait(timeout=2)
                     else:
                         Event().wait(0.03)
@@ -503,7 +505,7 @@ class QwenAgentTests(unittest.TestCase):
                     return {"ok": True}
 
                 history = []
-                run_turn(history, lambda messages, tools: next(responses), desktop)
+                run_turn(history, lambda messages, tools: next(responses), desktop, python_mode="control")
                 self.assertEqual(events, expected)
                 self.assertTrue(all(json.loads(message["content"])["ok"]
                                     for message in history if message.get("role") == "tool"))
@@ -728,6 +730,30 @@ class QwenAgentTests(unittest.TestCase):
         result = json.loads(next(message["content"] for message in history if message.get("tool_call_id") == "plan"))
         self.assertTrue(result["results"][0]["result"]["ok"])
         self.assertTrue(result["results"][1]["result"]["cancelled"])
+
+    def test_python_schema_and_dispatch_require_opt_in_and_valid_batch(self) -> None:
+        from desktop_control import ToolProfile
+        for profile in ToolProfile:
+            for mode in (None, "observe", "control"):
+                enabled = profile is ToolProfile.DESKTOP and mode is not None
+                for script in ({"code": "print(2)"}, {"code": "pass", "timeout": False},
+                               {"code": "pass", "command": "resume_tools"}):
+                    steps = [{"name": "desktop_state", "arguments": {}},
+                             {"name": "run_python", "arguments": script}]
+                    responses = iter(({"tool_calls": [
+                        {"id": "direct", "function": {"name": "run_python", "arguments": json.dumps(script)}},
+                        {"id": "plan", "function": {"name": "run_tools", "arguments": json.dumps({
+                            "mode": "sequential", "calls": steps})}}]}, {"content": "Done."}))
+                    dispatched = []
+
+                    def ask(messages, tools):
+                        self.assertEqual('"run_python"' in json.dumps(tools), enabled)
+                        return next(responses)
+
+                    run_turn([], ask, lambda name, args: (dispatched.append(name), {"ok": True})[1],
+                             profile=profile, python_mode=mode)
+                    self.assertEqual(dispatched, ["desktop_state", "run_python"]
+                                     if enabled and len(script) == 1 else [])
 
     def test_invalid_batches_are_rejected_before_any_action_runs(self) -> None:
         valid = {"mode": "sequential", "calls": [{"name": "desktop_state", "arguments": {}}]}

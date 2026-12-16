@@ -50,6 +50,8 @@ def record_capture(result: dict, captures: dict, capture_id: int) -> dict:
 
 
 def dispatch_action(name: str, arguments: dict, send: Callable[[dict], dict], captures: dict) -> dict:
+    if name == "run_python":
+        return send({"command": name, **{k: arguments[k] for k in ("code", "timeout") if k in arguments}})
     if name == "click_in_screenshot":
         capture_id = arguments.get("capture_id")
         x, y = arguments.get("x"), arguments.get("y")

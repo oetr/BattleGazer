@@ -26,6 +26,8 @@ from typing import Callable
 from agent_control import AgentControl, AgentStopped, ModelRequests
 from desktop_control import (INPUT_TOOLS, MAX_SCREENSHOT_CAPTURES, ToolProfile, dispatch_action,
                              input_delay, record_capture, send_command, socket_path)
+from python_sandbox import (DEFAULT_SECONDS, MAX_OUTPUT, MAX_SECONDS, MAX_SOURCE, OBSERVATION_TOOLS,
+                            validate_script)
 from conversation_window import ConversationHistory
 from voice_input import SpeechEvent
 
@@ -231,6 +233,7 @@ VOICE_INSTRUCTIONS = (
 )
 SYSTEM_PROMPT = DESKTOP_INSTRUCTIONS + "\n\n" + VOICE_INSTRUCTIONS
 MAX_TOOL_CALLS = 10000
+INPUT_LANE = INPUT_TOOLS | {"run_python"}
 _screenshot_captures: dict[int, dict[str, object]] = {}
 _next_capture_id = 1
 SERVER_URL = "http://127.0.0.1:9931/v1/chat/completions"
@@ -355,8 +358,14 @@ LISTEN_TOOL = tool("listen", "Wait briefly for newly finalized speech. A timeout
                    "the user to finish speaking.", {
                        "silence_timeout_ms": {"type": "integer", "minimum": 0, "maximum": 1000}},
                    ["silence_timeout_ms"])
-TOOLS = [
-    tool("run_tools", "Run a known action plan in ONE tool call, without model round trips between steps. "
+STOP_TOOL = tool("stop_all_tools", "Cancel queued calls, Python, typing, scrolling, mouse motion and key or button holds. "
+                 "Use immediately when the user asks to stop, including while tools or batches are running. "
+                 "This also cancels remaining calls in this response. Already-sent input cannot be undone; "
+                 "atomic operations may finish. New work requires a subsequent response.")
+
+
+def desktop_tools(functions: dict) -> list[dict]:
+    batch = tool("run_tools", "Run a known action plan in ONE tool call, without model round trips between steps. "
          "Use for all desktop actions, including one action. Include thinking_about first when announcing "
          "work. sequential waits for each action to finish before the next; use it for opening a field, "
          "typing, then Enter. parallel overlaps independent actions, up to four at once; keyboard/mouse "
@@ -372,15 +381,13 @@ TOOLS = [
             {"type": "object", "description": function["description"], "properties": {
                 "name": {"type": "string", "enum": [name]}, "arguments": function["parameters"]},
              "required": ["name", "arguments"], "additionalProperties": False}
-            for name, function in ACTION_FUNCTIONS.items()
+            for name, function in functions.items()
         ]}},
-    }, ["mode", "calls"]),
-    tool("stop_all_tools", "Cancel all queued calls and stop typing, scrolling, mouse motion, and key or button holds. "
-         "Use immediately when the user asks to stop, including while tools or batches are running. "
-         "This also cancels remaining calls in this response. Already-sent input cannot be undone; "
-         "atomic operations may finish. New work requires a subsequent response."),
-    LISTEN_TOOL,
-]
+    }, ["mode", "calls"])
+    return [batch, STOP_TOOL, LISTEN_TOOL]
+
+
+TOOLS = desktop_tools(ACTION_FUNCTIONS)
 
 
 def register_screenshot(result: dict[str, object]) -> dict[str, object]:
@@ -1203,6 +1210,7 @@ class ModelProfile:
     prompt: str
     reconsideration: str
     tools: list[dict[str, object]]
+    actions: dict | None = None
 
 
 def conversation_profile(profile: ToolProfile, instructions: str) -> ModelProfile:
@@ -1218,7 +1226,7 @@ def conversation_profile(profile: ToolProfile, instructions: str) -> ModelProfil
 
 
 MODEL_PROFILES = {
-    ToolProfile.DESKTOP: ModelProfile(SYSTEM_PROMPT, RECONSIDERATION_INSTRUCTION, TOOLS),
+    ToolProfile.DESKTOP: ModelProfile(SYSTEM_PROMPT, RECONSIDERATION_INSTRUCTION, TOOLS, ACTION_FUNCTIONS),
     ToolProfile.CHAT: conversation_profile(ToolProfile.CHAT, "Your only tool is listening."),
     ToolProfile.COMPANION: conversation_profile(ToolProfile.COMPANION,
         "You are a conversational companion. Sketch spontaneously on the overlay when a diagram "
@@ -1227,6 +1235,45 @@ MODEL_PROFILES = {
         "Clear all annotations or mute the microphone only when asked. Use progress and status updates "
         "only when they add something useful."),
 }
+
+
+def select_profile(profile: ToolProfile, python_mode: str | None) -> ModelProfile:
+    base = MODEL_PROFILES[profile]
+    if profile is not ToolProfile.DESKTOP or python_mode not in ("observe", "control"):
+        return base
+    allowed = OBSERVATION_TOOLS | INPUT_TOOLS if python_mode == "control" else OBSERVATION_TOOLS
+    python = tool("run_python", (
+        "Run a short Python 3 script for local analysis or a frame-dependent loop. Fresh isolated runtime, "
+        "NumPy and cv2, no host files, processes, network or direct display. import battlegazer as bg; "
+        "bg.call('desktop_state') or bg.call(tool_name, **normal_tool_arguments) returns a dict or raises "
+        f"RuntimeError. Only these tools: {', '.join(sorted(allowed))}. "
+        "Screenshots include image (uint8 RGBA array), captured_at (monotonic seconds), region and a "
+        "script-local capture_id. bg.frames(monitor=0, region=(x,y,width,height), fps=30) yields RGB arrays "
+        "up to 60 fps. Use small crops. Drawing and clearing affect only the temporary script layer. "
+        "The script shares the input lane; input, if enabled, is real. Stop terminates the script. "
+        f"Finish before timeout ({DEFAULT_SECONDS}s default); print a concise result (output limit {MAX_OUTPUT} bytes)."
+    ), {"code": {"type": "string", "minLength": 1, "maxLength": MAX_SOURCE},
+        "timeout": {"type": "integer", "minimum": 1, "maximum": MAX_SECONDS}}, ["code"])
+    actions = {**ACTION_FUNCTIONS, "run_python": python["function"]}
+    return replace(base, tools=desktop_tools(actions), actions=actions)
+
+
+def batch_error(steps: list, actions: dict) -> str | None:
+    for step in steps:
+        if (not isinstance(step, dict) or set(step) != {"name", "arguments"}
+                or not isinstance(step["name"], str) or step["name"] not in actions
+                or not isinstance(step["arguments"], dict)
+                or not set(actions[step["name"]]["parameters"]["required"]).issubset(step["arguments"])):
+            return "Each action needs a known name and its required arguments"
+        if step["name"] == "run_python":
+            arguments = step["arguments"]
+            if set(arguments) - {"code", "timeout"}:
+                return "Unknown run_python arguments"
+            try:
+                validate_script(arguments["code"], arguments.get("timeout", DEFAULT_SECONDS))
+            except ValueError as exc:
+                return str(exc)
+    return None
 
 
 def tool_call_signature(call: dict[str, object]) -> tuple[str, str]:
@@ -1310,8 +1357,8 @@ def run_turn(messages: list[dict[str, object]],
              on_conversation_event: Callable[[dict[str, object]], None] | None = None,
              take_typed_messages: Callable[[], list[dict[str, str]]] | None = None,
              check_running: Callable[[], None] = lambda: None,
-             profile: ToolProfile = ToolProfile.DESKTOP) -> str | None:
-    model_profile = MODEL_PROFILES[profile]
+             profile: ToolProfile = ToolProfile.DESKTOP, python_mode: str | None = None) -> str | None:
+    model_profile = select_profile(profile, python_mode)
 
     def is_stop(call: dict[str, object]) -> bool:
         return profile is ToolProfile.DESKTOP and call.get("function", {}).get("name") == "stop_all_tools"
@@ -1669,8 +1716,8 @@ def run_turn(messages: list[dict[str, object]],
                 control = is_stop(call) or name == "thinking_about" and batch is None
                 if not control and (desktop_paused or running and (
                         execution_mode == "sequential" or len(running) == 4 or name == "listen"
-                        or name in INPUT_TOOLS and any(
-                            active.get("function", {}).get("name") in INPUT_TOOLS
+                        or name in INPUT_LANE and any(
+                            active.get("function", {}).get("name") in INPUT_LANE
                             for active, _, _ in running.values()))):
                     continue
                 if batch is not None and batch.ready_at > time.monotonic():
@@ -1681,8 +1728,10 @@ def run_turn(messages: list[dict[str, object]],
                 check_running()
                 pending_calls.pop(0)
                 calls += 1
-                if not profile.allows_action(name):
-                    finish_call(call, {}, {"ok": False, "error": f"{name} is disabled in the {profile.value} profile"})
+                if not profile.allows_action(name) or (name == "run_python" and batch is None):
+                    error = ("run_python requires an enabled run_tools batch" if name == "run_python"
+                             else f"{name} is disabled in the {profile.value} profile")
+                    finish_call(call, {}, {"ok": False, "error": error})
                     if not pending_calls:
                         pending_response = None
                     continue
@@ -1720,12 +1769,8 @@ def run_turn(messages: list[dict[str, object]],
                         result = {"ok": False, "error": "Unknown batch arguments"}
                     elif not isinstance(steps, list) or not 1 <= len(steps) <= remaining:
                         result = {"ok": False, "error": f"calls must contain 1..{remaining} actions"}
-                    elif any(not isinstance(step, dict) or set(step) != {"name", "arguments"}
-                             or not isinstance(step["name"], str) or step["name"] not in ACTION_FUNCTIONS
-                             or not isinstance(step["arguments"], dict)
-                             or not set(ACTION_FUNCTIONS[step["name"]]["parameters"]["required"]).issubset(step["arguments"])
-                             for step in steps):
-                        result = {"ok": False, "error": "Each action needs a known name and its required arguments"}
+                    elif error := batch_error(steps, model_profile.actions or {}):
+                        result = {"ok": False, "error": error}
                     else:
                         calls -= 1
                         batch_id = event_identity(call)
@@ -1805,6 +1850,8 @@ def short_action(name: str, arguments: dict[str, object]) -> str:
     duration = arguments.get("duration", 0)
     hold_suffix = f" for {duration}s" if duration else ""
 
+    if name == "run_python":
+        return f"Python sandbox ({arguments.get('timeout', DEFAULT_SECONDS)}s limit)"
     if name == "move_pointer":
         return f"move monitor {arguments.get('monitor')} {arguments.get('x')} {arguments.get('y')}"
     if name == "move_pointer_delta":
@@ -1878,6 +1925,7 @@ def main() -> None:
             parser.error(str(exc))
     history: list[dict[str, object]] = []
     profile: ToolProfile | None = None
+    python_mode = None
     tools: list[dict[str, object]] = []
     send = control.send
     status = {"user": "", "agent": "ready", "action": ""}
@@ -1992,10 +2040,12 @@ def main() -> None:
             selected_profile = ToolProfile(state.get("profile"))
         except ValueError:
             parser.error(f"GUI reported an unsupported tool profile: {state.get('profile')!r}; restart the GUI and agent")
-        if selected_profile is not profile:
+        selected_mode = state.get("python_sandbox") if selected_profile is ToolProfile.DESKTOP else None
+        if selected_profile is not profile or selected_mode != python_mode:
             # A GUI restart must not carry screenshots or desktop instructions into a restricted profile.
             profile = selected_profile
-            model_profile = MODEL_PROFILES[profile]
+            python_mode = selected_mode
+            model_profile = select_profile(profile, python_mode)
             tools = model_profile.tools
             history = [{"role": "system", "content": model_profile.prompt}]
             _screenshot_captures.clear()
@@ -2071,6 +2121,7 @@ def main() -> None:
                 take_typed_messages=take_typed_messages,
                 check_running=control.check,
                 profile=profile,
+                python_mode=python_mode,
             )
         except AgentStopped:
             history.append({"role": "assistant", "content": "Stopped by the user. Pending work was cancelled."})
