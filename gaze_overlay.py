@@ -41,7 +41,7 @@ from gaze_filter import OneEuroGazeFilter
 import torch
 from torch import nn
 from PySide6.QtCore import Qt, QThread, QTimer, Signal, QObject, Slot, QBuffer, QIODevice, QPoint
-from PySide6.QtGui import QColor, QCursor, QImage, QPainter, QPen, QPixmap
+from PySide6.QtGui import QColor, QCursor, QImage, QPainter, QPen, QPixmap, QRegion
 from PySide6.QtWidgets import QApplication, QWidget
 
 
@@ -340,6 +340,10 @@ class DesktopController:
                 return {"ok": True, **self.desktop.draw_overlay(request, temporary=sandbox)}
             if command == "clear_overlays":
                 return {"ok": True, **self.desktop.clear_overlays(temporary=sandbox)}
+            if sandbox and command in ("move", "move_delta"):
+                # A tight loop must not pull the user's cursor off the Stop button.
+                cursor = QCursor.pos()
+                self.desktop.assert_mouse_target_allowed(cursor.x(), cursor.y())
             if command == "move":
                 return {"ok": True, **self.desktop.move_pointer(
                     request.get("monitor"), request.get("x"), request.get("y")
@@ -1118,6 +1122,7 @@ class GazeOverlay(QWidget):
         )
         self.annotation_canvas.fill(Qt.GlobalColor.transparent)
         self.temporary_canvas: QImage | None = None
+        self.protected_window: QWidget | None = None
         self.has_annotations = False
         self.flash_rect: tuple[int, int, int, int] | None = None
         self.flash_until = 0.0
@@ -1146,7 +1151,13 @@ class GazeOverlay(QWidget):
         painter = QPainter(self)
         painter.drawImage(0, 0, self.annotation_canvas)
         if self.temporary_canvas is not None:
+            painter.save()
+            window = self.protected_window
+            if window is not None and window.isVisible():
+                protected = window.frameGeometry().translated(-self.screen_bounds[0], -self.screen_bounds[1])
+                painter.setClipRegion(QRegion(self.rect()).subtracted(QRegion(protected)))
             painter.drawImage(0, 0, self.temporary_canvas)
+            painter.restore()
         if self.gaze_point is not None:
             sx, sy, sw, sh = self.screen_bounds
             gx, gy = self.gaze_point
@@ -1273,6 +1284,7 @@ class OverlayApplication:
             self.submit_typed_message, lambda: dict(self.conversation_metadata_state),
             self.set_agent_enabled, screenshots_enabled=profile.allows_command("screenshot_monitor"),
         )
+        self.overlay.protected_window = self.conversation_window
         self.conversation_window.show()
         self.camera_threads: list[CameraThread] = []
         self.voice_updates = VoiceUpdateBridge(self._apply_voice_update)

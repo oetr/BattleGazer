@@ -38,23 +38,29 @@ print(cv2.countNonZero(np.eye(4, dtype='uint8')), bg.call('desktop_state')['gaze
         self.assertTrue(result["ok"], result)
         self.assertEqual(result["output"], "4 None\n")
 
-    def test_cancellation_of_noncooperative_script(self):
-        ready = Event()
-        job = SandboxJob("import battlegazer as bg\nbg.call('ready')\nwhile True: pass")
-        result = {}
-        def dispatch(name, args):
-            ready.set()
-            return {"ok": True}
-        thread = Thread(target=lambda: result.update(job.run(dispatch)))
-        thread.start()
-        try:
-            self.assertTrue(ready.wait(3), result)
-            time.sleep(0.05)
-        finally:
-            job.cancelled.set()
-            thread.join(1)
-        self.assertFalse(thread.is_alive())
-        self.assertTrue(result["cancelled"])
+    def test_cancellation_of_busy_script_and_blocked_frame_write(self):
+        for read_reply in (True, False):
+            with self.subTest(read_reply=read_reply):
+                ready = Event()
+                request = ("import battlegazer as bg; bg.call('ready')" if read_reply else
+                           '''import os; os.write(0, b'{"name":"frame","arguments":{}}\\n')''')
+                job = SandboxJob(request + "\nwhile True: pass")
+                result = {}
+
+                def dispatch(name, args):
+                    ready.set()
+                    return {"ok": True, "pixels": b"" if read_reply else bytes(4 * 1024**2)}
+
+                thread = Thread(target=lambda: result.update(job.run(dispatch)))
+                thread.start()
+                try:
+                    self.assertTrue(ready.wait(3), result)
+                    time.sleep(0.05)
+                finally:
+                    job.cancelled.set()
+                    thread.join(1)
+                self.assertFalse(thread.is_alive())
+                self.assertTrue(result["cancelled"])
 
     def test_error_output_deadline_and_protocol_bounds(self):
         for source, field, reason in (

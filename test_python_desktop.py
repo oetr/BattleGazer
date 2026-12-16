@@ -17,7 +17,7 @@ from PySide6.QtGui import QColor, QImage
 from PySide6.QtWidgets import QApplication
 
 from desktop_control import ToolProfile
-from gaze_overlay import DesktopController, DesktopControlBridge, DesktopSocketServer, OverlayApplication
+from gaze_overlay import DesktopController, DesktopControlBridge, DesktopSocketServer, GazeOverlay, OverlayApplication
 
 
 class PythonDesktopTests(unittest.TestCase):
@@ -60,6 +60,7 @@ class PythonDesktopTests(unittest.TestCase):
         desktop.application = Mock()
         desktop.application.screens.return_value = [Mock(geometry=lambda: QRect(*desktop.geometry))]
         desktop.conversation_window = Mock()
+        desktop.conversation_window.isVisible.return_value = False
         desktop.conversation_window.clown_vision_enabled.return_value = False
         canvas = QImage(640, 480, QImage.Format.Format_ARGB32_Premultiplied)
         canvas.fill(Qt.GlobalColor.transparent)
@@ -74,6 +75,27 @@ class PythonDesktopTests(unittest.TestCase):
         desktop._encode_pixmap = Mock(side_effect=AssertionError("unexpected PNG"))
         self.bridge.controller = DesktopController(desktop)
         return desktop
+
+    def test_scripts_cannot_obscure_stop_or_pull_the_pointer_off_it(self):
+        from PySide6.QtCore import QPoint
+        desktop = self.frame_desktop()
+        desktop.move_pointer = Mock(return_value={})
+        window = desktop.conversation_window
+        window.isVisible.return_value = True
+        window.frameGeometry.return_value = QRect(5, 5, 50, 50)
+        overlay = GazeOverlay(self.app.primaryScreen(), (0, 0, 100, 100))
+        self.addCleanup(overlay.close)
+        overlay.protected_window = window
+        overlay.temporary_canvas = overlay.annotation_canvas.copy()
+        overlay.temporary_canvas.fill(QColor("red"))
+        rendered = overlay.grab().toImage()
+        self.assertEqual(rendered.pixelColor(70, 70), QColor("red"))
+        self.assertEqual(rendered.pixelColor(10, 10).alpha(), 0)
+        with patch("gaze_overlay.QCursor.pos", return_value=QPoint(10, 10)):
+            result = self.bridge.controller.dispatch({"command": "move", "monitor": 0, "x": 70, "y": 70},
+                                                     sandbox=True)
+        self.assertIn("Protected", result["error"])
+        desktop.move_pointer.assert_not_called()
 
     @unittest.skipUnless(Path("/usr/bin/bwrap").exists(), "needs Bubblewrap")
     def test_binary_frames_retain_crop_metadata_and_use_job_local_clicks(self):
