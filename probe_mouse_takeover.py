@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import os
-import struct
 import sys
 
 from PySide6.QtCore import QRect, QSocketNotifier, Qt, QTimer
@@ -12,45 +11,12 @@ from PySide6.QtGui import QColor, QCursor, QPainter
 from PySide6.QtWidgets import QApplication, QWidget
 from Xlib import X, error
 from Xlib.display import Display
-from Xlib.ext import ge, xinput as xi, xtest
+from Xlib.ext import xinput as xi
+
+from mouse_buttons import pointer_sources, raw_button
 
 
 HOLD_MS = 5000
-
-
-def pointer_sources(display):
-    if not all(display.has_extension(name) for name in (xi.extname, ge.extname, xtest.extname)):
-        raise RuntimeError("XInput, Generic Events and XTEST are required")
-    # python-xlib's xinput_query_version() requests 2.0, without raw source IDs.
-    opcode = display.display.get_extension_major(xi.extname)
-    version = xi.XIQueryVersion(display=display.display, opcode=opcode, major_version=2, minor_version=1)
-    if (version.major_version, version.minor_version) < (2, 1):
-        raise RuntimeError("XInput 2.1 or later is required for raw events during grabs")
-    if display.get_pointer_mapping()[0] != 1:
-        raise RuntimeError("This left-button experiment needs standard button 1 mapping")
-
-    devices = display.xinput_query_device(xi.AllDevices).devices
-    masters = [d.deviceid for d in devices if d.enabled and d.use == xi.MasterPointer]
-    if len(masters) != 1:
-        raise RuntimeError("This experiment expects one shared X11 pointer")
-    sources = {
-        d.deviceid: "XTEST" if "XTEST" in d.name.upper() else "other"
-        for d in devices if d.enabled and d.use == xi.SlavePointer and d.attachment == masters[0]
-    }
-    if set(sources.values()) != {"XTEST", "other"}:
-        raise RuntimeError("Need both an XTEST and a non-XTEST pointer")
-    return opcode, masters[0], sources
-
-
-def raw_left(event, opcode, master):
-    if (event.type != ge.GenericEventCode or event.send_event or event.extension != opcode
-            or event.evtype not in (xi.RawButtonPress, xi.RawButtonRelease)):
-        return None
-    # GenericEvent.data starts at byte 10 of xXIRawEvent, before deviceid.
-    device, stamp, button, source = struct.unpack_from("=HIIH10x", event.data)
-    if device == master and button == 1:
-        return source, stamp, event.evtype == xi.RawButtonPress
-    return None
 
 
 def verdict(raw, qt, moved):
@@ -163,10 +129,10 @@ class Probe(QWidget):
     def drain(self):
         try:
             while self.display is not None and self.display.pending_events():
-                button = raw_left(self.display.next_event(), self.opcode, self.master)
-                if button is None:
+                button = raw_button(self.display.next_event(), self.opcode, self.master)
+                if button is None or button[0] != 1:
                     continue
-                source, stamp, down = button
+                _, source, stamp, down = button
                 kind = self.sources.get(source, "unknown")
                 edge = f"{kind} {'down' if down else 'up'}"
                 self.raw.append((edge, source, stamp))
