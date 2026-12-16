@@ -61,6 +61,8 @@ class KeyboardHoldTests(unittest.TestCase):
         self.display.close.assert_called_once()
 
     def test_stop_focus_loss_and_typing_end_holds(self):
+        from PySide6.QtTest import QTest
+
         for reason in ("stop", "focus", "type"):
             with self.subTest(reason=reason):
                 self.focus.return_value = 0x200
@@ -68,7 +70,11 @@ class KeyboardHoldTests(unittest.TestCase):
                 self.desktop.press_keys(["up", "left"], 1, "hold")
                 if reason == "focus":
                     self.focus.return_value = 0x300
-                    self.desktop.key_hold.tick()
+                    for _ in range(20):
+                        self.desktop.press_keys(["right"], action="release")
+                        QTest.qWait(10)
+                        if self.keyboard.release.called:
+                            break
                 elif reason == "type":
                     self.desktop.type_text("hello")
                 else:

@@ -728,7 +728,10 @@ class KeyHolds:
                     cleanup.callback(self.keyboard.release, key)
             if self.deadlines:
                 remaining = min(self.deadlines.values()) - now
-                self.timer.start(max(1, min(50, round(remaining * 1000))))
+                delay = max(1, min(50, round(remaining * 1000)))
+                # Frequent release requests must not postpone the pending focus check.
+                if not self.timer.isActive() or self.timer.remainingTime() > delay:
+                    self.timer.start(delay)
             else:
                 self.timer.stop()
                 if self.display is not None:
