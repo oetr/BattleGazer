@@ -196,7 +196,7 @@ def main() -> None:
     scroll.add_argument("--duration", type=float, default=0.35,
                         help="animation length in seconds; 0 disables animation")
     keys = add_command("keys")
-    keys.add_argument("keys", nargs="+", help="modifiers followed by the key to press")
+    keys.add_argument("keys", nargs="+", help="keys to press together, e.g. up left or ctrl c")
     keys.add_argument("--duration", type=float, default=0, help="hold time in seconds (0-1)")
     text = add_command("type")
     text.add_argument("text")

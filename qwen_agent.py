@@ -306,7 +306,7 @@ ACTION_TOOLS = [
         "dx": {"type": "integer", "minimum": -2400, "maximum": 2400},
         "dy": {"type": "integer", "minimum": -2400, "maximum": 2400},
         "duration": {"type": "number", "minimum": 0, "maximum": 10}}),
-    tool("press_keys", "Press named keys or modifiers, e.g. [down], [ctrl, c], [shift, tab]. "
+    tool("press_keys", "Press keys together, e.g. [up, left], [w, a], [ctrl, c], [shift, tab]. "
          "Optional duration holds the combination for up to 1 second; default 0 releases immediately.", {
         "keys": {"type": "array", "items": {"type": "string"}, "minItems": 1},
         "duration": {"type": "number", "minimum": 0, "maximum": 1}}, ["keys"]),

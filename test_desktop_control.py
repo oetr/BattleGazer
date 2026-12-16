@@ -605,15 +605,18 @@ class DesktopControlTests(unittest.TestCase):
                          {"ok": True, "mouse": {"monitor": 0, "x": 5, "y": 6}})
 
     def test_input_mappings_and_hold_lifecycle(self) -> None:
+        from enum import Enum
         from PySide6.QtTest import QTest
         from PySide6.QtWidgets import QApplication
         from Xlib.keysymdef.xkb import XK_dead_circumflex
 
         app = QApplication.instance() or QApplication([])
 
-        class FakeKey:
+        class FakeKey(Enum):
             ctrl = object()
             down = object()
+            up = object()
+            left = object()
 
         class FakeButton:
             left, right, middle = object(), object(), object()
@@ -648,8 +651,19 @@ class DesktopControlTests(unittest.TestCase):
                 desktop.click(button, count)
             desktop.press_keys(["ctrl", "down"])
             self.assertFalse(keyboard.held)
+            keyboard.calls.clear()
+            desktop.press_keys(["control", "ctrl", "w", "a"])
+            self.assertEqual(keyboard.calls, [
+                ("press", FakeKey.ctrl), ("press", "w"), ("press", "a"),
+                ("release", "a"), ("release", "w"), ("release", FakeKey.ctrl)])
+            keyboard.calls.clear()
+            with self.assertRaisesRegex(ValueError, "Unknown key"):
+                desktop.press_keys(["up", "not_a_key", "left"])
+            self.assertFalse(keyboard.calls)
             controller = DesktopController(desktop)
             requests = [
+                ({"command": "keys", "keys": ["up", "left"]}, keyboard,
+                 {FakeKey.up, FakeKey.left}, desktop.key_hold),
                 ({"command": "keys", "keys": ["ctrl", "down"]}, keyboard,
                  {FakeKey.ctrl, FakeKey.down}, desktop.key_hold),
                 ({"command": "keys", "keys": ["a"]}, keyboard, {"a"}, desktop.key_hold),

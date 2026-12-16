@@ -63,13 +63,7 @@ _CANDY_GRAYS = np.vstack((
 _CANDY_PRIMARIES = np.array([(0, 232, 255), (255, 91, 0), (105, 255, 0)], dtype=np.float32)
 
 MOUSE_BUTTONS = ("left", "middle", "right")
-MODIFIER_KEYS = {"ctrl": "ctrl", "control": "ctrl", "alt": "alt", "shift": "shift", "super": "cmd", "cmd": "cmd"}
-SPECIAL_KEYS = {
-    "up": "up", "down": "down", "left": "left", "right": "right",
-    "enter": "enter", "escape": "esc", "tab": "tab", "space": "space",
-    "backspace": "backspace", "delete": "delete", "home": "home", "end": "end",
-    "page_up": "page_up", "page_down": "page_down",
-}
+KEY_ALIASES = {"control": "ctrl", "super": "cmd", "escape": "esc"}
 MAX_CONTROL_LINE = 32 * 1024 * 1024
 INPUT_COMMANDS = {"move", "move_delta", "move_mouse_relative", "click", "scroll", "keys", "type"}
 DEFAULT_CHECKPOINT = Path.home() / ".config" / "battlegazer" / "gaze-cnn.pt"
@@ -676,6 +670,24 @@ class VoiceUpdateBridge(QObject):
     @Slot(object)
     def dispatch(self, update: object) -> None:
         self.callback(update)
+
+
+def resolve_key(name: str) -> object:
+    from pynput.keyboard import Key, KeyCode
+
+    lower = name.lower()
+    key = Key.__members__.get(KEY_ALIASES.get(lower, lower))
+    if key is not None:
+        return key
+    if len(lower) == 1:
+        return lower
+    from Xlib import XK
+
+    XK.load_keysym_group("xkb")
+    keysym = XK.string_to_keysym(name)
+    if not keysym:
+        raise ValueError(f"Unknown key: {name}")
+    return KeyCode.from_vk(keysym)
 
 
 class TimedPress:
@@ -1688,29 +1700,9 @@ class OverlayApplication:
             raise ValueError("keys must be a non-empty list of key names")
         duration = self._hold_duration(duration)
         self.assert_focused_window_allowed()
-        from pynput.keyboard import Controller, Key
-        modifiers = []
-        for name in keys[:-1]:
-            canonical = MODIFIER_KEYS.get(name.lower())
-            if canonical is None:
-                raise ValueError(f"Unknown modifier: {name}")
-            modifiers.append(getattr(Key, canonical))
-        final_name = keys[-1].lower()
-        key_name = SPECIAL_KEYS.get(final_name, final_name)
-        final_key = getattr(Key, key_name, None)
-        if final_key is None:
-            if len(final_name) == 1:
-                final_key = final_name
-            else:
-                from Xlib import XK
-                from pynput.keyboard import KeyCode
-
-                XK.load_keysym_group("xkb")
-                keysym = XK.string_to_keysym(keys[-1])
-                if not keysym:
-                    raise ValueError(f"Unknown key: {keys[-1]}")
-                final_key = KeyCode.from_vk(keysym)
-        self.key_hold.start(Controller(), [*modifiers, final_key], duration)
+        from pynput.keyboard import Controller
+        chord = list(dict.fromkeys(resolve_key(name) for name in keys))
+        self.key_hold.start(Controller(), chord, duration)
         return {"keys": [key.lower() for key in keys], "duration": duration}
 
     def type_text(self, text: object) -> dict[str, object]:
