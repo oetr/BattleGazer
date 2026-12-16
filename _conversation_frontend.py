@@ -225,6 +225,7 @@ SCRIPT = r'''
       ["path", { d: "M10 21h4m-2-2v2m0-13v5m0 3h.01" }]],
     move_pointer: [["path", { d: "M4 2 18 13l-6 1-3 7L4 2Z" }]],
     move_pointer_delta: [["path", { d: "M4 2 18 13l-6 1-3 7L4 2Z" }]],
+    move_mouse_relative: [["path", { d: "M3 12h18M12 3v18M6 9l-3 3 3 3m12-6 3 3-3 3M9 6l3-3 3 3m-6 12 3 3 3-3" }]],
     click: [["path", { d: "M4 2 18 13l-6 1-3 7L4 2Z" }],
       ["path", { d: "M17 3v4m-2-2h4m1 7v4m-2-2h4" }]],
     click_in_screenshot: [["path", { d: "M4 2 18 13l-6 1-3 7L4 2Z" }],

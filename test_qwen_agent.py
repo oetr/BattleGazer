@@ -63,6 +63,7 @@ class QwenAgentTests(unittest.TestCase):
                     self.assertIn(qwen_agent.MODEL_PROFILES[profile].reconsideration, messages[-1]["content"])
                     return {"tool_calls": [
                         call("click", {"button": "left"}), call("screenshot_monitor", {"monitor": 0}),
+                        call("move_mouse_relative", {"dx": 0, "dy": -5}),
                         call("run_tools", {"mode": "sequential", "calls": [
                             {"name": "clear_overlays", "arguments": {}}, {"name": "click", "arguments": {}}]}),
                         call("stop_all_tools", {}), call("resume_tools", {}),
@@ -290,6 +291,7 @@ class QwenAgentTests(unittest.TestCase):
     def test_coordinate_tool_and_screenshot_schemas_require_monitor_fields(self) -> None:
         schemas = {item["function"]["name"]: item["function"]["parameters"] for item in qwen_agent.ACTION_TOOLS}
         self.assertEqual(schemas["move_pointer"]["required"], ["monitor", "x", "y"])
+        self.assertEqual(schemas["move_mouse_relative"]["required"], ["dx", "dy"])
         self.assertEqual(schemas["draw_overlay"]["required"], ["monitor", "elements"])
         self.assertIn("monitor", schemas["screenshot_monitor"]["properties"])
         self.assertNotIn("move_pointer_relative", schemas)
@@ -479,6 +481,8 @@ class QwenAgentTests(unittest.TestCase):
     def test_parallel_tools_overlap_but_input_actions_remain_serial(self) -> None:
         for actions, expected in (
                 ([("desktop_state", {}), ("clear_overlays", {})], ["start", "start", "end", "end"]),
+                ([("move_mouse_relative", {"dx": -5, "dy": 0}), ("click", {"button": "right"})],
+                 ["start", "end", "start", "end"]),
                 ([("press_keys", {"keys": ["t"]}), ("type_text", {"text": "hello"})],
                  ["start", "end", "start", "end"])):
             with self.subTest(actions=actions):
@@ -916,6 +920,25 @@ class QwenAgentTests(unittest.TestCase):
             "Tool screenshot_gaze: OK — screenshot desktop — gaze; monitor 1, region {'x': 0, 'y': 0, 'width': 10, 'height': 10}; gaze at monitor 0 (10, 20), pointer at monitor 1 (30, 40)",
             "Tool screenshot_monitor: OK — screenshot combined — monitor 2, region {'x': 500, 'y': 300, 'width': 600, 'height': 450}; gaze at monitor 0 (10, 20), pointer at monitor 1 (30, 40)",
         ])
+
+    def test_native_motion_routes_counts_and_reports_device_errors_without_a_pointer_target(self) -> None:
+        sent = []
+        def send(request):
+            sent.append(request)
+            return {"ok": False, "error": "Native relative motion unavailable"}
+
+        for args in ({"dx": 0, "dy": -5}, {"dx": -10, "dy": 0, "duration": 0.25}):
+            result = qwen_agent.call_desktop("move_mouse_relative", args, send)
+            self.assertEqual(qwen_agent.tool_details("move_mouse_relative", args, result), result["error"])
+        self.assertEqual(sent, [
+            {"command": "move_mouse_relative", "dx": 0, "dy": -5, "duration": 0},
+            {"command": "move_mouse_relative", "dx": -10, "dy": 0, "duration": 0.25},
+        ])
+        self.assertEqual(qwen_agent.tool_details("move_mouse_relative", args, {"ok": True}),
+                         "(-10, 0) counts over 0.25s")
+        self.assertEqual(qwen_agent.tool_details("move_pointer_delta", {"dx": 0, "dy": -5},
+                                                {"mouse": {"monitor": 0, "x": 976, "y": 522}}),
+                         "by (0, -5), now at monitor 0 (976, 522)")
 
     def test_monitor_tool_command_boundary_and_descriptions(self) -> None:
         sent = []

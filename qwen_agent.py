@@ -197,6 +197,9 @@ DESKTOP_INSTRUCTIONS = (
     "to correct mistakes, or clear everything. "
     "move_pointer and draw_overlay use monitor-relative coordinates; every monitor starts at (0, 0). "
     "Use move_pointer for positions in a full-monitor view or otherwise known in monitor coordinates. "
+    "For camera control when a game captures the mouse, use move_mouse_relative, never desktop pointer "
+    "positioning. Start with small counts and verify the view. For menus and inventory use ordinary "
+    "pointer and screenshot tools instead. "
     "Use click_in_screenshot for positions identified within any screenshot, especially crops; provide its "
     "capture_id and image pixel coordinates without manually adding the region origin. Screenshots describe "
     "their capture-time appearance, not guaranteed current GUI state; inspect again if the interface may have changed. "
@@ -227,8 +230,8 @@ VOICE_INSTRUCTIONS = (
 )
 SYSTEM_PROMPT = DESKTOP_INSTRUCTIONS + "\n\n" + VOICE_INSTRUCTIONS
 MAX_TOOL_CALLS = 10000
-INPUT_TOOLS = {"move_pointer", "move_pointer_delta", "click", "click_in_screenshot",
-               "scroll", "press_keys", "type_text"}
+INPUT_TOOLS = {"move_pointer", "move_pointer_delta", "move_mouse_relative", "click",
+               "click_in_screenshot", "scroll", "press_keys", "type_text"}
 MAX_SCREENSHOT_CAPTURES = 10
 _screenshot_captures: dict[int, dict[str, object]] = {}
 _next_capture_id = 1
@@ -281,8 +284,15 @@ ACTION_TOOLS = [
         "button": {"type": "string", "enum": ["left", "right", "middle"]},
         "duration": {"type": "number", "minimum": 0, "maximum": 1}},
         ["capture_id", "x", "y", "button"]),
-    tool("move_pointer_delta", "Move by a displacement from the current pointer position. The returned pointer position is monitor-relative.", {
+    tool("move_pointer_delta", "Offset the desktop pointer by pixels, not game camera input. The returned pointer position is monitor-relative.", {
         "dx": {"type": "number"}, "dy": {"type": "number"}}, ["dx", "dy"]),
+    tool("move_mouse_relative", "Send native mouse motion for a focused game with mouse capture. "
+         "Use signed counts, not pixels or degrees: positive dx is right, positive dy is down. "
+         "At least one axis must be nonzero. Optional duration spreads the total over seconds; "
+         "0 (default) sends one packet. Stops if focus changes. No desktop positioning fallback.", {
+        "dx": {"type": "integer", "minimum": -2400, "maximum": 2400},
+        "dy": {"type": "integer", "minimum": -2400, "maximum": 2400},
+        "duration": {"type": "number", "minimum": 0, "maximum": 10}}, ["dx", "dy"]),
     tool("click", "Click at the pointer. The returned pointer position is monitor-relative. left, right, or middle; count=2 double-clicks. "
          "Optional duration holds the button for up to 1 second and requires count=1; default 0 releases immediately.", {
         "button": {"type": "string", "enum": ["left", "right", "middle"]},
@@ -367,7 +377,7 @@ TOOLS = [
             for name, function in ACTION_FUNCTIONS.items()
         ]}},
     }, ["mode", "calls"]),
-    tool("stop_all_tools", "Cancel all queued calls and stop active typing, scrolling, and key or mouse button holds. "
+    tool("stop_all_tools", "Cancel all queued calls and stop typing, scrolling, mouse motion, and key or button holds. "
          "Use immediately when the user asks to stop, including while tools or batches are running. "
          "This also cancels remaining calls in this response. Already-sent input cannot be undone; "
          "atomic operations may finish. New work requires a subsequent response."),
@@ -435,6 +445,8 @@ def call_desktop(name: str, arguments: dict[str, object],
             key: arguments.get(key) for key in ("x", "y", "width", "height")}),
         "move_pointer": ("move", {key: arguments.get(key) for key in ("monitor", "x", "y")}),
         "move_pointer_delta": ("move_delta", {key: arguments.get(key) for key in ("dx", "dy")}),
+        "move_mouse_relative": ("move_mouse_relative", {"dx": arguments.get("dx"), "dy": arguments.get("dy"),
+                                                        "duration": arguments.get("duration", 0)}),
         "click": ("click", {"button": arguments.get("button"), "count": arguments.get("count", 1),
                             "duration": arguments.get("duration", 0)}),
         "scroll": ("scroll", {"dx": arguments.get("dx", 0), "dy": arguments.get("dy", 0),
@@ -1194,9 +1206,13 @@ def tool_details(name: str, arguments: dict[str, object], result: dict[str, obje
         if isinstance(position, dict):
             return f"monitor {position.get('monitor')} at ({position.get('x')}, {position.get('y')})"
         return "pointer position unavailable"
-    if name == "move_pointer_delta":
+    if name in ("move_pointer_delta", "move_mouse_relative"):
+        delta = f"({arguments.get('dx')}, {arguments.get('dy')})"
+        if name == "move_mouse_relative":
+            if result.get("error"):
+                return str(result["error"])
+            return f"{delta} counts" + (f" over {duration}s" if duration else "")
         target = point(result.get("mouse"))
-        delta = point([arguments.get("dx"), arguments.get("dy")])
         return f"by {delta}" + (f", now at {target}" if target else "")
     if name == "scroll":
         duration = arguments.get("duration", 0.35)
@@ -1644,6 +1660,7 @@ def run_turn(messages: list[dict[str, object]],
             result = desktop(name, arguments)
             if cancelled.is_set():
                 return {**result, "ok": False, "cancelled": True}
+            # Native motion and typing already wait for completion on the desktop bridge.
             duration = 0
             if name in ("scroll", "press_keys", "click", "click_in_screenshot"):
                 duration = arguments.get("duration", 0.35 if name == "scroll" else 0)
@@ -1866,6 +1883,8 @@ def short_action(name: str, arguments: dict[str, object]) -> str:
         return f"move monitor {arguments.get('monitor')} {arguments.get('x')} {arguments.get('y')}"
     if name == "move_pointer_delta":
         return f"move delta {arguments.get('dx')} {arguments.get('dy')}"
+    if name == "move_mouse_relative":
+        return f"relative mouse {tool_details(name, arguments, {})}"
     if name == "press_keys":
         keys = arguments.get("keys", [])
         keys = "+".join(map(str, keys)) if isinstance(keys, list) else str(keys)

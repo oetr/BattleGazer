@@ -93,6 +93,11 @@ def main() -> None:
     relative = add_command("move-delta")
     relative.add_argument("dx", type=float)
     relative.add_argument("dy", type=float)
+    motion = add_command("move-mouse-relative")
+    motion.description = "Send native mouse counts to a captured game view, not desktop coordinates."
+    motion.add_argument("dx", type=int, help="horizontal counts (-2400..2400); positive is right")
+    motion.add_argument("dy", type=int, help="vertical counts (-2400..2400); positive is down")
+    motion.add_argument("--duration", type=float, default=0, help="seconds (0-10); default 0 sends one packet")
     click = add_command("click")
     click.add_argument("button", choices=("left", "middle", "right"))
     click.add_argument("--count", type=int, default=1, choices=(1, 2, 3))
@@ -137,7 +142,7 @@ def main() -> None:
         request.update(dx=args.dx, dy=args.dy)
     elif args.command == "click":
         request.update(button=args.button, count=args.count, duration=args.duration)
-    elif args.command == "scroll":
+    elif args.command in ("scroll", "move-mouse-relative"):
         request.update(dx=args.dx, dy=args.dy, duration=args.duration)
     elif args.command == "keys":
         request.update(keys=args.keys, duration=args.duration)
