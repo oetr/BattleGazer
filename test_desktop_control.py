@@ -217,6 +217,36 @@ class RelativeMotionTests(unittest.TestCase):
                              [call(X.ButtonPress, 2), call(X.ButtonRelease, 2)])
         self.output.move_relative.assert_not_called()
 
+    def test_failed_release_cancels_motion_and_remains_owned_until_stop_succeeds(self):
+        from test_mouse_buttons import fake_pointer
+        display, _ = fake_pointer(self)
+        turn = time.monotonic_ns()
+        self.assertTrue(self.request("mouse_down", button="left", mouse_turn=turn)["response"]["ok"])
+        pending = self.request(dx=100, dy=0, duration=1, mouse_turn=turn)
+        display.xtest_fake_input.side_effect = RuntimeError("not submitted")
+        up = self.request("mouse_up", button="left", mouse_turn=turn)["response"]
+        self.assertIn("not submitted", up["error"])
+        self.assertTrue(pending["response"]["cancelled"])
+        self.assertIn("pending", self.request(dx=10, dy=0)["response"]["error"])
+        for command in ("finish_mouse_turn", "stop_all_tools"):
+            result = self.request(command, mouse_turn=turn)["response"]
+            self.assertFalse(result["ok"])
+            self.assertIn("pending", result["error"])
+            self.assertEqual(self.bridge.buttons.held, {"left": turn})
+        display.xtest_fake_input.side_effect = None
+        self.assertTrue(self.request("stop_all_tools")["response"]["ok"])
+        self.assertFalse(self.bridge.buttons.held)
+        self.output.move_relative.assert_not_called()
+
+    def test_disable_retries_release_without_waiting_for_the_event_loop(self):
+        from test_mouse_buttons import fake_pointer
+        display, _ = fake_pointer(self)
+        self.assertTrue(self.request("mouse_down", button="left")["response"]["ok"])
+        display.xtest_fake_input.side_effect = [RuntimeError("not submitted"), None]
+        self.bridge.set_enabled(False)
+        self.assertFalse(self.bridge.buttons.held)
+        self.assertEqual(display.xtest_fake_input.call_count, 3)
+
     def test_already_pressed_button_prevents_queued_drag_and_screenshot_click_move(self):
         from Xlib import X
         from test_mouse_buttons import fake_pointer

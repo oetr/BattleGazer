@@ -468,12 +468,13 @@ class DesktopControlBridge(QObject):
         self.mouse_cutoff = 0
         self.request.connect(self.execute, Qt.ConnectionType.QueuedConnection)
 
-    def stop_tools(self) -> None:
+    def stop_tools(self) -> bool:
         self.cancelled.set()
-        self.buttons.stop()
+        released = self.buttons.stop()
         if self.python_job is not None:
             self.finish_python(self.python_job, {"ok": False, "cancelled": True})
         self.stop_inputs()
+        return released
 
     def interrupt_drag(self) -> None:
         # Both local processes use the same monotonic clock. Even a model reply
@@ -549,8 +550,9 @@ class DesktopControlBridge(QObject):
             self.generation = uuid.uuid4().hex
             if enabled:
                 self.cancelled = Event()
-            else:
-                self.stop_tools()
+            elif not self.stop_tools():
+                # Shutdown may not run the Qt retry timer again.
+                self.buttons.stop()
 
     @staticmethod
     def finish(envelope: dict[str, object], response: dict[str, object]) -> None:
@@ -661,7 +663,8 @@ class DesktopControlBridge(QObject):
                   and envelope["cancelled"].is_set()):
                 response = {"ok": False, "cancelled": True}
             elif command == "stop_all_tools":
-                self.stop_tools()
+                if not self.stop_tools():
+                    raise RuntimeError("Mouse release pending")
                 response = {"ok": True}
             elif command == "resume_tools":
                 with self.lock:
@@ -673,11 +676,16 @@ class DesktopControlBridge(QObject):
                 if turn is None:
                     raise ValueError("Missing mouse turn")
                 self.mouse_cutoff = max(self.mouse_cutoff, turn)
-                self.buttons.stop(turn)
+                if self.motion is not None and self.motion["request"].get("mouse_turn") == turn:
+                    self.finish_motion({"ok": False, "cancelled": True})
+                if not self.buttons.stop(turn):
+                    raise RuntimeError("Mouse release pending")
                 response = {"ok": True}
             elif (command in POINTER_COMMANDS or command == "run_python" and self.python_mode == "control") and (
                     turn or posted) <= self.mouse_cutoff:
                 response = {"ok": False, "cancelled": True, "error": "Mouse control interrupted for this turn"}
+            elif command in POINTER_COMMANDS and self.buttons.retrying:
+                response = {"ok": False, "error": "Mouse release pending"}
             elif command == "run_python":
                 self.start_python(envelope)
                 return

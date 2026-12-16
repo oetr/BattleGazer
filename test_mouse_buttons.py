@@ -87,6 +87,52 @@ class MouseHoldsTests(unittest.TestCase):
         self.display.close.assert_called_once()
         self.assertFalse(self.holds.held)
 
+    def test_lost_acknowledgment_does_not_repeat_an_applied_release(self):
+        self.holds.down("right", 1, self.check)
+        self.display.sync.side_effect = RuntimeError("lost acknowledgment")
+        with self.assertRaisesRegex(RuntimeError, "lost acknowledgment"):
+            self.holds.up("right", 1)
+        self.assertEqual(self.holds.held, {"right": 1})
+        self.assertFalse(self.holds.up("right", 2))
+        self.display.sync.side_effect = None
+        self.display.xinput_query_device.return_value.devices = [
+            SimpleNamespace(deviceid=11, classes=[SimpleNamespace(type=xi.ButtonClass, state=[1, 0, 0])]),
+            SimpleNamespace(deviceid=19, classes=[SimpleNamespace(type=xi.ButtonClass, state=[0, 0, 1])]),
+        ]
+        self.assertTrue(self.holds.stop(1))
+        self.assertFalse(self.holds.held)
+        self.assertEqual(self.send.call_args_list, [call(X.ButtonPress, 3), call(X.ButtonRelease, 3)])
+        self.display.close.assert_called_once()
+
+    def test_failed_takeover_release_retries_without_another_interruption(self):
+        from PySide6.QtTest import QTest
+        self.holds.down("middle", 1, self.check)
+        self.display.xinput_query_device.return_value.devices = [
+            SimpleNamespace(deviceid=11, classes=[SimpleNamespace(type=xi.ButtonClass, state=[0, 1, 0])])]
+        self.send.side_effect = [RuntimeError("not submitted"), None]
+        self.events.append(raw_event(2))
+        with patch("mouse_buttons.RELEASE_RETRY_MS", 10):
+            self.holds.drain()
+            self.assertEqual(self.holds.held, {"middle": 1})
+            QTest.qWait(60)
+        self.interrupted.assert_called_once_with()
+        self.assertFalse(self.holds.held)
+        self.assertEqual(self.send.call_args_list, [call(X.ButtonPress, 2), call(X.ButtonRelease, 2),
+                                                    call(X.ButtonRelease, 2)])
+
+    def test_broken_monitor_and_failed_cleanup_can_recover_without_recursion(self):
+        self.holds.down("left", 1, self.check)
+        self.display.pending_events.side_effect = RuntimeError("listener closed")
+        self.send.side_effect = RuntimeError("release failed")
+        self.holds.drain()
+        self.interrupted.assert_called_once_with()
+        self.assertEqual(self.holds.held, {"left": 1})
+        self.assertTrue(self.holds.timers["left"].isActive())
+        self.send.side_effect = None
+        self.assertTrue(self.holds.stop())
+        self.assertFalse(self.holds.held)
+        self.assertIsNone(self.holds.display)
+
     def test_fallback_timer_ends_only_its_own_hold(self):
         from PySide6.QtTest import QTest
         with patch("mouse_buttons.HOLD_TIMEOUT_MS", 10):
