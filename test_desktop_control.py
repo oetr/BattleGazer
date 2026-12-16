@@ -319,8 +319,7 @@ class DesktopControlTests(unittest.TestCase):
         desktop = object.__new__(OverlayApplication)
         desktop.conversation_window = Window()
         desktop.screen_geometries = [(0, 0, 400, 400)]
-        desktop.scroll_output = types.SimpleNamespace(emit=lambda *args: mouse.scroll(*args),
-                                                     high_resolution=False)
+        desktop.mouse_output = types.SimpleNamespace(scroll=mouse.scroll, high_resolution=False)
         desktop.timed_scroller = types.SimpleNamespace(
             start=lambda *args: None, stop=lambda: mouse.calls.append(("stop", ()))
         )
@@ -466,7 +465,7 @@ class DesktopControlTests(unittest.TestCase):
             desktop = object.__new__(OverlayApplication)
             desktop.screen_geometries = [(0, 0, 1920, 1080)]
             desktop.timed_scroller = types.SimpleNamespace(start=lambda dx, dy, duration: mouse.scroll(dx, dy))
-            desktop.scroll_output = types.SimpleNamespace(high_resolution=False)
+            desktop.mouse_output = types.SimpleNamespace(high_resolution=False)
             desktop.key_hold = TimedPress()
             desktop.mouse_hold = TimedPress()
             click_result = desktop.click("left")

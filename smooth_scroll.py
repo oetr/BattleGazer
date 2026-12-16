@@ -7,7 +7,7 @@ from math import trunc
 PIXELS_PER_DETENT = 120
 
 
-class ScrollOutput:
+class MouseOutput:
     def __init__(self, fallback: Callable[[int, int], None]) -> None:
         self._fallback = fallback
         self._device = None
@@ -32,7 +32,24 @@ class ScrollOutput:
     def high_resolution(self) -> bool:
         return self._device is not None
 
-    def emit(self, dx: int, dy: int) -> None:
+    def require_native_motion(self) -> None:
+        if self._device is None:
+            raise RuntimeError("Native relative motion unavailable: check evdev and /dev/uinput access")
+
+    def move_relative(self, dx: int, dy: int) -> None:
+        self.require_native_motion()
+        codes = self._codes
+        try:
+            if dx:
+                self._device.write(codes.EV_REL, codes.REL_X, dx)
+            if dy:
+                self._device.write(codes.EV_REL, codes.REL_Y, dy)
+            self._device.syn()
+        except OSError as exc:
+            self.close()
+            raise RuntimeError(f"Native relative motion failed: {exc}") from exc
+
+    def scroll(self, dx: int, dy: int) -> None:
         if self._device is not None:
             self._total_x += dx
             self._total_y += dy
@@ -54,8 +71,6 @@ class ScrollOutput:
                 return
             except OSError:
                 self.close()
-                self._remainder_x = self._total_x - self._sent_x * PIXELS_PER_DETENT
-                self._remainder_y = self._total_y - self._sent_y * PIXELS_PER_DETENT
                 dx = dy = 0
 
         self._remainder_x += dx
@@ -69,5 +84,9 @@ class ScrollOutput:
 
     def close(self) -> None:
         if self._device is not None:
-            self._device.close()
+            # Either kind of write can force a switch to wheel notches.
+            self._remainder_x = self._total_x - self._sent_x * PIXELS_PER_DETENT
+            self._remainder_y = self._total_y - self._sent_y * PIXELS_PER_DETENT
+            device = self._device
             self._device = self._codes = None
+            device.close()

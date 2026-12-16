@@ -34,7 +34,7 @@ class OverlayStartupTests(unittest.TestCase):
             for name in (
                 "QApplication", "QCursor", "GazeOverlay", "QTimer", "HotkeyBridge",
                 "DesktopControlBridge", "DesktopSocketServer", "VoiceUpdateBridge",
-                "ScrollOutput", "TimedScroller", "load_checkpoint", "discover_cameras",
+                "MouseOutput", "TimedScroller", "load_checkpoint", "discover_cameras",
                 "CameraThread", "predict",
             )
         }

@@ -31,7 +31,7 @@ import tempfile
 from typing import Sequence
 
 from desktop_control import ToolProfile
-from smooth_scroll import ScrollOutput
+from smooth_scroll import MouseOutput
 
 import numpy as np
 from gaze_filter import OneEuroGazeFilter
@@ -1116,7 +1116,7 @@ class OverlayApplication:
         self.control_server.start()
         self.latest: dict[str, tuple[np.ndarray, np.ndarray, float]] = {}
         self.last_pair: tuple[float, float] | None = None
-        self.scroll_output = ScrollOutput(self._emit_wheel_notches)
+        self.mouse_output = MouseOutput(self._emit_wheel_notches)
         self.timed_scroller = TimedScroller(self._emit_scroll)
         self.key_hold = TimedPress()
         self.mouse_hold = TimedPress()
@@ -1463,7 +1463,7 @@ class OverlayApplication:
         except ValueError:
             self.timed_scroller.stop()
             return
-        self.scroll_output.emit(dx, dy)
+        self.mouse_output.scroll(dx, dy)
 
     def scroll(self, dx: object, dy: object, duration: object = 0.35) -> dict[str, object]:
         for value, name in ((dx, "dx"), (dy, "dy")):
@@ -1481,7 +1481,7 @@ class OverlayApplication:
         self.assert_mouse_target_allowed(position.x(), position.y())
         self.timed_scroller.start(dx, dy, float(duration))
         return {"dx": dx, "dy": dy, "duration": duration, "units": "nominal_pixels",
-                "high_resolution": self.scroll_output.high_resolution}
+                "high_resolution": self.mouse_output.high_resolution}
 
     def press_keys(self, keys: object, duration: object = 0) -> dict[str, object]:
         if not isinstance(keys, list) or not keys or any(not isinstance(key, str) for key in keys):
@@ -1849,7 +1849,7 @@ class OverlayApplication:
         self.timed_scroller.timer.stop()
         self.key_hold.stop()
         self.mouse_hold.stop()
-        self.scroll_output.close()
+        self.mouse_output.close()
         self.bridge.stop()
         self.control_server.stop()
         if self.voice is not None:
