@@ -24,7 +24,8 @@ from pathlib import Path
 from typing import Callable
 
 from agent_control import AgentControl, AgentStopped, ModelRequests
-from desktop_control import ToolProfile, send_command, socket_path
+from desktop_control import (INPUT_TOOLS, MAX_SCREENSHOT_CAPTURES, ToolProfile, dispatch_action,
+                             input_delay, record_capture, send_command, socket_path)
 from conversation_window import ConversationHistory
 from voice_input import SpeechEvent
 
@@ -230,9 +231,6 @@ VOICE_INSTRUCTIONS = (
 )
 SYSTEM_PROMPT = DESKTOP_INSTRUCTIONS + "\n\n" + VOICE_INSTRUCTIONS
 MAX_TOOL_CALLS = 10000
-INPUT_TOOLS = {"move_pointer", "move_pointer_delta", "move_mouse_relative", "click",
-               "click_in_screenshot", "scroll", "press_keys", "type_text"}
-MAX_SCREENSHOT_CAPTURES = 10
 _screenshot_captures: dict[int, dict[str, object]] = {}
 _next_capture_id = 1
 SERVER_URL = "http://127.0.0.1:9931/v1/chat/completions"
@@ -387,87 +385,16 @@ TOOLS = [
 
 def register_screenshot(result: dict[str, object]) -> dict[str, object]:
     global _next_capture_id
-    region = result.get("region")
-    monitor = result.get("monitor")
-    width, height = result.get("width"), result.get("height")
-    if (not isinstance(monitor, int) or isinstance(monitor, bool) or monitor < 0
-            or not isinstance(region, dict)
-            or any(not isinstance(region.get(key), int) or isinstance(region.get(key), bool)
-                   for key in ("x", "y"))
-            or not isinstance(width, int) or isinstance(width, bool) or width < 1
-            or not isinstance(height, int) or isinstance(height, bool) or height < 1):
-        return {"ok": False, "error": "Screenshot result is missing valid monitor, region, or dimensions"}
-
-    capture_id = _next_capture_id
-    _next_capture_id += 1
-    _screenshot_captures[capture_id] = {
-        "monitor": monitor,
-        "region": dict(region),
-        "width": width,
-        "height": height,
-    }
-    while len(_screenshot_captures) > MAX_SCREENSHOT_CAPTURES:
-        del _screenshot_captures[next(iter(_screenshot_captures))]
-    return {**result, "capture_id": capture_id}
+    capture = record_capture(result, _screenshot_captures, _next_capture_id)
+    if "capture_id" in capture:
+        _next_capture_id += 1
+    return capture
 
 
 def call_desktop(name: str, arguments: dict[str, object],
                  send: Callable[..., dict[str, object]] = send_command) -> dict[str, object]:
-    if name == "click_in_screenshot":
-        capture_id = arguments.get("capture_id")
-        x, y = arguments.get("x"), arguments.get("y")
-        if not isinstance(capture_id, int) or isinstance(capture_id, bool):
-            return {"ok": False, "error": "capture_id must identify a recent screenshot"}
-        capture = _screenshot_captures.get(capture_id)
-        if capture is None:
-            return {"ok": False, "error": f"Unknown or expired screenshot capture_id: {capture_id}"}
-        if any(not isinstance(value, int) or isinstance(value, bool) for value in (x, y)):
-            return {"ok": False, "error": "x and y must be integer pixel coordinates within the screenshot"}
-        if not (0 <= x < capture["width"] and 0 <= y < capture["height"]):
-            return {"ok": False, "error": "Screenshot coordinates are outside the captured image"}
-        region = capture["region"]
-        movement = call_desktop("move_pointer", {
-            "monitor": capture["monitor"], "x": region["x"] + x, "y": region["y"] + y,
-        }, send)
-        if not movement.get("ok"):
-            return {"ok": False, "error": "Pointer movement failed; click was not sent",
-                    "move_result": movement}
-        return call_desktop("click", {"button": arguments.get("button"), "count": 1,
-                                      "duration": arguments.get("duration", 0)}, send)
-
-    commands = {
-        "stop_all_tools": ("stop_all_tools", {}),
-        "resume_tools": ("resume_tools", {}),
-        "desktop_state": ("state", {}),
-        "mute_microphone": ("mute_microphone", {}),
-        "navigate_conversation": ("navigate_conversation", {"query": arguments.get("query")}),
-        "set_conversation_geometry": ("set_conversation_geometry", {
-            key: arguments.get(key) for key in ("x", "y", "width", "height")}),
-        "move_pointer": ("move", {key: arguments.get(key) for key in ("monitor", "x", "y")}),
-        "move_pointer_delta": ("move_delta", {key: arguments.get(key) for key in ("dx", "dy")}),
-        "move_mouse_relative": ("move_mouse_relative", {"dx": arguments.get("dx"), "dy": arguments.get("dy"),
-                                                        "duration": arguments.get("duration", 0)}),
-        "click": ("click", {"button": arguments.get("button"), "count": arguments.get("count", 1),
-                            "duration": arguments.get("duration", 0)}),
-        "scroll": ("scroll", {"dx": arguments.get("dx", 0), "dy": arguments.get("dy", 0),
-                                "duration": arguments.get("duration", 0.35)}),
-        "press_keys": ("keys", {"keys": arguments.get("keys"), "duration": arguments.get("duration", 0)}),
-        "type_text": ("type", {"text": arguments.get("text")}),
-        "screenshot_gaze": ("screenshot_gaze", {"mode": arguments.get("mode", "desktop")}),
-        "screenshot_pointer": ("screenshot_pointer", {"mode": arguments.get("mode", "desktop")}),
-        "screenshot_monitor": ("screenshot_monitor", {
-            **{key: arguments[key] for key in ("monitor", "x", "y", "width", "height") if key in arguments},
-            "mode": arguments.get("mode", "desktop")
-        }),
-        "draw_overlay": ("draw_overlay", {key: arguments.get(key) for key in ("monitor", "elements")}),
-        "clear_overlays": ("clear_overlays", {}),
-        "set_status": ("status", {key: arguments.get(key, "") for key in ("user", "agent", "action")}),
-    }
-    if name not in commands:
-        return {"ok": False, "error": f"Unknown tool: {name}"}
-    command, fields = commands[name]
     try:
-        return send({"command": command, **fields})
+        return dispatch_action(name, arguments, send, _screenshot_captures)
     except (OSError, RuntimeError, ValueError) as exc:
         return {"ok": False, "error": str(exc)}
 
@@ -1663,12 +1590,8 @@ def run_turn(messages: list[dict[str, object]],
             result = desktop(name, arguments)
             if cancelled.is_set():
                 return {**result, "ok": False, "cancelled": True}
-            # Native motion and typing already wait for completion on the desktop bridge.
-            duration = 0
-            if name in ("scroll", "press_keys", "click", "click_in_screenshot"):
-                duration = arguments.get("duration", 0.35 if name == "scroll" else 0)
-            if (result.get("ok") and isinstance(duration, (int, float))
-                    and not isinstance(duration, bool) and duration > 0 and cancelled.wait(duration)):
+            duration = input_delay(name, arguments)
+            if result.get("ok") and duration and cancelled.wait(duration):
                 return {**result, "ok": False, "cancelled": True}
             return result
         except Exception as exc:
