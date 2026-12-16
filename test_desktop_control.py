@@ -14,11 +14,80 @@ from unittest.mock import Mock, call, patch
 from desktop_control import ToolProfile
 
 from gaze_overlay import (
-    DesktopController, DesktopControlBridge, DesktopSocketServer, OverlayApplication, TimedPress,
+    DesktopController, DesktopControlBridge, DesktopSocketServer, KeyHolds, OverlayApplication, TimedPress,
     clown_vision_image, overlay_local_rect, paint_annotation,
     global_to_monitor_local, monitor_local_to_global, screenshot_crop, screenshot_image,
 )
 from voice_input import SpeechEvent, VoiceInput
+
+
+class KeyboardHoldTests(unittest.TestCase):
+    def setUp(self):
+        from enum import Enum
+        from PySide6.QtWidgets import QApplication
+
+        self.app = QApplication.instance() or QApplication([])
+        self.keyboard = Mock()
+        self.key = Enum("Key", "up left right")
+        module = types.SimpleNamespace(Key=self.key, KeyCode=Mock(), Controller=lambda: self.keyboard)
+        self.enterContext(patch.dict(sys.modules, {"pynput.keyboard": module}))
+        self.clock = self.enterContext(patch("gaze_overlay.time.monotonic", return_value=100.0))
+        self.focus = self.enterContext(patch("gaze_overlay.active_x11_window_id", return_value=0x200))
+        self.display = self.enterContext(patch("Xlib.display.Display")).return_value
+        self.desktop = object.__new__(OverlayApplication)
+        self.desktop.key_hold = KeyHolds(self.desktop.assert_focused_window_allowed)
+        self.desktop.timed_scroller = self.desktop.mouse_hold = Mock()
+        self.bridge = DesktopControlBridge(DesktopController(self.desktop))
+        self.addCleanup(self.bridge.stop_tools)
+
+    def test_continuous_acceleration_during_independent_steering(self):
+        press = self.desktop.press_keys
+        press(["up"], 1, "hold")
+        press(["up", "left"], 0.3)
+        self.clock.return_value = 100.4
+        self.desktop.key_hold.tick()
+        press(["right"], 1, "hold")
+        press(["right"], action="release")
+        self.clock.return_value = 100.8
+        press(["up"], 1, "hold")
+        self.clock.return_value = 101.2
+        self.desktop.key_hold.tick()
+        self.assertEqual(self.keyboard.method_calls, [
+            call.press(self.key.up), call.press(self.key.left), call.release(self.key.left),
+            call.press(self.key.right), call.release(self.key.right)])
+        self.clock.return_value = 101.9
+        self.desktop.key_hold.tick()
+        self.assertEqual(self.keyboard.method_calls[-1], call.release(self.key.up))
+        self.display.close.assert_called_once()
+
+    def test_stop_focus_loss_and_typing_end_holds(self):
+        for reason in ("stop", "focus", "type"):
+            with self.subTest(reason=reason):
+                self.focus.return_value = 0x200
+                self.keyboard.reset_mock()
+                self.desktop.press_keys(["up", "left"], 1, "hold")
+                if reason == "focus":
+                    self.focus.return_value = 0x300
+                    self.desktop.key_hold.tick()
+                elif reason == "type":
+                    self.desktop.type_text("hello")
+                else:
+                    self.bridge.stop_tools()
+                self.desktop.press_keys(["up"], action="release")
+                self.assertEqual(self.keyboard.method_calls, [
+                    call.press(self.key.up), call.press(self.key.left),
+                    call.release(self.key.left), call.release(self.key.up),
+                ] + ([call.type("hello")] if reason == "type" else []))
+
+    def test_invalid_actions_and_partial_press_failure(self):
+        for action, duration in (("hold", 0), ("hold", 2), ("release", 0.1), ("unknown", 0)):
+            with self.assertRaises(ValueError):
+                self.desktop.press_keys(["up"], duration, action)
+        self.assertFalse(self.keyboard.method_calls)
+        self.keyboard.press.side_effect = [None, RuntimeError("Device lost")]
+        with self.assertRaisesRegex(RuntimeError, "Device lost"):
+            self.desktop.press_keys(["up", "left"], 1, "hold")
+        self.assertEqual(self.keyboard.release.call_args_list, [call(self.key.left), call(self.key.up)])
 
 
 class RelativeMotionTests(unittest.TestCase):
@@ -524,6 +593,7 @@ class DesktopControlTests(unittest.TestCase):
         desktop = object.__new__(OverlayApplication)
         desktop.application = app
         desktop.conversation_window = Window()
+        desktop.key_hold = Mock()
         desktop.protected_windows = ()
         keyboard_calls = []
         keyboard_module = types.ModuleType("pynput.keyboard")
@@ -644,7 +714,9 @@ class DesktopControlTests(unittest.TestCase):
             desktop.screen_geometries = [(0, 0, 1920, 1080)]
             desktop.timed_scroller = types.SimpleNamespace(start=lambda dx, dy, duration: mouse.scroll(dx, dy))
             desktop.mouse_output = types.SimpleNamespace(high_resolution=False)
-            desktop.key_hold = TimedPress()
+            self.enterContext(patch("gaze_overlay.active_x11_window_id", return_value=0x200))
+            self.enterContext(patch("Xlib.display.Display"))
+            desktop.key_hold = KeyHolds(desktop.assert_focused_window_allowed)
             desktop.mouse_hold = TimedPress()
             click_result = desktop.click("left")
             for button, count in (("right", 2), ("middle", 3)):
@@ -710,6 +782,7 @@ class DesktopControlTests(unittest.TestCase):
                                        set_agent_status=lambda value: window.status.append(value))
         overlay = object.__new__(OverlayApplication)
         overlay.conversation_window = window
+        overlay.key_hold = Mock()
         with patch.dict(sys.modules, {"pynput.keyboard": keyboard_module}):
             with patch("gaze_overlay.active_x11_window_id", return_value=0x200):
                 self.assertEqual(OverlayApplication.type_text(overlay, "hello"), {"characters": 5})

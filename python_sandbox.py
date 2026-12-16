@@ -21,6 +21,7 @@ from desktop_control import INPUT_TOOLS, dispatch_action, input_delay, record_ca
 MAX_SOURCE = 32768
 MAX_OUTPUT = 16384
 MAX_REQUEST = 32768
+MAX_PYTHON_KEYS = 8
 MAX_SECONDS = 25  # The enclosing desktop request expires at 29 seconds.
 DEFAULT_SECONDS = 10
 CAPTURE_TOOLS = {"screenshot_gaze", "screenshot_pointer", "screenshot_monitor"}
@@ -81,8 +82,9 @@ class SandboxJob:
             if name not in OBSERVATION_TOOLS and not (allow_input and name in INPUT_TOOLS):
                 return {"ok": False, "error": "Tool not permitted in this Python sandbox"}
             # One key chord is an atomic GUI operation, unlike chunked typing.
-            if name == "press_keys" and isinstance(arguments.get("keys"), list) and len(arguments["keys"]) > 8:
-                return {"ok": False, "error": "A Python key chord can contain at most 8 keys"}
+            if (name == "press_keys" and isinstance(arguments.get("keys"), list)
+                    and len(arguments["keys"]) > MAX_PYTHON_KEYS):
+                return {"ok": False, "error": f"A Python key chord can contain at most {MAX_PYTHON_KEYS} keys"}
             if name in CAPTURE_TOOLS:
                 self.cancelled.wait(next_frame - time.monotonic())
                 self.check()

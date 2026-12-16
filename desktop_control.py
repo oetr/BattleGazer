@@ -197,6 +197,8 @@ def main() -> None:
                         help="animation length in seconds; 0 disables animation")
     keys = add_command("keys")
     keys.add_argument("keys", nargs="+", help="keys to press together, e.g. up left or ctrl c")
+    keys.add_argument("--action", choices=("press", "hold", "release"), default="press",
+                      help="tap, start/extend a hold with positive --duration, or release only these keys")
     keys.add_argument("--duration", type=float, default=0, help="hold time in seconds (0-1)")
     text = add_command("type")
     text.add_argument("text")
@@ -233,7 +235,7 @@ def main() -> None:
     elif args.command in ("scroll", "move-mouse-relative"):
         request.update(dx=args.dx, dy=args.dy, duration=args.duration)
     elif args.command == "keys":
-        request.update(keys=args.keys, duration=args.duration)
+        request.update(keys=args.keys, duration=args.duration, action=args.action)
     elif args.command == "type":
         request["text"] = args.text
     elif args.command == "status":

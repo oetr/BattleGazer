@@ -33,7 +33,7 @@ import tempfile
 from typing import Sequence
 
 from desktop_control import ToolProfile
-from python_sandbox import DEFAULT_SECONDS, SandboxJob
+from python_sandbox import DEFAULT_SECONDS, MAX_PYTHON_KEYS, SandboxJob
 from smooth_scroll import MouseOutput
 
 import numpy as np
@@ -354,7 +354,8 @@ class DesktopController:
                 )}
             if command == "keys":
                 return {"ok": True, **self.desktop.press_keys(
-                    request.get("keys"), request.get("duration", 0)
+                    request.get("keys"), request.get("duration", 0), request.get("action", "press"),
+                    sandbox=sandbox
                 )}
             if command == "type":
                 return {"ok": True, **self.desktop.type_text(request.get("text"))}
@@ -688,6 +689,86 @@ def resolve_key(name: str) -> object:
     if not keysym:
         raise ValueError(f"Unknown key: {name}")
     return KeyCode.from_vk(keysym)
+
+
+class KeyHolds:
+    """Keep one keyboard controller and independent deadlines for overlapping presses."""
+
+    def __init__(self, check_window: Callable[[int | None], None]) -> None:
+        self.check_window = check_window
+        self.deadlines: dict[object, float] = {}
+        self.keyboard = self.display = self.window = None
+        self.timer = QTimer()
+        self.timer.setSingleShot(True)
+        self.timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self.timer.timeout.connect(self.tick)
+
+    def check_focus(self) -> None:
+        if self.display is None:
+            self.check_window(None)
+            return
+        active = active_x11_window_id(self.display)
+        self.check_window(active)
+        if self.window is not None and active != self.window:
+            raise ValueError("Active window changed during key hold")
+        self.window = active
+
+    def release(self, keys: Sequence[object] = ()) -> None:
+        """Release named and expired keys in reverse press order, then arm the next check."""
+        now = time.monotonic()
+        with ExitStack() as cleanup:
+            for key, end in list(self.deadlines.items()):
+                if end <= now or key in keys:
+                    del self.deadlines[key]
+                    cleanup.callback(self.keyboard.release, key)
+            if self.deadlines:
+                remaining = min(self.deadlines.values()) - now
+                self.timer.start(max(1, min(50, round(remaining * 1000))))
+            else:
+                self.timer.stop()
+                if self.display is not None:
+                    cleanup.callback(self.display.close)
+                self.keyboard = self.display = self.window = None
+
+    def stop(self) -> None:
+        try:
+            self.release(list(self.deadlines))
+        except Exception as exc:
+            # A lost input device must not interrupt cleanup of other tools.
+            print(f"Could not release keyboard: {exc}", file=sys.stderr)
+
+    def tick(self) -> None:
+        try:
+            self.check_focus()
+            self.release()
+        except Exception:
+            self.stop()
+
+    def press(self, keys: Sequence[object], duration: float, *, sandbox: bool) -> None:
+        from pynput.keyboard import Controller
+
+        if self.deadlines:
+            self.release()
+        if sandbox and len(self.deadlines.keys() | set(keys)) > MAX_PYTHON_KEYS:
+            raise ValueError(f"Python may hold at most {MAX_PYTHON_KEYS} keys simultaneously")
+        try:
+            if duration and self.display is None:
+                from Xlib.display import Display
+                self.display = Display()
+            self.check_focus()
+            if self.keyboard is None:
+                self.keyboard = Controller()
+            for key in keys:
+                if key not in self.deadlines:
+                    self.deadlines[key] = 0  # A backend can fail after injecting the press.
+                    self.keyboard.press(key)
+            end = time.monotonic() + duration
+            for key in keys:
+                self.deadlines[key] = max(self.deadlines[key], end)
+            self.release()
+        except Exception:
+            self.stop()
+            raise
 
 
 class TimedPress:
@@ -1338,7 +1419,7 @@ class OverlayApplication:
         self.last_pair: tuple[float, float] | None = None
         self.mouse_output = MouseOutput(self._emit_wheel_notches)
         self.timed_scroller = TimedDeltas(self._emit_scroll)
-        self.key_hold = TimedPress()
+        self.key_hold = KeyHolds(self.assert_focused_window_allowed)
         self.mouse_hold = TimedPress()
         self.gaze_filter = OneEuroGazeFilter()
         self.filtered_point: tuple[float, float] | None = None
@@ -1695,19 +1776,28 @@ class OverlayApplication:
         return {"dx": dx, "dy": dy, "duration": duration, "units": "nominal_pixels",
                 "high_resolution": self.mouse_output.high_resolution}
 
-    def press_keys(self, keys: object, duration: object = 0) -> dict[str, object]:
+    def press_keys(self, keys: object, duration: object = 0, action: object = "press", *,
+                   sandbox: bool = False) -> dict[str, object]:
         if not isinstance(keys, list) or not keys or any(not isinstance(key, str) for key in keys):
             raise ValueError("keys must be a non-empty list of key names")
         duration = self._hold_duration(duration)
-        self.assert_focused_window_allowed()
-        from pynput.keyboard import Controller
+        if action not in ("press", "hold", "release"):
+            raise ValueError("action must be press, hold or release")
+        if action == "hold" and not duration:
+            raise ValueError("hold requires a positive duration")
+        if action == "release" and duration:
+            raise ValueError("release does not accept a duration")
         chord = list(dict.fromkeys(resolve_key(name) for name in keys))
-        self.key_hold.start(Controller(), chord, duration)
-        return {"keys": [key.lower() for key in keys], "duration": duration}
+        if action == "release":
+            self.key_hold.release(chord)
+        else:
+            self.key_hold.press(chord, duration, sandbox=sandbox)
+        return {"keys": [key.lower() for key in keys], "duration": duration, "action": action}
 
     def type_text(self, text: object) -> dict[str, object]:
         if not isinstance(text, str):
             raise ValueError("text must be a string")
+        self.key_hold.stop()
         self.assert_focused_window_allowed()
         from pynput.keyboard import Controller
         Controller().type(text)
