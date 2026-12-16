@@ -1,0 +1,66 @@
+"""Python entry point mounted read-only inside the isolated runtime."""
+
+import ctypes
+import errno
+import io
+import json
+import os
+import resource
+import sys
+
+
+def _restrict(seconds):
+    for limit, value in ((resource.RLIMIT_AS, 1536 * 1024**2), (resource.RLIMIT_CPU, seconds),
+                         (resource.RLIMIT_CORE, 0), (resource.RLIMIT_FSIZE, 0), (resource.RLIMIT_NOFILE, 64)):
+        resource.setrlimit(limit, (value, value))
+
+    # Install before reading any supplied source. The root is read-only; there is no
+    # fork, exec, networking, namespace management, ptrace or new IPC endpoint.
+    lib = ctypes.CDLL("libseccomp.so.2")
+    lib.seccomp_init.restype = ctypes.c_void_p
+    context = ctypes.c_void_p(lib.seccomp_init(0x00050000 | errno.EPERM))
+    if not context:
+        raise RuntimeError("Cannot create sandbox syscall filter")
+    # This Python build requires /dev/urandom at startup. Even that device may
+    # only be opened for reading once the script starts.
+    class Comparison(ctypes.Structure):
+        _fields_ = [("arg", ctypes.c_uint), ("op", ctypes.c_int),
+                    ("mask", ctypes.c_uint64), ("value", ctypes.c_uint64)]
+
+    allow = 0x7fff0000
+    readonly = Comparison(2, 7, os.O_ACCMODE | os.O_CREAT | os.O_TRUNC, 0)  # SCMP_CMP_MASKED_EQ
+    openat = lib.seccomp_syscall_resolve_name(b"openat")
+    if lib.seccomp_rule_add_array(context, allow, openat, 1, ctypes.byref(readonly)) != 0:
+        raise RuntimeError("Cannot restrict file opens")
+    for name in b"""read write readv writev close fstat newfstatat stat lstat statx lseek pread64
+            access faccessat getdents64 readlink readlinkat getcwd statfs fstatfs fcntl
+            mmap munmap mprotect mremap madvise brk futex sched_yield sched_getaffinity
+            clock_gettime clock_nanosleep nanosleep gettimeofday getrusage times getrandom uname
+            rt_sigaction rt_sigprocmask rt_sigreturn sigaltstack restart_syscall
+            getpid gettid getuid geteuid getgid getegid exit exit_group""".split():
+        number = lib.seccomp_syscall_resolve_name(name)
+        if number >= 0 and lib.seccomp_rule_add(context, allow, number, 0) != 0:
+            raise RuntimeError(f"Cannot configure sandbox syscall {name!r}")
+    if lib.seccomp_load(context) != 0:
+        raise RuntimeError("Cannot install sandbox syscall filter")
+    lib.seccomp_release(context)
+
+
+def call(name, **arguments):
+    """Call one permitted desktop tool with its normal keyword arguments."""
+    _channel.write(json.dumps({"name": name, "arguments": arguments}).encode() + b"\n")
+    _channel.flush()
+    result = json.loads(_channel.readline())
+    if not result.get("ok"):
+        raise RuntimeError(result.get("error", "Tool cancelled"))
+    return result
+
+
+if __name__ == "__main__":
+    _restrict(int(sys.argv[1]))
+    sys.path.append("/packages")
+    sys.modules["battlegazer"] = sys.modules[__name__]
+    transport = io.FileIO(0, "r+", closefd=False)
+    _channel = io.BufferedRWPair(transport, transport)
+    source = json.loads(_channel.readline())
+    exec(compile(source, "<script>", "exec"), {"__name__": "__main__"})
