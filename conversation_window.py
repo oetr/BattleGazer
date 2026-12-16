@@ -124,7 +124,8 @@ def create_conversation_window(history: ConversationHistory, settings: object,
                                set_microphone_muted: object,
                                submit_message: object,
                                conversation_metadata: object | None = None,
-                               set_agent_enabled: object | None = None) -> object:
+                               set_agent_enabled: object | None = None,
+                               *, screenshots_enabled: bool = False) -> object:
     from PySide6.QtCore import QByteArray, QEvent, QObject, QSize, Qt, QTimer, Signal, Slot, QUrl
     from PySide6.QtGui import QColor, QDesktopServices, QIcon, QKeyEvent, QPainter, QPalette, QPixmap
     from PySide6.QtSvg import QSvgRenderer
@@ -138,23 +139,37 @@ def create_conversation_window(history: ConversationHistory, settings: object,
         QPushButton, QToolButton, QTextEdit, QSizePolicy,
     )
 
-    def microphone_icon(muted: bool) -> QIcon:
-        slash = '<path d="M4 4 20 20"/>' if muted else ""
-        svg = (
-            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">'
-            '<g fill="none" stroke="#d7e0eb" stroke-width="1.8" '
-            'stroke-linecap="round" stroke-linejoin="round">'
-            '<rect x="9" y="3" width="6" height="12" rx="3"/>'
-            '<path d="M5 11a7 7 0 0 0 14 0M12 18v3M8 21h8"/>'
-            f"{slash}</g></svg>"
-        )
+    def header_icon(size: int, artwork: str) -> QIcon:
+        svg = f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">{artwork}</svg>'
         renderer = QSvgRenderer(QByteArray(svg.encode("utf-8")))
-        pixmap = QPixmap(18, 18)
+        pixmap = QPixmap(size, size)
         pixmap.fill(Qt.GlobalColor.transparent)
         painter = QPainter(pixmap)
         renderer.render(painter)
         painter.end()
         return QIcon(pixmap)
+
+    def microphone_icon(muted: bool) -> QIcon:
+        slash = '<path d="M4 4 20 20"/>' if muted else ""
+        return header_icon(18,
+            '<g fill="none" stroke="#d7e0eb" stroke-width="1.8" '
+            'stroke-linecap="round" stroke-linejoin="round">'
+            '<rect x="9" y="3" width="6" height="12" rx="3"/>'
+            '<path d="M5 11a7 7 0 0 0 14 0M12 18v3M8 21h8"/>'
+            f"{slash}</g>"
+        )
+
+    def clown_icon() -> QIcon:
+        return header_icon(22,
+            '<g fill="#ff66b6"><circle cx="5" cy="7" r="4"/><circle cx="4" cy="13" r="4"/></g>'
+            '<g fill="#00e8ff"><circle cx="19" cy="7" r="4"/><circle cx="20" cy="13" r="4"/></g>'
+            '<circle cx="12" cy="13" r="9" fill="#fff7ed"/>'
+            '<path d="M9 5l3-5 3 5Z" fill="#fff552"/>'
+            '<g fill="none" stroke-width="1.7" stroke-linecap="round">'
+            '<path d="M7 11q1.5-3 3 0M14 11q1.5-3 3 0" stroke="#360964"/>'
+            '<path d="M8 16q4 5 8 0" stroke="#d92950"/></g>'
+            '<circle cx="12" cy="13" r="2.5" fill="#ff304b"/>'
+        )
 
     application = QApplication.instance()
     if application is not None:
@@ -420,16 +435,25 @@ def create_conversation_window(history: ConversationHistory, settings: object,
             self.agent_toggle_button.setCheckable(True)
             self.agent_toggle_button.clicked.connect(self._set_agent_enabled)
             header_layout.addWidget(self.agent_toggle_button)
+            self.clown_vision_button = QToolButton(header)
+            self.clown_vision_button.setObjectName("clownVisionButton")
+            self.clown_vision_button.setCheckable(True)
+            self.clown_vision_button.setIcon(clown_icon())
+            self.clown_vision_button.setIconSize(QSize(22, 22))
+            self.clown_vision_button.setAccessibleName("Clown Vision")
+            self.clown_vision_button.setToolTip("Clown Vision: toggle candy colors for the model’s screenshots")
+            self.clown_vision_button.setVisible(screenshots_enabled)
             self.microphone_icon = microphone_icon(False)
             self.muted_icon = microphone_icon(True)
             self.microphone_button = QToolButton(header)
             self.microphone_button.setObjectName("microphoneButton")
-            self.microphone_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
             self.microphone_button.setIconSize(QSize(18, 18))
-            self.microphone_button.setFixedSize(34, 34)
-            self.microphone_button.setAutoRaise(True)
             self.microphone_button.clicked.connect(self._toggle_microphone)
-            header_layout.addWidget(self.microphone_button)
+            for button in (self.clown_vision_button, self.microphone_button):
+                button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+                button.setFixedSize(34, 34)
+                button.setAutoRaise(True)
+                header_layout.addWidget(button)
             layout.addWidget(header)
             layout.addWidget(self.view, 1)
 
@@ -466,9 +490,11 @@ def create_conversation_window(history: ConversationHistory, settings: object,
                 #nativeComposer { border-top: 1px solid #28303a; }
                 #providerModel { color: #929dab; font-size: 13px; font-weight: 600; }
                 #contextTokens, #agentStatus { color: #929dab; font-size: 11px; }
-                QToolButton#microphoneButton { border: none; border-radius: 10px;
+                #conversationHeader QToolButton { border: none; border-radius: 10px;
                     background: transparent; padding: 0px; }
-                QToolButton#microphoneButton:hover { background: #222a34; }
+                #conversationHeader QToolButton:hover { background: #222a34; }
+                QToolButton#clownVisionButton:checked { background: #702e86; border: 1px solid #ff66b6; }
+                QToolButton#clownVisionButton:checked:hover { background: #8a388d; }
                 #sendButton { border: 1px solid #3a4651; border-radius: 10px;
                     background: #222a34; padding: 8px 12px; }
                 #sendButton:hover { background: #2b3540; }
@@ -545,6 +571,9 @@ def create_conversation_window(history: ConversationHistory, settings: object,
             elif watched is self.view and event.type() == QEvent.Type.Resize:
                 self._position_link_preview()
             return super().eventFilter(watched, event)
+
+        def clown_vision_enabled(self) -> bool:
+            return self.clown_vision_button.isChecked()
 
         def _toggle_microphone(self) -> None:
             state = dict(microphone_state())

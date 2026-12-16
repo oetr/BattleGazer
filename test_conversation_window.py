@@ -436,6 +436,7 @@ class ConversationWindowTests(unittest.TestCase):
         window = create_conversation_window(
             history, QSettings("BattleGazerTests", "NativeControls"), lambda: microphone,
             set_microphone_muted, submitted.append, set_agent_enabled=enabled_requests.append,
+            screenshots_enabled=True,
         )
         self.assertTrue(window.message_input and window.send_button and window.microphone_button)
         from PySide6.QtGui import QPalette
@@ -448,6 +449,13 @@ class ConversationWindowTests(unittest.TestCase):
         self.assertFalse(window.microphone_button.icon().isNull())
         self.assertFalse(hasattr(window, "microphone_status"))
         window.show()
+        clown = window.clown_vision_button
+        self.assertTrue(clown.isVisible())
+        self.assertFalse(clown.icon().isNull())
+        self.assertEqual(clown.accessibleName(), "Clown Vision")
+        self.assertFalse(window.clown_vision_enabled())
+        clown.click()
+        self.assertTrue(window.clown_vision_enabled())
         loop = QEventLoop()
         loaded = []
         window.view.loadFinished.connect(lambda ok: (loaded.append(ok), loop.quit()))
@@ -533,6 +541,9 @@ class ConversationWindowTests(unittest.TestCase):
         self.assertEqual(button.text(), "■ Stop")
         self.assertTrue(window.message_input.isEnabled())
         self.assertEqual(enabled_requests, [False, True])
+        self.assertTrue(window.clown_vision_enabled())
+        clown.click()
+        self.assertFalse(window.clown_vision_enabled())
         window.set_agent_enabled(False)
         self.assertEqual(button.text(), "▶ Start")
         self.assertEqual(enabled_requests, [False, True])
