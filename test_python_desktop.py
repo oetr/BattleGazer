@@ -208,6 +208,50 @@ for mode in ('desktop','combined','overlays'):
                 self.assertEqual(display.xtest_fake_input.call_args_list,
                                  [call(X.ButtonPress, 1), call(X.ButtonRelease, 1)])
 
+    def test_parallel_release_overtakes_motion_on_the_socket(self):
+        from qwen_agent import call_desktop, run_turn
+        from test_mouse_buttons import fake_pointer
+
+        fake_pointer(self)
+        self.desktop.assert_mouse_target_allowed = Mock()
+        move = self.desktop.mouse_output.move_relative
+
+        def turn(agent):
+            released = Event()
+
+            def desktop(name, args):
+                if name == "move_mouse_relative" and args["dx"] == 30:
+                    if not released.wait(1):
+                        raise RuntimeError("Parallel release did not arrive")
+                result = call_desktop(name, args, agent.send)
+                if name == "mouse_up":
+                    released.set()
+                return result
+
+            steps = [{"name": "mouse_down", "arguments": {"button": "left"}},
+                     {"name": "move_mouse_relative", "arguments": {"dx": 30, "dy": 0, "duration": 0.05}},
+                     {"name": "mouse_up", "arguments": {"button": button}},
+                     {"name": "move_mouse_relative", "arguments": {"dx": 3, "dy": 0, "duration": 0.02}}]
+            replies = iter(({"tool_calls": [{"id": "drag", "function": {"name": "run_tools",
+                            "arguments": json.dumps({"mode": "parallel", "calls": steps})}}]}, {"content": "Done"}))
+            history = []
+            run_turn(history, lambda messages, tools: next(replies), desktop, check_running=agent.check,
+                     on_conversation_event=lambda event: None)
+            self.assertNotIn("_motion_submitted", json.dumps(history))
+            summary = json.loads(next(m["content"] for m in history if m["role"] == "tool"))
+            return [item["result"] for item in summary["results"]]
+
+        for button, owned in (("left", True), ("right", False)):
+            with self.subTest(button=button):
+                move.reset_mock()
+                down, first, up, later = self.socket_turn(turn)
+                self.assertTrue(down["ok"])
+                self.assertEqual(up["released"], owned)
+                self.assertEqual(first.get("cancelled", False), owned)
+                self.assertEqual(first["ok"], not owned)
+                self.assertTrue(later["ok"])
+                self.assertEqual(sum(packet.args[0] for packet in move.call_args_list), 3 if owned else 33)
+
     @unittest.skipUnless(Path("/usr/bin/bwrap").exists(), "needs Bubblewrap")
     def test_model_batch_runs_through_agent_control_and_returns_only_summary(self):
         from qwen_agent import call_desktop, run_turn

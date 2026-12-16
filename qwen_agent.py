@@ -309,7 +309,7 @@ ACTION_TOOLS = [
          "and screenshots for dragging. Release with mouse_up when finished. Do not press a held button.",
          {"button": BUTTON_SCHEMA}, ["button"]),
     tool("mouse_up", "Release only this task's hold on a button at the current pointer position. "
-         "This can drop an item. No effect if not held. A parallel release can interrupt timed "
+         "This can drop an item. No effect if not held. A parallel release can cancel pending or active timed "
          "move_mouse_relative; use sequential to finish moving before release.", {"button": BUTTON_SCHEMA}, ["button"]),
     tool("click", "Click at the pointer. The returned pointer position is monitor-relative. left, right, or middle; count=2 double-clicks. "
          "Optional duration holds the button for up to 1 second and requires count=1; default 0 releases immediately.", {
@@ -426,6 +426,8 @@ def call_desktop(name: str, arguments: dict[str, object],
     def forward(request: dict) -> dict:
         if "_mouse_turn" in arguments:
             request["mouse_turn"] = arguments["_mouse_turn"]
+        if name == "move_mouse_relative" and "_motion_submitted" in arguments:
+            request["motion_submitted"] = arguments["_motion_submitted"]
         return send(request)
 
     try:
@@ -1679,9 +1681,6 @@ def run_turn(messages: list[dict[str, object]],
         if cancelled.is_set():
             return {"ok": False, "cancelled": True}
         try:
-            if name in POINTER_TOOLS or name == "run_python" and python_mode == "control":
-                # Stamp the transport copy, never the arguments recorded in model history.
-                arguments = {**arguments, "_mouse_turn": mouse_turn}
             result = desktop(name, arguments)
             if cancelled.is_set():
                 return {**result, "ok": False, "cancelled": True}
@@ -1706,7 +1705,7 @@ def run_turn(messages: list[dict[str, object]],
         for active, args, _ in running.values():
             other = active.get("function", {}).get("name")
             if name == "mouse_up" and other == "move_mouse_relative" and args.get("duration"):
-                continue  # The bridge ends active motion when the held button is released.
+                continue  # The bridge cancels pending or active motion on an owned release.
             if other in INPUT_LANE:
                 return True
         return False
@@ -1877,7 +1876,13 @@ def run_turn(messages: list[dict[str, object]],
                         cleanup.callback(finish_mouse_turn)
                         mouse_cleanup = True
                     cancelled = Event()
-                    future = executor.submit(perform, name, arguments, cancelled)
+                    submitted = arguments
+                    if name in POINTER_TOOLS or name == "run_python" and python_mode == "control":
+                        submitted = {**arguments, "_mouse_turn": mouse_turn}
+                        if name == "move_mouse_relative" and arguments.get("duration"):
+                            # A parallel release can reach the bridge before this worker even starts.
+                            submitted["_motion_submitted"] = time.monotonic_ns()
+                    future = executor.submit(perform, name, submitted, cancelled)
                     running[future] = (call, arguments, cancelled)
                     result = None
                 if result is not None:

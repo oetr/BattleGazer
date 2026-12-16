@@ -466,6 +466,7 @@ class DesktopControlBridge(QObject):
         self.motion_steps = TimedDeltas(self.motion_tick)
         self.buttons = MouseHolds(self.interrupt_drag)
         self.mouse_cutoff = 0
+        self.motion_cutoff = 0
         self.request.connect(self.execute, Qt.ConnectionType.QueuedConnection)
 
     def stop_tools(self) -> bool:
@@ -695,6 +696,7 @@ class DesktopControlBridge(QObject):
                 button = request.get("button")
                 released = self.buttons.up(button, turn)
                 if released:
+                    self.motion_cutoff = time.monotonic_ns()
                     self.finish_motion({"ok": False, "cancelled": True})
                 response = {"ok": True, "button": button, "released": released,
                             "held_buttons": list(self.buttons.held)}
@@ -710,10 +712,17 @@ class DesktopControlBridge(QObject):
                     raise
                 response = {"ok": True, "button": button, "held_buttons": list(self.buttons.held)}
             elif command == "move_mouse_relative":
-                if self.typing is not None:
+                submitted = request.get("motion_submitted", posted)
+                if type(submitted) is not int or not 0 < submitted <= posted:
+                    raise ValueError("Invalid motion submission time")
+                # Script RPCs are serial and share the parent script's posted time.
+                if job is None and request.get("duration") and submitted <= self.motion_cutoff:
+                    response = {"ok": False, "cancelled": True, "error": "Mouse released before motion started"}
+                elif self.typing is not None:
                     raise ValueError("Typing is already active")
-                self.start_motion(envelope)
-                return
+                else:
+                    self.start_motion(envelope)
+                    return
             elif command == "type" and isinstance(request.get("text"), str):
                 if self.typing is not None:
                     response = {"ok": False, "error": "Typing is already active"}
