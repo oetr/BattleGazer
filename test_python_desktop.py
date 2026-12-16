@@ -9,7 +9,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QRect, Qt
+from PySide6.QtGui import QColor, QImage
 from PySide6.QtWidgets import QApplication
 
 from desktop_control import ToolProfile
@@ -46,6 +47,77 @@ class PythonDesktopTests(unittest.TestCase):
     def result(self, envelope):
         self.wait(envelope["done"].is_set)
         return envelope["response"]
+
+    def frame_desktop(self):
+        desktop = object.__new__(OverlayApplication)
+        desktop.filtered_point = None
+        desktop.timed_scroller, desktop.key_hold, desktop.mouse_hold = Mock(), Mock(), Mock()
+        desktop.geometry = (-640, 200, 640, 480)
+        desktop.screen_geometries = [desktop.geometry]
+        desktop.application = Mock()
+        desktop.application.screens.return_value = [Mock(geometry=lambda: QRect(*desktop.geometry))]
+        desktop.conversation_window = Mock()
+        desktop.conversation_window.clown_vision_enabled.return_value = False
+        canvas = QImage(640, 480, QImage.Format.Format_ARGB32_Premultiplied)
+        canvas.fill(Qt.GlobalColor.transparent)
+        desktop.overlay = Mock(annotation_canvas=canvas, temporary_canvas=None, has_annotations=False,
+                               gaze_point=None, flash_rect=None)
+        def capture(x, y, width, height):
+            frame = QImage(width, height, QImage.Format.Format_RGB32)
+            frame.fill(QColor("red"))
+            return frame
+        desktop._capture_region = Mock(side_effect=capture)
+        desktop._capture_clean_region = Mock(side_effect=capture)
+        desktop._encode_pixmap = Mock(side_effect=AssertionError("unexpected PNG"))
+        self.bridge.controller = DesktopController(desktop)
+        return desktop
+
+    @unittest.skipUnless(Path("/usr/bin/bwrap").exists(), "needs Bubblewrap")
+    def test_binary_frames_retain_crop_metadata_and_use_job_local_clicks(self):
+        desktop = self.frame_desktop()
+        desktop.move_pointer = Mock(return_value={})
+        desktop.click = Mock(return_value={})
+        self.bridge.python_mode = "control"
+        result = self.result(self.script("""
+frame = next(bg.frames(0, (15, 60, 480, 320)))
+print(frame.shape, frame[0,0].tolist())
+box = bg.call('screenshot_monitor', monitor=0, x=15, y=60, width=3, height=2)
+print(box['image'].shape, box['image'][1,2].tolist(), box['captured_at'] > 0)
+bg.call('click_in_screenshot', capture_id=box['capture_id'], x=1, y=1, button='left')
+"""))
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["output"], "(320, 480, 3) [255, 0, 0]\n(2, 3, 4) [255, 0, 0, 255] True\n")
+        desktop._capture_region.assert_called_with(-625, 260, 3, 2)
+        desktop._encode_pixmap.assert_not_called()
+        desktop.overlay.flash_region.assert_not_called()
+        desktop.move_pointer.assert_called_once_with(0, 16, 61)
+        desktop.click.assert_called_once_with("left", 1, 0)
+        stale = self.result(self.script("bg.call('click_in_screenshot',capture_id=2,x=1,y=1,button='left')"))
+        self.assertIn("Unknown or expired", stale["output"])
+        desktop.click.assert_called_once()
+
+    @unittest.skipUnless(Path("/usr/bin/bwrap").exists(), "needs Bubblewrap")
+    def test_temporary_layer_composes_before_clown_vision_and_is_removed_on_stop(self):
+        desktop = self.frame_desktop()
+        desktop.conversation_window.clown_vision_enabled.return_value = True
+        desktop.overlay.annotation_canvas.setPixelColor(2, 2, QColor("green"))
+        before = desktop.overlay.annotation_canvas.copy()
+        run = self.script("""
+bg.call('clear_overlays')
+bg.call('draw_overlay', monitor=0, elements=[dict(type='line', x1=5, x2=20, y1=10, y2=10, color='blue')])
+for mode in ('desktop','combined','overlays'):
+    print(bg.call('screenshot_monitor', monitor=0, x=8, y=9, width=3, height=3, mode=mode)['image'][1,1].tolist())
+""")
+        result = self.result(run)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["output"], "[0, 232, 255, 255]\n[105, 255, 0, 255]\n[105, 255, 0, 255]\n")
+        self.assertIsNone(desktop.overlay.temporary_canvas)
+        run = self.script("bg.call('draw_overlay', monitor=0, elements=[dict(type='text',x=0,y=20,text='live')])\nwhile True: pass")
+        self.wait(lambda: desktop.overlay.temporary_canvas is not None)
+        self.bridge.set_enabled(False)
+        self.assertTrue(self.result(run)["cancelled"])
+        self.assertIsNone(desktop.overlay.temporary_canvas)
+        self.assertEqual(desktop.overlay.annotation_canvas, before)
 
     def test_requires_opt_in_desktop_profile_and_current_generation(self):
         self.assertFalse(self.script("print(1)", timeout=26)["response"]["ok"])

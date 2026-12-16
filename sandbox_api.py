@@ -7,6 +7,7 @@ import json
 import os
 import resource
 import sys
+import time
 
 
 def _restrict(seconds):
@@ -53,7 +54,22 @@ def call(name, **arguments):
     result = json.loads(_channel.readline())
     if not result.get("ok"):
         raise RuntimeError(result.get("error", "Tool cancelled"))
+    if result.get("pixel_format") == "RGBA":
+        import numpy as np
+        h, w = result["height"], result["width"]
+        result["image"] = np.frombuffer(_channel.read(h * w * 4), dtype=np.uint8).reshape(h, w, 4)
     return result
+
+
+def frames(monitor, region=None, fps=30):
+    """Yield RGB arrays for a monitor or (x, y, width, height) crop until stopped."""
+    if not 0 < fps <= 60:
+        raise ValueError("fps must be positive and at most 60")
+    box = {} if region is None else dict(zip(("x", "y", "width", "height"), region, strict=True))
+    while True:
+        start = time.monotonic()
+        yield call("screenshot_monitor", monitor=monitor, **box)["image"][:, :, :3]
+        time.sleep(max(0, start + 1 / fps - time.monotonic()))
 
 
 if __name__ == "__main__":

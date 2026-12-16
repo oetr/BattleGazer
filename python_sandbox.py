@@ -15,7 +15,7 @@ import sysconfig
 from threading import Event
 import time
 
-from desktop_control import INPUT_TOOLS, dispatch_action, input_delay
+from desktop_control import INPUT_TOOLS, dispatch_action, input_delay, record_capture
 
 
 MAX_SOURCE = 32768
@@ -23,7 +23,8 @@ MAX_OUTPUT = 16384
 MAX_REQUEST = 32768
 MAX_SECONDS = 25  # The enclosing desktop request expires at 29 seconds.
 DEFAULT_SECONDS = 10
-OBSERVATION_TOOLS = {"desktop_state"}
+CAPTURE_TOOLS = {"screenshot_gaze", "screenshot_pointer", "screenshot_monitor"}
+OBSERVATION_TOOLS = {"desktop_state", "draw_overlay", "clear_overlays"} | CAPTURE_TOOLS
 
 
 def validate_script(code: object, timeout: object) -> None:
@@ -72,11 +73,21 @@ class SandboxJob:
 
     def run_desktop(self, send: Callable[[dict], dict], allow_input: bool) -> dict:
         captures = {}
+        capture_id = 0
+        next_frame = 0.0
 
         def dispatch(name: str, arguments: dict) -> dict:
+            nonlocal capture_id, next_frame
             if name not in OBSERVATION_TOOLS and not (allow_input and name in INPUT_TOOLS):
                 return {"ok": False, "error": "Tool not permitted in this Python sandbox"}
+            if name in CAPTURE_TOOLS:
+                self.cancelled.wait(next_frame - time.monotonic())
+                self.check()
+                next_frame = time.monotonic() + 1 / 60
             result = dispatch_action(name, arguments, send, captures)
+            if name in CAPTURE_TOOLS and result.get("ok"):
+                capture_id += 1
+                return record_capture(result, captures, capture_id)
             delay = input_delay(name, arguments)
             if result.get("ok") and delay:
                 self.cancelled.wait(min(delay, self.deadline - time.monotonic()))
