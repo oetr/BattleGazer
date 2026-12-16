@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import sys
 import tempfile
 import time
@@ -387,6 +388,63 @@ class DesktopControlTests(unittest.TestCase):
         self.assertEqual(result.pixelColor(0, 0).alpha(), 90)
         self.assertEqual([result.pixelColor(x, 0).name() for x in range(len(colors))],
                          [expected for _, expected in colors])
+
+    def test_clown_vision_only_changes_new_agent_screenshot_pixels(self) -> None:
+        from PySide6.QtCore import QPoint, QRect, Qt
+        from PySide6.QtGui import QColor, QImage, QPixmap
+        from PySide6.QtWidgets import QApplication
+        from agent_control import AgentControl
+
+        app = QApplication.instance() or QApplication([])
+        desktop = object.__new__(OverlayApplication)
+        desktop.geometry = (0, 0, 480, 320)
+        desktop.screen_geometries = [desktop.geometry]
+        screen = Mock()
+        screen.geometry.return_value = QRect(*desktop.geometry)
+        desktop.application = Mock()
+        desktop.application.screens.return_value = [screen]
+        desktop.filtered_point = (240, 160)
+        self.enterContext(patch("gaze_overlay.QCursor.pos", return_value=QPoint(240, 160)))
+        background = QPixmap(480, 320)
+        background.fill(QColor("red"))
+        desktop._capture_clean_region = Mock(return_value=background)
+        canvas = QImage(480, 320, QImage.Format.Format_ARGB32_Premultiplied)
+        canvas.fill(Qt.GlobalColor.transparent)
+        canvas.setPixelColor(0, 0, QColor("blue"))
+        desktop.overlay = Mock(annotation_canvas=canvas)
+        desktop.conversation_window = Mock()
+        toggle = desktop.conversation_window.clown_vision_enabled
+        controller = DesktopController(desktop)
+        with patch("agent_control.send_command", return_value={"ok": True, "generation": "session"}) as send:
+            agent = AgentControl(Path("unused.sock"))
+            send.side_effect = lambda request, path: controller.dispatch(request)
+            gaze = {"command": "screenshot_gaze"}
+            toggle.return_value = False
+            original = agent.send(gaze)
+            toggle.return_value = True
+            self.assertEqual(controller.dispatch(gaze), original)
+            tinted = agent.send(gaze)
+            self.assertEqual({**tinted, "image": original["image"]}, original)
+            overlays = agent.send({"command": "screenshot_pointer", "mode": "overlays"})
+            combined = agent.send({"command": "screenshot_monitor", "monitor": 0, "mode": "combined"})
+            toggle.return_value = False
+            self.assertEqual(agent.send(gaze), original)
+
+        def decode(result):
+            self.assertTrue(result["ok"], result.get("error"))
+            image = QImage.fromData(base64.b64decode(result["image"]), "PNG")
+            self.assertEqual(image.size(), background.size())
+            return image
+
+        self.assertEqual(decode(original).pixelColor(0, 0), QColor("red"))
+        self.assertEqual(decode(tinted).pixelColor(0, 0), QColor("#00e8ff"))
+        overlay_image = decode(overlays)
+        self.assertEqual(overlay_image.pixelColor(0, 0), QColor("#69ff00"))
+        self.assertEqual(overlay_image.pixelColor(1, 0).alpha(), 0)
+        composite = decode(combined)
+        self.assertEqual(composite.pixelColor(0, 0), QColor("#69ff00"))
+        self.assertEqual(composite.pixelColor(1, 0), QColor("#00e8ff"))
+        self.assertEqual(canvas.pixelColor(0, 0), QColor("blue"))
 
     def test_agent_can_only_mute_microphone_through_controller(self) -> None:
         calls = []

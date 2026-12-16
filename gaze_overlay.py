@@ -325,7 +325,7 @@ class DesktopController:
                 return {"ok": True, **self.desktop.desktop_state()}
             if command in ("screenshot_gaze", "screenshot_pointer"):
                 return {"ok": True, **self.desktop.capture_crop(
-                    command.removeprefix("screenshot_"), request.get("mode", "desktop")
+                    command.removeprefix("screenshot_"), request.get("mode", "desktop"), request
                 )}
             if command == "screenshot_monitor":
                 return {"ok": True, **self.desktop.capture_monitor(
@@ -1192,11 +1192,12 @@ class OverlayApplication:
         self.pending_typed_ids: list[str] = []
         self.conversation_metadata_state: dict[str, object] = {}
         self.conversation_settings = QSettings("BattleGazer", "Conversation")
+        profile = ToolProfile(getattr(args, "profile", ToolProfile.DESKTOP))
         self.conversation_window = create_conversation_window(
             self.conversation_history, self.conversation_settings,
             self.current_microphone_state, self.set_microphone_muted,
             self.submit_typed_message, lambda: dict(self.conversation_metadata_state),
-            self.set_agent_enabled,
+            self.set_agent_enabled, screenshots_enabled=profile.allows_command("screenshot_monitor"),
         )
         self.conversation_window.show()
         self.camera_threads: list[CameraThread] = []
@@ -1232,7 +1233,6 @@ class OverlayApplication:
             self.conversation_window.set_microphone_state(self.current_microphone_state())
             print(f"Voice input unavailable: {exc}", file=sys.stderr, flush=True)
         self.desktop_controller = DesktopController(self)
-        profile = ToolProfile(getattr(args, "profile", ToolProfile.DESKTOP))
         self.control_bridge = DesktopControlBridge(self.desktop_controller, profile)
         self.control_server = DesktopSocketServer(args.socket, self.control_bridge)
         self.control_server.start()
@@ -1816,7 +1816,20 @@ class OverlayApplication:
             self.overlay.raise_()
             self.application.processEvents()
 
-    def capture_crop(self, center_name: str, mode: str = "desktop") -> dict[str, object]:
+    def _capture_screenshot(self, rect: tuple[int, int, int, int], mode: str,
+                            request: dict[str, object]) -> dict[str, object]:
+        # AgentControl tags its requests with a generation; manual CLI captures are untagged.
+        # Snapshot the toggle before clean capture pumps the Qt event loop.
+        clown_vision = "generation" in request and self.conversation_window.clown_vision_enabled()
+        image = None if mode == "overlays" else self._capture_clean_region(*rect)
+        if mode != "desktop":
+            image = screenshot_image(mode, image, self.overlay.annotation_canvas, rect, self.geometry)
+        if clown_vision:
+            image = clown_vision_image(image)
+        return self._encode_pixmap(image, rect, mode)
+
+    def capture_crop(self, center_name: str, mode: str = "desktop",
+                     request: dict[str, object] | None = None) -> dict[str, object]:
         if mode not in SCREENSHOT_MODES:
             raise ValueError(f"mode must be one of: {', '.join(SCREENSHOT_MODES)}")
         gaze_position = None if self.filtered_point is None else global_to_monitor_local(
@@ -1841,12 +1854,7 @@ class OverlayApplication:
             raise RuntimeError("Screenshot center is not on a monitor")
         monitor, geometry = matching
         left, top, width, height = screenshot_crop(center, geometry)
-        rect = (left, top, width, height)
-        desktop_image = None if mode == "overlays" else self._capture_clean_region(*rect)
-        image = desktop_image if mode == "desktop" else screenshot_image(
-            mode, desktop_image, self.overlay.annotation_canvas, rect, self.geometry,
-        )
-        result = self._encode_pixmap(image, rect, mode)
+        result = self._capture_screenshot((left, top, width, height), mode, request or {})
         result["gaze"] = gaze_position
         result["pointer"] = pointer_position
         result["monitor"] = monitor
@@ -1888,11 +1896,7 @@ class OverlayApplication:
             local_x = local_y = 0
             width, height = geometry.width(), geometry.height()
         bounds = (left + local_x, top + local_y, width, height)
-        desktop_image = None if mode == "overlays" else self._capture_clean_region(*bounds)
-        image = desktop_image if mode == "desktop" else screenshot_image(
-            mode, desktop_image, self.overlay.annotation_canvas, bounds, self.geometry,
-        )
-        result = self._encode_pixmap(image, bounds, mode)
+        result = self._capture_screenshot(bounds, mode, args)
         result["gaze"] = gaze_position
         pointer = global_to_monitor_local(self.screen_geometries, mouse_position.x(), mouse_position.y())
         result["pointer"] = pointer
