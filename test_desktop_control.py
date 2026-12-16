@@ -8,7 +8,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from desktop_control import ToolProfile
 
@@ -18,6 +18,101 @@ from gaze_overlay import (
     global_to_monitor_local, monitor_local_to_global, screenshot_crop, screenshot_image,
 )
 from voice_input import SpeechEvent, VoiceInput
+
+
+class RelativeMotionTests(unittest.TestCase):
+    def setUp(self):
+        from PySide6.QtCore import QPoint, QRect
+        from PySide6.QtWidgets import QApplication
+
+        self.app = QApplication.instance() or QApplication([])
+        desktop = object.__new__(OverlayApplication)
+        desktop.conversation_window = types.SimpleNamespace(
+            isVisible=lambda: True, winId=lambda: 0x100, frameGeometry=lambda: QRect(20, 20, 50, 50))
+        desktop.mouse_output = Mock()
+        desktop.timed_scroller, desktop.key_hold, desktop.mouse_hold = Mock(), Mock(), Mock()
+        self.output = desktop.mouse_output
+        self.bridge = DesktopControlBridge(DesktopController(desktop))
+        self.cursor = self.enterContext(patch("gaze_overlay.QCursor.pos", return_value=QPoint(1, 1)))
+        self.focus = self.enterContext(patch("gaze_overlay.active_x11_window_id", return_value=0x200))
+        self.display = self.enterContext(patch("Xlib.display.Display")).return_value
+        self.clock = self.enterContext(patch("gaze_overlay.time.monotonic", return_value=100.0))
+        self.addCleanup(self.bridge.stop_tools)
+
+    def request(self, command="move_mouse_relative", **fields):
+        envelope = {"request": {"command": command, **fields}, "done": Event(), "expired": Event(),
+                    "cancelled": self.bridge.cancelled, "generation": self.bridge.generation}
+        self.bridge.execute(envelope)
+        return envelope
+
+    def test_baseline_counts_are_independent_of_cursor_and_monitor_bounds(self):
+        for dx, dy in [(0, -5), (0, 5), (10, 0), (-10, 0), (0, -50)]:
+            response = self.request(dx=dx, dy=dy)["response"]
+            self.assertEqual(response, {"ok": True, "dx": dx, "dy": dy,
+                                        "duration": 0, "units": "mouse_counts"})
+        self.assertEqual(self.output.move_relative.call_args_list, [
+            call(0, -5), call(0, 5), call(10, 0), call(-10, 0), call(0, -50)])
+
+    def test_invalid_or_unavailable_motion_never_starts(self):
+        for fields in ({"dx": 1}, {"dx": 0, "dy": 0}, {"dx": True, "dy": 1}, {"dx": 0, "dy": 1.5},
+                       {"dx": -2401, "dy": 0}, {"dx": 1, "dy": 0, "duration": float("nan")},
+                       {"dx": 0, "dy": 1, "duration": 11}):
+            self.assertFalse(self.request(**fields)["response"]["ok"], fields)
+        self.output.require_native_motion.side_effect = RuntimeError("Unavailable")
+        self.assertEqual(self.request(dx=5, dy=0, duration=1)["response"]["error"], "Unavailable")
+        self.output.move_relative.assert_not_called()
+
+    def test_timed_motion_holds_input_until_completion_and_preserves_totals(self):
+        pending = self.request(dx=-13, dy=5, duration=1)
+        self.assertFalse(self.request(dx=1, dy=0)["response"]["ok"])
+        for now in (100.25, 100.5, 100.99):
+            self.clock.return_value = now
+            self.bridge.motion_steps.tick()
+            self.assertFalse(pending["done"].is_set())
+        self.clock.return_value = 101
+        self.bridge.motion_steps.tick()
+        self.assertTrue(pending["response"]["ok"])
+        packets = [packet.args for packet in self.output.move_relative.call_args_list]
+        self.assertGreater(len(packets), 1)
+        self.assertNotIn((0, 0), packets)
+        self.assertEqual(tuple(map(sum, zip(*packets))), (-13, 5))
+        self.display.close.assert_called_once()
+
+    def test_motion_stops_on_focus_change_protected_pointer_or_device_failure(self):
+        from PySide6.QtCore import QPoint
+
+        self.focus.return_value = 0x100
+        self.assertIn("Protected", self.request(dx=1, dy=0)["response"]["error"])
+        for cause in ("Active window changed", "Protected", "Device lost"):
+            with self.subTest(cause=cause):
+                self.cursor.return_value = QPoint(1, 1)
+                self.focus.return_value = 0x200
+                pending = self.request(dx=0, dy=-50, duration=1)
+                if cause == "Active window changed":
+                    self.focus.return_value = 0x300
+                elif cause == "Protected":
+                    self.cursor.return_value = QPoint(25, 25)
+                else:
+                    self.output.move_relative.side_effect = RuntimeError(cause)
+                self.clock.return_value += 0.5
+                self.bridge.motion_steps.tick()
+                self.assertIn(cause, pending["response"]["error"])
+                self.clock.return_value += 0.5
+                self.bridge.motion_steps.tick()
+        self.assertEqual(self.output.move_relative.call_count, 1)
+
+    def test_stop_discards_unsent_motion_and_blocks_new_input_until_resume(self):
+        pending = self.request(dx=100, dy=0, duration=1)
+        self.clock.return_value += 0.5
+        self.bridge.motion_steps.tick()
+        self.assertTrue(self.request("stop_all_tools")["response"]["ok"])
+        self.assertTrue(pending["response"]["cancelled"])
+        self.assertTrue(self.request(dx=10, dy=0)["response"]["cancelled"])
+        self.clock.return_value += 1
+        self.bridge.motion_steps.tick()
+        self.output.move_relative.assert_called_once_with(50, 0)
+        self.request("resume_tools")
+        self.assertTrue(self.request(dx=0, dy=1)["response"]["ok"])
 
 
 class DesktopControlTests(unittest.TestCase):
@@ -40,7 +135,8 @@ class DesktopControlTests(unittest.TestCase):
             with self.subTest(profile=profile):
                 self.assertEqual(request("agent_state")["profile"], profile.value)
                 self.assertEqual(request("take_typed_messages")["messages"], [{"text": "hello"}])
-                for command in ("state", "screenshot_pointer", "click", "type", "scroll", "navigate_conversation"):
+                for command in ("state", "screenshot_pointer", "click", "type", "scroll",
+                                "move_mouse_relative", "navigate_conversation"):
                     self.assertFalse(request(command, text="blocked")["ok"], command)
                 self.assertIsNone(bridge.typing)
                 self.assertFalse(bridge.type_timer.isActive())
@@ -48,6 +144,7 @@ class DesktopControlTests(unittest.TestCase):
                                  profile is ToolProfile.COMPANION)
         desktop.draw_overlay.assert_called_once()
         desktop.click.assert_not_called()
+        desktop.mouse_output.require_native_motion.assert_not_called()
         desktop.type_text.assert_not_called()
 
     def test_server_survives_client_disconnect_during_response(self) -> None:
@@ -331,7 +428,7 @@ class DesktopControlTests(unittest.TestCase):
                     desktop.click("left")
                 with self.assertRaisesRegex(ValueError, "Protected BattleGazer window"):
                     desktop.scroll(0, 120)
-                desktop._emit_scroll(0, 10)
+                desktop._emit_scroll(0, 10, False)
         self.assertNotIn(("click", (Button.left, 1)), mouse.calls)
         self.assertNotIn(("scroll", (0, 10)), mouse.calls)
         self.assertIn(("stop", ()), mouse.calls)
@@ -375,7 +472,7 @@ class DesktopControlTests(unittest.TestCase):
         desktop.protected_windows = (Window(0x300),)
         with patch("gaze_overlay.active_x11_window_id", return_value=0x300):
             with self.assertRaisesRegex(ValueError, "Protected BattleGazer window"):
-                desktop.assert_keyboard_target_allowed()
+                desktop.assert_focused_window_allowed()
 
     def test_active_x11_window_id_parses_root_property_and_fails_clearly(self) -> None:
         from gaze_overlay import active_x11_window_id
@@ -402,9 +499,9 @@ class DesktopControlTests(unittest.TestCase):
                     active_x11_window_id()
 
     def test_timed_scroller_stop_discards_remaining_deltas(self) -> None:
-        from gaze_overlay import TimedScroller
+        from gaze_overlay import TimedDeltas
         emitted = []
-        scroller = TimedScroller(lambda dx, dy: emitted.append((dx, dy)))
+        scroller = TimedDeltas(lambda dx, dy, done: emitted.append((dx, dy)))
         scroller.start(100, 100, 10)
         scroller.stop()
         scroller.tick()
@@ -555,11 +652,11 @@ class DesktopControlTests(unittest.TestCase):
     def test_timed_scroll_distributes_total_and_is_replaced_by_a_new_command(self) -> None:
         import time
         from PySide6.QtWidgets import QApplication
-        from gaze_overlay import TimedScroller
+        from gaze_overlay import TimedDeltas
 
         app = QApplication.instance() or QApplication([])
         events = []
-        scroller = TimedScroller(lambda dx, dy: events.append((dx, dy)))
+        scroller = TimedDeltas(lambda dx, dy, done: events.append((dx, dy)))
         scroller.start(0, -140, 0.24)
         self.assertEqual(events, [])
         deadline = time.monotonic() + 0.36

@@ -4,7 +4,8 @@
 Use --no-gaze to run conversation and desktop control without gaze models or cameras.
 
 Linux desktop dependencies: PySide6, opencv-python, mediapipe, numpy, torch,
-and pynput. Global Space/Enter listening generally requires an X11 session;
+and pynput. Native mouse motion needs X11, evdev and /dev/uinput access.
+Global Space/Enter listening generally requires an X11 session;
 Wayland may deny global input hooks or always-on-top surfaces.
 """
 
@@ -12,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import glob
@@ -59,20 +61,28 @@ SPECIAL_KEYS = {
     "page_up": "page_up", "page_down": "page_down",
 }
 MAX_CONTROL_LINE = 32 * 1024 * 1024
-INPUT_COMMANDS = {"move", "move_delta", "click", "scroll", "keys", "type"}
+INPUT_COMMANDS = {"move", "move_delta", "move_mouse_relative", "click", "scroll", "keys", "type"}
 DEFAULT_CHECKPOINT = Path.home() / ".config" / "battlegazer" / "gaze-cnn.pt"
 DEFAULT_LANDMARKER = Path("face_landmarker.task")
 
 
-def active_x11_window_id() -> int:
+def active_x11_window_id(display: object | None = None) -> int:
     session_type = os.environ.get("XDG_SESSION_TYPE", "").lower()
     qt_platform = os.environ.get("QT_QPA_PLATFORM", "").split(":", 1)[0].lower()
     wayland_display_only = bool(os.environ.get("WAYLAND_DISPLAY")) and not os.environ.get("DISPLAY")
     if session_type == "wayland" or qt_platform.startswith("wayland") or wayland_display_only:
         raise RuntimeError(
-            "Keyboard target protection cannot determine global focus on Wayland; "
+            "Input target protection cannot determine global focus on Wayland; "
             "reliable X11 _NET_ACTIVE_WINDOW information is required."
         )
+    if display is not None:
+        # Reuse an X connection rather than launching xprop on every animation frame.
+        from Xlib import Xatom
+        atom = display.intern_atom("_NET_ACTIVE_WINDOW", only_if_exists=True)
+        prop = display.screen().root.get_full_property(atom, Xatom.WINDOW) if atom else None
+        if prop is None or prop.format != 32 or len(prop.value) != 1 or not prop.value[0]:
+            raise RuntimeError("Cannot determine active desktop window from X11 _NET_ACTIVE_WINDOW")
+        return int(prop.value[0])
     try:
         output = subprocess.run(
             ["xprop", "-root", "_NET_ACTIVE_WINDOW"],
@@ -370,6 +380,19 @@ class DesktopController:
             return {"ok": False, "error": str(exc)}
 
 
+def checked_deltas(dx: object, dy: object, duration: object, units: str) -> tuple[int, int, float]:
+    for value, name in ((dx, "dx"), (dy, "dy")):
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(f"{name} must be an integer")
+    if dx == 0 and dy == 0:
+        raise ValueError("At least one delta must be non-zero")
+    if max(abs(dx), abs(dy)) > 2400:
+        raise ValueError(f"Distances must be within -2400..2400 {units}")
+    if isinstance(duration, bool) or not isinstance(duration, (int, float)) or not 0 <= duration <= 10:
+        raise ValueError("duration must be between 0 and 10 seconds")
+    return dx, dy, float(duration)
+
+
 class DesktopControlBridge(QObject):
     request = Signal(object)
 
@@ -385,11 +408,16 @@ class DesktopControlBridge(QObject):
         self.characters = 0
         self.type_timer = QTimer(self)
         self.type_timer.timeout.connect(self.type_tick)
+        self.motion: dict[str, object] | None = None
+        self.motion_window = 0
+        self.motion_display = None
+        self.motion_steps = TimedDeltas(self.motion_tick)
         self.request.connect(self.execute, Qt.ConnectionType.QueuedConnection)
 
     def stop_tools(self) -> None:
         self.cancelled.set()
         self.finish_typing({"ok": False, "cancelled": True})
+        self.finish_motion({"ok": False, "cancelled": True})
         self.controller.desktop.timed_scroller.stop()
         self.controller.desktop.key_hold.stop()
         self.controller.desktop.mouse_hold.stop()
@@ -413,6 +441,56 @@ class DesktopControlBridge(QObject):
         envelope, self.typing = self.typing, None
         if envelope is not None:
             self.finish(envelope, {**response, "characters": self.characters})
+
+    def start_motion(self, envelope: dict[str, object]) -> None:
+        request = envelope["request"]
+        dx, dy, duration = checked_deltas(request.get("dx"), request.get("dy"),
+                                           request.get("duration", 0), "mouse counts")
+        desktop = self.controller.desktop
+        desktop.mouse_output.require_native_motion()
+        self.motion_window = desktop.checked_motion_window()
+        if duration:
+            from Xlib.display import Display
+            self.motion_display = Display()
+        self.motion = envelope
+        self.motion_steps.start(dx, dy, duration)
+
+    def finish_motion(self, response: dict[str, object]) -> None:
+        envelope, self.motion = self.motion, None
+        if envelope is None:
+            return
+        self.motion_steps.stop()
+        display, self.motion_display = self.motion_display, None
+        if display is not None:
+            try:
+                display.close()
+            except Exception as exc:
+                if response.get("ok"):
+                    response = {"ok": False, "error": str(exc)}
+        self.finish(envelope, response)
+
+    def motion_tick(self, dx: int, dy: int, done: bool) -> None:
+        envelope = self.motion
+        if envelope is None:
+            return
+        desktop = self.controller.desktop
+        try:
+            if self.motion_display is not None:
+                if desktop.checked_motion_window(self.motion_display) != self.motion_window:
+                    raise ValueError("Active window changed during relative mouse motion")
+            if (self.stopped or envelope["generation"] != self.generation
+                    or envelope["cancelled"].is_set() or envelope["expired"].is_set()):
+                self.finish_motion({"ok": False, "cancelled": True})
+                return
+            if dx or dy:
+                desktop.mouse_output.move_relative(dx, dy)
+        except Exception as exc:
+            self.finish_motion({"ok": False, "error": str(exc)})
+            return
+        if done:
+            request = envelope["request"]
+            self.finish_motion({"ok": True, "dx": request["dx"], "dy": request["dy"],
+                                "duration": request.get("duration", 0), "units": "mouse_counts"})
 
     @Slot()
     def type_tick(self) -> None:
@@ -457,6 +535,13 @@ class DesktopControlBridge(QObject):
                 response = {"ok": True}
             elif not self.profile.allows_command(command):
                 response = {"ok": False, "error": f"{command} is disabled in the {self.profile.value} profile"}
+            elif command in INPUT_COMMANDS and self.motion is not None:
+                response = {"ok": False, "error": "Relative mouse motion is already active"}
+            elif command == "move_mouse_relative":
+                if self.typing is not None:
+                    raise ValueError("Typing is already active")
+                self.start_motion(envelope)
+                return
             elif command == "type" and isinstance(request.get("text"), str):
                 if self.typing is not None:
                     response = {"ok": False, "error": "Typing is already active"}
@@ -508,10 +593,10 @@ class TimedPress:
         self.cleanup.close()
 
 
-class TimedScroller(QObject):
-    def __init__(self, emit_scroll: object) -> None:
+class TimedDeltas(QObject):
+    def __init__(self, step: Callable[[int, int, bool], None]) -> None:
         super().__init__()
-        self.emit_scroll = emit_scroll
+        self.step = step
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
         self.started_at = 0.0
@@ -524,7 +609,7 @@ class TimedScroller(QObject):
         self.dx, self.dy = dx, dy
         self.sent_x = self.sent_y = 0
         if duration <= 0:
-            self.emit_scroll(self.dx, self.dy)
+            self.step(dx, dy, True)
             return
         self.started_at = time.monotonic()
         self.duration = duration
@@ -537,6 +622,8 @@ class TimedScroller(QObject):
 
     @Slot()
     def tick(self) -> None:
+        if not self.timer.isActive():
+            return
         fraction = min(1.0, max(0.0, (time.monotonic() - self.started_at) / self.duration))
         eased = fraction * fraction * (3.0 - 2.0 * fraction)
         target_x = round(self.dx * eased)
@@ -544,10 +631,11 @@ class TimedScroller(QObject):
         next_x = target_x - self.sent_x
         next_y = target_y - self.sent_y
         self.sent_x, self.sent_y = target_x, target_y
-        if next_x or next_y:
-            self.emit_scroll(next_x, next_y)
-        if fraction >= 1.0:
+        done = fraction >= 1.0
+        if done:
             self.timer.stop()
+        # Even a rounded zero step must check focus and deliver completion.
+        self.step(next_x, next_y, done)
 
 
 class DesktopSocketServer:
@@ -1117,7 +1205,7 @@ class OverlayApplication:
         self.latest: dict[str, tuple[np.ndarray, np.ndarray, float]] = {}
         self.last_pair: tuple[float, float] | None = None
         self.mouse_output = MouseOutput(self._emit_wheel_notches)
-        self.timed_scroller = TimedScroller(self._emit_scroll)
+        self.timed_scroller = TimedDeltas(self._emit_scroll)
         self.key_hold = TimedPress()
         self.mouse_hold = TimedPress()
         self.gaze_filter = OneEuroGazeFilter()
@@ -1456,7 +1544,9 @@ class OverlayApplication:
         from pynput.mouse import Controller
         Controller().scroll(dx, dy)
 
-    def _emit_scroll(self, dx: int, dy: int) -> None:
+    def _emit_scroll(self, dx: int, dy: int, done: bool) -> None:
+        if not (dx or dy):
+            return
         position = QCursor.pos()
         try:
             self.assert_mouse_target_allowed(position.x(), position.y())
@@ -1466,20 +1556,10 @@ class OverlayApplication:
         self.mouse_output.scroll(dx, dy)
 
     def scroll(self, dx: object, dy: object, duration: object = 0.35) -> dict[str, object]:
-        for value, name in ((dx, "dx"), (dy, "dy")):
-            if isinstance(value, bool) or not isinstance(value, int):
-                raise ValueError(f"{name} must be an integer")
-        if dx == 0 and dy == 0:
-            raise ValueError("At least one scroll delta must be non-zero")
-        if max(abs(dx), abs(dy)) > 2400:
-            raise ValueError("Scroll distances must be within -2400..2400 nominal pixels")
-        if isinstance(duration, bool) or not isinstance(duration, (int, float)) or not np.isfinite(duration):
-            raise ValueError("duration must be a finite number of seconds")
-        if not 0 <= duration <= 10:
-            raise ValueError("duration must be between 0 and 10 seconds")
+        dx, dy, duration = checked_deltas(dx, dy, duration, "nominal pixels")
         position = QCursor.pos()
         self.assert_mouse_target_allowed(position.x(), position.y())
-        self.timed_scroller.start(dx, dy, float(duration))
+        self.timed_scroller.start(dx, dy, duration)
         return {"dx": dx, "dy": dy, "duration": duration, "units": "nominal_pixels",
                 "high_resolution": self.mouse_output.high_resolution}
 
@@ -1487,7 +1567,7 @@ class OverlayApplication:
         if not isinstance(keys, list) or not keys or any(not isinstance(key, str) for key in keys):
             raise ValueError("keys must be a non-empty list of key names")
         duration = self._hold_duration(duration)
-        self.assert_keyboard_target_allowed()
+        self.assert_focused_window_allowed()
         from pynput.keyboard import Controller, Key
         modifiers = []
         for name in keys[:-1]:
@@ -1516,7 +1596,7 @@ class OverlayApplication:
     def type_text(self, text: object) -> dict[str, object]:
         if not isinstance(text, str):
             raise ValueError("text must be a string")
-        self.assert_keyboard_target_allowed()
+        self.assert_focused_window_allowed()
         from pynput.keyboard import Controller
         Controller().type(text)
         return {"characters": len(text)}
@@ -1537,7 +1617,15 @@ class OverlayApplication:
         if self.is_protected_point(x, y):
             raise ValueError("Protected BattleGazer window")
 
-    def assert_keyboard_target_allowed(self) -> None:
+    def checked_motion_window(self, display: object | None = None) -> int:
+        active_id = active_x11_window_id(display)
+        self.assert_focused_window_allowed(active_id)
+        # Counts are not screen pixels. Check the pointer, never compute an endpoint.
+        position = QCursor.pos()
+        self.assert_mouse_target_allowed(position.x(), position.y())
+        return active_id
+
+    def assert_focused_window_allowed(self, active_id: int | None = None) -> None:
         window = getattr(self, "conversation_window", None)
         if window is None:
             return
@@ -1598,7 +1686,8 @@ class OverlayApplication:
                     parent_getter = getattr(transient_parent, "transientParent", None)
                     transient_parent = parent_getter() if callable(parent_getter) else None
 
-        active_id = active_x11_window_id()
+        if active_id is None:
+            active_id = active_x11_window_id()
         if active_id in protected_ids:
             raise ValueError("Protected BattleGazer window")
 
@@ -1846,9 +1935,7 @@ class OverlayApplication:
         self.shutdown_complete = True
         self.timer.stop()
         self.snapshot_timer.stop()
-        self.timed_scroller.timer.stop()
-        self.key_hold.stop()
-        self.mouse_hold.stop()
+        self.control_bridge.set_enabled(False)
         self.mouse_output.close()
         self.bridge.stop()
         self.control_server.stop()
