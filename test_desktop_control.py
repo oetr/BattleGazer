@@ -177,6 +177,60 @@ class RelativeMotionTests(unittest.TestCase):
                 self.bridge.motion_steps.tick()
         self.assertEqual(self.output.move_relative.call_count, 1)
 
+    def test_takeover_cancels_active_and_late_drag_work_but_not_other_holds(self):
+        from test_mouse_buttons import fake_pointer, raw_event
+        display, events = fake_pointer(self)
+        turn = time.monotonic_ns()
+        for button in ("left", "right"):
+            self.assertTrue(self.request("mouse_down", button=button, mouse_turn=turn)["response"]["ok"])
+        pending = self.request(dx=100, dy=0, duration=1, mouse_turn=turn)
+        events.append(raw_event(1))
+        self.clock.return_value += 0.5
+        self.bridge.motion_steps.tick()
+        self.assertTrue(pending["response"]["cancelled"])
+        self.output.move_relative.assert_not_called()
+        for command in ("move", "move_delta", "move_mouse_relative", "mouse_down", "click"):
+            self.assertTrue(self.request(command, mouse_turn=turn)["response"]["cancelled"])
+        up = self.request("mouse_up", button="left", mouse_turn=turn)["response"]
+        self.assertFalse(up["released"])
+        self.assertEqual(up["held_buttons"], ["right"])
+        self.assertTrue(self.request("finish_mouse_turn", mouse_turn=turn)["response"]["ok"])
+        self.assertFalse(self.bridge.buttons.held)
+        self.assertTrue(self.request(dx=5, dy=0, mouse_turn=time.monotonic_ns())["response"]["ok"])
+        self.output.move_relative.assert_called_once_with(5, 0)
+
+    def test_explicit_up_can_end_timed_motion_and_stop_and_disable_release_once(self):
+        from Xlib import X
+        from test_mouse_buttons import fake_pointer
+        display, _ = fake_pointer(self)
+        for end in ("mouse_up", "stop_all_tools", "disable"):
+            display.xtest_fake_input.reset_mock()
+            self.assertTrue(self.request("mouse_down", button="middle")["response"]["ok"])
+            pending = self.request(dx=100, dy=0, duration=1)
+            if end == "disable":
+                self.bridge.set_enabled(False)
+            else:
+                self.assertTrue(self.request(end, button="middle")["response"]["ok"])
+                self.request("resume_tools")
+            self.assertTrue(pending["response"]["cancelled"])
+            self.assertEqual(display.xtest_fake_input.call_args_list,
+                             [call(X.ButtonPress, 2), call(X.ButtonRelease, 2)])
+        self.output.move_relative.assert_not_called()
+
+    def test_already_pressed_button_prevents_queued_drag_and_screenshot_click_move(self):
+        from Xlib import X
+        from test_mouse_buttons import fake_pointer
+        display, _ = fake_pointer(self)
+        display.screen().root.query_pointer.return_value.mask = X.Button1Mask
+        self.bridge.controller.desktop.move_pointer = Mock(return_value={})
+        result = self.request("move", click_button="left", monitor=0, x=1, y=2)["response"]
+        self.assertIn("already down", result["error"])
+        turn = time.monotonic_ns()
+        self.assertFalse(self.request("mouse_down", button="left", mouse_turn=turn)["response"]["ok"])
+        self.assertTrue(self.request("move", mouse_turn=turn)["response"]["cancelled"])
+        self.bridge.controller.desktop.move_pointer.assert_not_called()
+        display.xtest_fake_input.assert_not_called()
+
     def test_stop_discards_unsent_motion_and_blocks_new_input_until_resume(self):
         pending = self.request(dx=100, dy=0, duration=1)
         self.clock.return_value += 0.5
@@ -212,7 +266,8 @@ class DesktopControlTests(unittest.TestCase):
                 self.assertEqual(request("agent_state")["profile"], profile.value)
                 self.assertEqual(request("take_typed_messages")["messages"], [{"text": "hello"}])
                 for command in ("state", "screenshot_pointer", "click", "type", "scroll",
-                                "move_mouse_relative", "navigate_conversation"):
+                                "move_mouse_relative", "mouse_down", "mouse_up", "finish_mouse_turn",
+                                "navigate_conversation"):
                     self.assertFalse(request(command, text="blocked")["ok"], command)
                 self.assertIsNone(bridge.typing)
                 self.assertFalse(bridge.type_timer.isActive())
@@ -721,7 +776,8 @@ class DesktopControlTests(unittest.TestCase):
             desktop.timed_scroller = types.SimpleNamespace(start=lambda dx, dy, duration: mouse.scroll(dx, dy))
             desktop.mouse_output = types.SimpleNamespace(high_resolution=False)
             self.enterContext(patch("gaze_overlay.active_x11_window_id", return_value=0x200))
-            self.enterContext(patch("Xlib.display.Display"))
+            display = self.enterContext(patch("Xlib.display.Display")).return_value
+            display.screen().root.query_pointer.return_value.mask = 0
             desktop.key_hold = KeyHolds(desktop.assert_focused_window_allowed)
             desktop.mouse_hold = TimedPress()
             click_result = desktop.click("left")
@@ -935,11 +991,13 @@ class DesktopControlTests(unittest.TestCase):
         desktop.screen_geometries = geometries
         desktop.geometry = (-100, -50, 200, 130)
         desktop.filtered_point = (25, -20)
+        desktop.control_bridge = DesktopControlBridge(DesktopController(desktop))
         with patch("gaze_overlay.QCursor.pos", return_value=types.SimpleNamespace(x=lambda: -90, y=lambda: 10)):
             state = desktop.desktop_state()
         self.assertEqual(state, {
             "gaze": {"monitor": 1, "x": 25, "y": 30},
             "mouse": {"monitor": 0, "x": 10, "y": 10},
+            "held_buttons": [],
             "monitors": [
                 {"id": 0, "width": 100, "height": 80},
                 {"id": 1, "width": 100, "height": 80},

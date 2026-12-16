@@ -88,11 +88,11 @@ class MouseHoldsTests(unittest.TestCase):
         self.assertFalse(self.holds.held)
 
     def test_fallback_timer_ends_only_its_own_hold(self):
-        self.holds.down("middle", 1, self.check)
+        from PySide6.QtTest import QTest
+        with patch("mouse_buttons.HOLD_TIMEOUT_MS", 10):
+            self.holds.down("middle", 1, self.check)
         self.holds.down("right", 1, self.check)
-        _, timer = self.holds.held["middle"]
-        self.assertGreater(timer.remainingTime(), 60_000)
-        timer.timeout.emit()
+        QTest.qWait(50)
         self.interrupted.assert_called_once_with()
         self.send.assert_called_with(X.ButtonRelease, 2)
         self.assertEqual(list(self.holds.held), ["right"])

@@ -333,7 +333,7 @@ class QwenAgentTests(unittest.TestCase):
             self.assertEqual(answer, "Clicked.")
             self.assertEqual([command["command"] for command in desktop_commands], ["move", "click"])
             self.assertEqual(desktop_commands[0], {"command": "move", "monitor": 1,
-                                                   "x": 1230, "y": 920})
+                                                   "x": 1230, "y": 920, "click_button": "left"})
             screenshot_metadata = [message["content"][0]["text"]
                                   for message in requests[1]
                                   if message.get("name") in ("screenshot_monitor", "screenshot_gaze", "screenshot_pointer")]

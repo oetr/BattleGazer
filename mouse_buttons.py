@@ -66,8 +66,21 @@ class MouseHolds(QObject):
     def __init__(self, interrupted: Callable[[], None]) -> None:
         super().__init__()
         self.interrupted = interrupted
-        self.held: dict[str, tuple[int | None, QTimer]] = {}
+        self.held: dict[str, int | None] = {}
+        self.timers = {button: QTimer(self) for button in MOUSE_BUTTONS}
+        for timer in self.timers.values():
+            timer.setSingleShot(True)
+            timer.setTimerType(Qt.TimerType.PreciseTimer)
+            timer.timeout.connect(self._timeout)
         self.display = self.reader = None
+
+    @Slot()
+    def _timeout(self) -> None:
+        for button, timer in self.timers.items():
+            if timer is self.sender():
+                self._interrupt(button)
+                self.drain()
+                return
 
     def _sync(self) -> None:
         self.display.sync()
@@ -112,13 +125,9 @@ class MouseHolds(QObject):
             pointer = self.display.screen().root.query_pointer()
             check_target(pointer.root_x, pointer.root_y)
             check_released(button, pointer.mask)
-            timer = QTimer(self)
-            timer.setSingleShot(True)
-            timer.setTimerType(Qt.TimerType.PreciseTimer)
-            timer.timeout.connect(lambda: self._interrupt(button))
             # Register cleanup first: XTEST can fail after submitting the press.
-            self.held[button] = turn, timer
-            timer.start(HOLD_TIMEOUT_MS)
+            self.held[button] = turn
+            self.timers[button].start(HOLD_TIMEOUT_MS)
             self.display.xtest_fake_input(X.ButtonPress, number)
             self._sync()
         except Exception:
@@ -133,9 +142,8 @@ class MouseHolds(QObject):
             raise RuntimeError("Mouse hold was interrupted")
 
     def _release(self, button: str) -> None:
-        _, timer = self.held.pop(button)
-        timer.stop()
-        timer.deleteLater()
+        del self.held[button]
+        self.timers[button].stop()
         try:
             self.display.xtest_fake_input(X.ButtonRelease, button_number(button))
             self._sync()
@@ -144,7 +152,7 @@ class MouseHolds(QObject):
 
     def up(self, button: str, turn: int | None) -> bool:
         button_number(button)
-        if button not in self.held or self.held[button][0] != turn:
+        if button not in self.held or self.held[button] != turn:
             return False
         try:
             self._release(button)
@@ -153,7 +161,7 @@ class MouseHolds(QObject):
         return True
 
     def stop(self, turn: int | None = None) -> None:
-        for button, (owner, _) in list(self.held.items()):
+        for button, owner in list(self.held.items()):
             if turn is None or turn == owner:
                 try:
                     self._release(button)

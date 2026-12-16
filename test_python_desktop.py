@@ -56,6 +56,7 @@ class PythonDesktopTests(unittest.TestCase):
     def frame_desktop(self):
         desktop = object.__new__(OverlayApplication)
         desktop.filtered_point = None
+        desktop.control_bridge = self.bridge
         desktop.timed_scroller, desktop.key_hold, desktop.mouse_hold = Mock(), Mock(), Mock()
         desktop.geometry = (-640, 200, 640, 480)
         desktop.screen_geometries = [desktop.geometry]
@@ -101,6 +102,7 @@ class PythonDesktopTests(unittest.TestCase):
 
     @unittest.skipUnless(Path("/usr/bin/bwrap").exists(), "needs Bubblewrap")
     def test_binary_frames_retain_crop_metadata_and_use_job_local_clicks(self):
+        self.enterContext(patch("gaze_overlay.check_clickable"))
         desktop = self.frame_desktop()
         desktop.move_pointer = Mock(return_value={})
         desktop.click = Mock(return_value={})
@@ -176,6 +178,26 @@ for mode in ('desktop','combined','overlays'):
                 self.assertEqual(result, {"ok": True, "output": "(240, 320, 3)\n"})
             finally:
                 server.stop()
+
+    @unittest.skipUnless(Path("/usr/bin/bwrap").exists(), "needs Bubblewrap")
+    def test_control_holds_belong_to_turn_and_takeover_cancels_script(self):
+        from test_mouse_buttons import fake_pointer, raw_event
+        _, events = fake_pointer(self)
+        self.frame_desktop()
+        self.bridge.python_mode = "control"
+        turn = time.monotonic_ns()
+        code = "import battlegazer as bg\nbg.call('mouse_down', button='left')"
+        result = self.result(self.request("run_python", mouse_turn=turn, code=code))
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(list(self.bridge.buttons.held), ["left"])
+        self.assertTrue(self.request("mouse_up", button="left", mouse_turn=turn)["response"]["released"])
+        run = self.request("run_python", mouse_turn=turn, code=code + "\nwhile True: pass")
+        self.wait(lambda: "left" in self.bridge.buttons.held)
+        events.append(raw_event(1))
+        self.bridge.buttons.drain()
+        self.assertTrue(self.result(run)["cancelled"])
+        self.assertFalse(self.bridge.buttons.held)
+        self.assertTrue(self.request("run_python", mouse_turn=turn, code=code)["response"]["cancelled"])
 
     def test_requires_opt_in_desktop_profile_and_current_generation(self):
         self.assertFalse(self.script("print(1)", timeout=26)["response"]["ok"])
@@ -259,7 +281,8 @@ bg.call('press_keys', keys=['i'])
     @unittest.skipUnless(Path("/usr/bin/bwrap").exists(), "needs Bubblewrap")
     def test_broker_gates_tools_and_uses_existing_typing_path(self):
         result = self.result(self.script("""
-for name in ['click', 'resume_tools', 'run_python', 'take_typed_messages', 'type_text', 'press_keys']:
+for name in ['click', 'mouse_down', 'mouse_up', 'finish_mouse_turn', 'resume_tools',
+             'run_python', 'take_typed_messages', 'type_text', 'press_keys']:
     try:
         bg.call(name, text='blocked')
     except RuntimeError:

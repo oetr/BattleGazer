@@ -22,7 +22,7 @@ _COMPANION_ACTIONS = _COMPANION_GUI_ACTIONS | {"thinking_about", "set_status"}
 
 
 INPUT_TOOLS = {"move_pointer", "move_pointer_delta", "move_mouse_relative", "click",
-               "click_in_screenshot", "scroll", "press_keys", "type_text"}
+               "click_in_screenshot", "mouse_down", "mouse_up", "scroll", "press_keys", "type_text"}
 MAX_SCREENSHOT_CAPTURES = 10
 
 
@@ -67,9 +67,9 @@ def dispatch_action(name: str, arguments: dict, send: Callable[[dict], dict], ca
         if not (0 <= x < capture["width"] and 0 <= y < capture["height"]):
             return {"ok": False, "error": "Screenshot coordinates are outside the captured image"}
         region = capture["region"]
-        movement = dispatch_action("move_pointer", {
-            "monitor": capture["monitor"], "x": region["x"] + x, "y": region["y"] + y,
-        }, send, captures)
+        # Reject a conflicting click before the move itself drags the held button.
+        movement = send({"command": "move", "monitor": capture["monitor"], "x": region["x"] + x,
+                         "y": region["y"] + y, "click_button": arguments.get("button")})
         if not movement.get("ok"):
             return {"ok": False, "error": "Pointer movement failed; click was not sent",
                     "move_result": movement}
@@ -88,6 +88,8 @@ def dispatch_action(name: str, arguments: dict, send: Callable[[dict], dict], ca
         "move_pointer_delta": ("move_delta", {key: arguments.get(key) for key in ("dx", "dy")}),
         "move_mouse_relative": ("move_mouse_relative", {"dx": arguments.get("dx"), "dy": arguments.get("dy"),
                                                         "duration": arguments.get("duration", 0)}),
+        "mouse_down": ("mouse_down", {"button": arguments.get("button")}),
+        "mouse_up": ("mouse_up", {"button": arguments.get("button")}),
         "click": ("click", {"button": arguments.get("button"), "count": arguments.get("count", 1),
                             "duration": arguments.get("duration", 0)}),
         "scroll": ("scroll", {"dx": arguments.get("dx", 0), "dy": arguments.get("dy", 0),
@@ -189,6 +191,8 @@ def main() -> None:
     motion.add_argument("dx", type=int, help="horizontal counts (-2400..2400); positive is right")
     motion.add_argument("dy", type=int, help="vertical counts (-2400..2400); positive is down")
     motion.add_argument("--duration", type=float, default=0, help="seconds (0-10); default 0 sends one packet")
+    for action in ("mouse-down", "mouse-up"):
+        add_command(action).add_argument("button", choices=("left", "middle", "right"))
     click = add_command("click")
     click.add_argument("button", choices=("left", "middle", "right"))
     click.add_argument("--count", type=int, default=1, choices=(1, 2, 3))
@@ -233,6 +237,8 @@ def main() -> None:
         request.update(monitor=args.monitor, x=args.x, y=args.y)
     elif args.command == "move-delta":
         request.update(dx=args.dx, dy=args.dy)
+    elif args.command in ("mouse-down", "mouse-up"):
+        request.update(button=args.button)
     elif args.command == "click":
         request.update(button=args.button, count=args.count, duration=args.duration)
     elif args.command in ("scroll", "move-mouse-relative"):

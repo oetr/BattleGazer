@@ -15,7 +15,7 @@ import argparse
 import base64
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import closing, ExitStack
 import glob
 import json
 import os
@@ -33,6 +33,7 @@ import tempfile
 from typing import Sequence
 
 from desktop_control import ToolProfile
+from mouse_buttons import MouseHolds, button_number, check_released
 from python_sandbox import DEFAULT_SECONDS, MAX_PYTHON_KEYS, SandboxJob
 from smooth_scroll import MouseOutput
 
@@ -62,10 +63,10 @@ _CANDY_GRAYS = np.vstack((
 ))
 _CANDY_PRIMARIES = np.array([(0, 232, 255), (255, 91, 0), (105, 255, 0)], dtype=np.float32)
 
-MOUSE_BUTTONS = ("left", "middle", "right")
 KEY_ALIASES = {"control": "ctrl", "super": "cmd", "escape": "esc"}
 MAX_CONTROL_LINE = 32 * 1024 * 1024
-INPUT_COMMANDS = {"move", "move_delta", "move_mouse_relative", "click", "scroll", "keys", "type"}
+POINTER_COMMANDS = {"move", "move_delta", "move_mouse_relative", "click", "mouse_down"}
+INPUT_COMMANDS = POINTER_COMMANDS | {"mouse_up", "scroll", "keys", "type"}
 DEFAULT_CHECKPOINT = Path.home() / ".config" / "battlegazer" / "gaze-cnn.pt"
 DEFAULT_LANDMARKER = Path("face_landmarker.task")
 
@@ -431,6 +432,13 @@ def checked_deltas(dx: object, dy: object, duration: object, units: str) -> tupl
     return dx, dy, float(duration)
 
 
+def check_clickable(button: str) -> None:
+    from Xlib.display import Display
+
+    with closing(Display()) as display:
+        check_released(button, display.screen().root.query_pointer().mask)
+
+
 class DesktopControlBridge(QObject):
     request = Signal(object)
     python_done = Signal(object, object)
@@ -456,13 +464,26 @@ class DesktopControlBridge(QObject):
         self.motion_window = 0
         self.motion_display = None
         self.motion_steps = TimedDeltas(self.motion_tick)
+        self.buttons = MouseHolds(self.interrupt_drag)
+        self.mouse_cutoff = 0
         self.request.connect(self.execute, Qt.ConnectionType.QueuedConnection)
 
     def stop_tools(self) -> None:
         self.cancelled.set()
+        self.buttons.stop()
         if self.python_job is not None:
             self.finish_python(self.python_job, {"ok": False, "cancelled": True})
         self.stop_inputs()
+
+    def interrupt_drag(self) -> None:
+        # Both local processes use the same monotonic clock. Even a model reply
+        # arriving after takeover still carries the interrupted turn's start time.
+        self.mouse_cutoff = time.monotonic_ns()
+        cancelled = {"ok": False, "cancelled": True, "error": "Mouse hold interrupted"}
+        self.finish_motion(cancelled)
+        if self.python_mode == "control" and self.python_job is not None:
+            self.finish_python(self.python_job, cancelled)
+            self.stop_inputs()
 
     def stop_inputs(self) -> None:
         self.finish_typing({"ok": False, "cancelled": True})
@@ -484,7 +505,8 @@ class DesktopControlBridge(QObject):
         def send(command: dict) -> dict:
             job.check()
             generation = envelope["generation"]
-            child = {"request": {**command, "generation": generation}, "generation": generation,
+            child = {"request": {**command, "generation": generation, "mouse_turn": request.get("mouse_turn")},
+                     "generation": generation, "posted": envelope.get("posted", time.monotonic_ns()),
                      "cancelled": envelope["cancelled"], "expired": job.cancelled,
                      "job": job, "done": Event()}
             self.request.emit(child)
@@ -516,6 +538,7 @@ class DesktopControlBridge(QObject):
             if result.get("ok"):
                 self.controller.desktop.key_hold.stop()
             else:
+                self.buttons.stop(envelope["request"].get("mouse_turn"))
                 self.stop_inputs()
         self.controller.desktop.clear_overlays(temporary=True)
         self.finish(envelope, result)
@@ -576,6 +599,9 @@ class DesktopControlBridge(QObject):
             if self.motion_display is not None:
                 if desktop.checked_motion_window(self.motion_display) != self.motion_window:
                     raise ValueError("Active window changed during relative mouse motion")
+            self.buttons.drain()
+            if self.motion is not envelope:
+                return
             if (self.stopped or envelope["generation"] != self.generation
                     or envelope["cancelled"].is_set() or envelope["expired"].is_set()):
                 self.finish_motion({"ok": False, "cancelled": True})
@@ -614,6 +640,11 @@ class DesktopControlBridge(QObject):
             request = envelope["request"]
             command = request.get("command") if isinstance(request, dict) else None
             job = envelope.get("job")
+            turn = request.get("mouse_turn") if isinstance(request, dict) else None
+            posted = envelope.get("posted", time.monotonic_ns())
+            if turn is not None and (type(turn) is not int or not 0 < turn <= posted):
+                raise ValueError("Invalid mouse turn")
+            self.buttons.drain()
             if command == "agent_state":
                 response = {"ok": True, "stopped": self.stopped, "generation": self.generation,
                             "profile": self.profile.value}
@@ -638,13 +669,38 @@ class DesktopControlBridge(QObject):
                 response = {"ok": True}
             elif not self.profile.allows_command(command):
                 response = {"ok": False, "error": f"{command} is disabled in the {self.profile.value} profile"}
+            elif command == "finish_mouse_turn":
+                if turn is None:
+                    raise ValueError("Missing mouse turn")
+                self.mouse_cutoff = max(self.mouse_cutoff, turn)
+                self.buttons.stop(turn)
+                response = {"ok": True}
+            elif (command in POINTER_COMMANDS or command == "run_python" and self.python_mode == "control") and (
+                    turn or posted) <= self.mouse_cutoff:
+                response = {"ok": False, "cancelled": True, "error": "Mouse control interrupted for this turn"}
             elif command == "run_python":
                 self.start_python(envelope)
                 return
             elif command in INPUT_COMMANDS and self.python_job is not None and job is None:
                 response = {"ok": False, "error": "Python has the input lane"}
+            elif command == "mouse_up":
+                button = request.get("button")
+                released = self.buttons.up(button, turn)
+                if released:
+                    self.finish_motion({"ok": False, "cancelled": True})
+                response = {"ok": True, "button": button, "released": released,
+                            "held_buttons": list(self.buttons.held)}
             elif command in INPUT_COMMANDS and self.motion is not None:
                 response = {"ok": False, "error": "Relative mouse motion is already active"}
+            elif command == "mouse_down":
+                button = request.get("button")
+                try:
+                    self.buttons.down(button, turn, self.controller.desktop.assert_mouse_target_allowed)
+                except Exception:
+                    # A queued drag must not move a button already held by the user.
+                    self.mouse_cutoff = time.monotonic_ns()
+                    raise
+                response = {"ok": True, "button": button, "held_buttons": list(self.buttons.held)}
             elif command == "move_mouse_relative":
                 if self.typing is not None:
                     raise ValueError("Typing is already active")
@@ -659,6 +715,8 @@ class DesktopControlBridge(QObject):
                     self.type_timer.start(0)
                     return
             else:
+                if command == "move" and "click_button" in request:
+                    check_clickable(request["click_button"])
                 response = self.controller.dispatch(request, sandbox=job is not None)
         except Exception as exc:
             response = {"ok": False, "error": str(exc)}
@@ -899,13 +957,14 @@ class DesktopSocketServer:
                     try:
                         if len(line) > MAX_CONTROL_LINE or not line.endswith(b"\n"):
                             raise ValueError("Request line is too long")
+                        posted = time.monotonic_ns()
                         request = json.loads(line)
                         with self.bridge.lock:
                             generation, cancelled = self.bridge.generation, self.bridge.cancelled
                             if (isinstance(request, dict) and request.get("command") == "stop_all_tools"
                                     and request.get("generation", generation) == generation):
                                 cancelled.set()
-                        envelope = {"request": request, "done": Event(), "expired": Event(),
+                        envelope = {"request": request, "posted": posted, "done": Event(), "expired": Event(),
                                     "cancelled": cancelled, "generation": generation}
                         self.bridge.request.emit(envelope)
                         if not envelope["done"].wait(29):
@@ -1695,6 +1754,7 @@ class OverlayApplication:
         return {
             "gaze": gaze,
             "mouse": mouse,
+            "held_buttons": list(self.control_bridge.buttons.held),
             "monitors": [
                 {"id": index, "width": int(geometry[2]), "height": int(geometry[3])}
                 for index, geometry in enumerate(self.screen_geometries)
@@ -1733,8 +1793,7 @@ class OverlayApplication:
 
     def click(self, button: object, count: object = 1, duration: object = 0) -> dict[str, object]:
         from pynput.mouse import Button, Controller
-        if not isinstance(button, str) or button not in MOUSE_BUTTONS:
-            raise ValueError("button must be left, right, or middle")
+        button_number(button)
         if isinstance(count, bool) or not isinstance(count, int) or count not in (1, 2, 3):
             raise ValueError("count must be an integer from 1 to 3")
         duration = self._hold_duration(duration)
@@ -1743,10 +1802,11 @@ class OverlayApplication:
         mouse = Controller()
         position = mouse.position
         self.assert_mouse_target_allowed(*position)
+        self.mouse_hold.stop()
+        check_clickable(button)
         if duration:
             self.mouse_hold.start(mouse, [getattr(Button, button)], duration)
         else:
-            self.mouse_hold.stop()
             mouse.click(getattr(Button, button), count)
         mouse_local = global_to_monitor_local(self.screen_geometries, *position)
         return {"button": button, "count": count, "duration": duration,
