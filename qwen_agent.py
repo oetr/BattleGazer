@@ -781,7 +781,7 @@ def parse_codex_events(
 def codex_chat(messages: list[dict[str, object]], tools: list[dict[str, object]],
                model: str = CODEX_MODEL,
                on_usage: Callable[[dict[str, object]], None] | None = None,
-               *, session_id: str) -> dict[str, object]:
+               *, session_id: str, effort: str | None = None) -> dict[str, object]:
     auth = codex_auth()
     input_items = codex_input(messages)
     image_count = codex_input_image_count(input_items)
@@ -791,6 +791,8 @@ def codex_chat(messages: list[dict[str, object]], tools: list[dict[str, object]]
         "parallel_tool_calls": True,
         "prompt_cache_key": session_id,
     }
+    if effort is not None:
+        body["reasoning"] = {"effort": effort}
     headers = {
         "Content-Type": "application/json",
         "Authorization": f"Bearer {auth['access']}",
@@ -1164,10 +1166,11 @@ def estimate_codex_tokens(messages: list[dict[str, object]],
 def maybe_compact_codex(messages: list[dict[str, object]], compact_when: int,
                        model: str,
                        on_usage: Callable[[dict[str, object]], None] | None = None,
-                       *, session_id: str, tools: list[dict[str, object]] | None = None) -> bool:
+                       *, session_id: str, tools: list[dict[str, object]] | None = None,
+                       effort: str | None = None) -> bool:
     return compact_history(
         messages, lambda prompt, tools: codex_chat(
-            prompt, tools, model, on_usage, session_id=session_id,
+            prompt, tools, model, on_usage, session_id=session_id, effort=effort,
         ),
         lambda current: estimate_codex_tokens(current, tools), compact_when,
     )
@@ -1922,10 +1925,13 @@ def main() -> None:
     parser.add_argument("--backend", choices=("qwen", "deepseek", "codex"), default="qwen")
     parser.add_argument("--server", default=None, help="override the selected backend's chat-completions URL")
     parser.add_argument("--model", default=None, help="override the backend's model")
+    parser.add_argument("--effort", help="pass reasoning effort verbatim to Codex (default: model default)")
     parser.add_argument("--socket", type=Path, default=socket_path())
     parser.add_argument("--compact-when", type=int, default=DEFAULT_COMPACT_WHEN,
                         help="compact conversation history before this many tokens (default: 42000)")
     args = parser.parse_args()
+    if args.effort is not None and args.backend != "codex":
+        parser.error("--effort requires --backend codex")
     if args.compact_when < 1:
         parser.error("--compact-when must be a positive token count")
     control = AgentControl(args.socket)
@@ -1982,6 +1988,7 @@ def main() -> None:
     def compact_before_ask(current: list[dict[str, object]]) -> None:
         compacted = maybe_compact_codex(
             current, args.compact_when, model, record_usage, session_id=session_id, tools=tools,
+            effort=args.effort,
         ) if codex_backend else maybe_compact(
             current, server_url, args.compact_when, api_key, model, record_usage, tools=tools,
         )
@@ -2123,7 +2130,7 @@ def main() -> None:
             answer = run_turn(
                 history,
                 ask=(lambda messages, tools: codex_chat(
-                    messages, tools, model, record_usage, session_id=session_id,
+                    messages, tools, model, record_usage, session_id=session_id, effort=args.effort,
                 ))
                 if codex_backend else
                 (lambda messages, tools: chat(
