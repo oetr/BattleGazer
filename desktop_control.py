@@ -21,8 +21,9 @@ _COMPANION_GUI_ACTIONS = frozenset({"mute_microphone", "draw_overlay", "clear_ov
 _COMPANION_ACTIONS = _COMPANION_GUI_ACTIONS | {"thinking_about", "set_status"}
 
 
-INPUT_TOOLS = {"move_pointer", "move_pointer_delta", "move_mouse_relative", "click",
-               "click_in_screenshot", "mouse_down", "mouse_up", "scroll", "press_keys", "type_text"}
+POINTER_TOOLS = {"move_pointer", "move_pointer_delta", "move_mouse_relative", "click",
+                 "click_in_screenshot", "mouse_down", "mouse_up"}
+INPUT_TOOLS = POINTER_TOOLS | {"scroll", "press_keys", "type_text"}
 MAX_SCREENSHOT_CAPTURES = 10
 
 

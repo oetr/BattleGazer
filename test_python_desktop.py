@@ -148,13 +148,71 @@ for mode in ('desktop','combined','overlays'):
         self.assertIsNone(desktop.overlay.temporary_canvas)
         self.assertEqual(desktop.overlay.annotation_canvas, before)
 
+    def socket_turn(self, turn):
+        from agent_control import AgentControl
+
+        with tempfile.TemporaryDirectory() as directory, ThreadPoolExecutor(max_workers=1) as clients:
+            path = Path(directory) / "desktop.sock"
+            server = DesktopSocketServer(path, self.bridge)
+            server.start()
+            try:
+                future = clients.submit(lambda: turn(AgentControl(path)))
+                self.wait(future.done)
+                return future.result()
+            finally:
+                server.stop()
+
+    def test_socket_drag_survives_screenshot_and_inference_unless_user_takes_over(self):
+        from Xlib import X
+        import qwen_agent
+        from test_mouse_buttons import fake_pointer, raw_event
+
+        display, events = fake_pointer(self)
+        desktop = self.frame_desktop()
+        desktop.move_pointer_delta = Mock(return_value={})
+        desktop.capture_crop = Mock(return_value={"image": "image", "monitor": 0, "width": 1, "height": 1,
+                                                  "region": {"x": 3, "y": 4}})
+        self.enterContext(patch.object(qwen_agent, "_screenshot_captures", {}))
+        self.enterContext(patch.object(qwen_agent, "_next_capture_id", 1))
+
+        def batch(identifier, *steps):
+            calls = [{"name": name, "arguments": args} for name, args in steps]
+            return {"tool_calls": [{"id": identifier, "function": {"name": "run_tools",
+                    "arguments": json.dumps({"mode": "sequential", "calls": calls})}}]}
+
+        def turn(agent):
+            def ask(messages, tools):
+                if not messages:
+                    return batch("start", ("mouse_down", {"button": "left"}), ("screenshot_pointer", {}))
+                if messages[-1]["tool_call_id"] == "start":
+                    self.assertEqual(messages[-1]["content"][-1]["type"], "image_url")
+                    self.assertEqual(agent.send({"command": "state"})["held_buttons"], ["left"])
+                    if takeover:
+                        events.append(raw_event(1))
+                    return batch("end", ("move_pointer_delta", {"dx": 10, "dy": 0}),
+                                 ("mouse_up", {"button": "left"}))
+                results = json.loads(messages[-1]["content"])["results"]
+                self.assertEqual(results[0]["result"]["ok"], not takeover)
+                self.assertEqual(results[1]["result"]["released"], not takeover)
+                return {"content": "Done"}
+
+            qwen_agent.run_turn([], ask, lambda name, args: qwen_agent.call_desktop(name, args, agent.send),
+                                check_running=agent.check, on_conversation_event=lambda event: None)
+
+        for takeover in (False, True):
+            with self.subTest(takeover=takeover):
+                display.xtest_fake_input.reset_mock()
+                desktop.move_pointer_delta.reset_mock()
+                self.socket_turn(turn)
+                self.assertEqual(desktop.move_pointer_delta.call_count, 0 if takeover else 1)
+                self.assertEqual(display.xtest_fake_input.call_args_list,
+                                 [call(X.ButtonPress, 1), call(X.ButtonRelease, 1)])
+
     @unittest.skipUnless(Path("/usr/bin/bwrap").exists(), "needs Bubblewrap")
     def test_model_batch_runs_through_agent_control_and_returns_only_summary(self):
-        from agent_control import AgentControl
         from qwen_agent import call_desktop, run_turn
 
-        def turn():
-            agent = AgentControl(path)
+        def turn(agent):
             history = []
             step = {"name": "run_python", "arguments": {"code": (
                 "import battlegazer as bg\nprint(next(bg.frames(0, (0,0,320,240))).shape)")}}
@@ -167,17 +225,8 @@ for mode in ('desktop','combined','overlays'):
             return json.loads(next(m["content"] for m in history if m["role"] == "tool"))
 
         self.frame_desktop()
-        with tempfile.TemporaryDirectory() as directory, ThreadPoolExecutor(max_workers=1) as clients:
-            path = Path(directory) / "desktop.sock"
-            server = DesktopSocketServer(path, self.bridge)
-            server.start()
-            try:
-                future = clients.submit(turn)
-                self.wait(future.done)
-                result = future.result()["results"][0]["result"]
-                self.assertEqual(result, {"ok": True, "output": "(240, 320, 3)\n"})
-            finally:
-                server.stop()
+        result = self.socket_turn(turn)["results"][0]["result"]
+        self.assertEqual(result, {"ok": True, "output": "(240, 320, 3)\n"})
 
     @unittest.skipUnless(Path("/usr/bin/bwrap").exists(), "needs Bubblewrap")
     def test_control_holds_belong_to_turn_and_takeover_cancels_script(self):

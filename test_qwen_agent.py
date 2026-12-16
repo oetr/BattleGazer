@@ -7,7 +7,7 @@ from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
 from threading import Barrier, Event
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 import qwen_agent
 from qwen_agent import RemoteVoice, append_speech_events, compact_history, run_turn
@@ -63,6 +63,7 @@ class QwenAgentTests(unittest.TestCase):
                     self.assertIn(qwen_agent.MODEL_PROFILES[profile].reconsideration, messages[-1]["content"])
                     return {"tool_calls": [
                         call("click", {"button": "left"}), call("screenshot_monitor", {"monitor": 0}),
+                        call("mouse_down", {"button": "left"}), call("mouse_up", {"button": "left"}),
                         call("move_mouse_relative", {"dx": 0, "dy": -5}),
                         call("run_tools", {"mode": "sequential", "calls": [
                             {"name": "clear_overlays", "arguments": {}}, {"name": "click", "arguments": {}}]}),
@@ -284,7 +285,7 @@ class QwenAgentTests(unittest.TestCase):
         history = [{"role": "user", "content": "Move the mouse."}]
         answer = run_turn(history, ask, desktop)
         self.assertEqual(answer, "Done.")
-        self.assertEqual(actions, [("move_pointer", {"monitor": 1, "x": 12, "y": 34})])
+        self.assertEqual(actions, [("move_pointer", {"monitor": 1, "x": 12, "y": 34, "_mouse_turn": ANY})])
         self.assertEqual(requests[1][-1]["role"], "tool")
         self.assertIn('"mouse":{"monitor":1,"x":12,"y":34}', requests[1][-1]["content"])
 
@@ -292,6 +293,9 @@ class QwenAgentTests(unittest.TestCase):
         schemas = {item["function"]["name"]: item["function"]["parameters"] for item in qwen_agent.ACTION_TOOLS}
         self.assertEqual(schemas["move_pointer"]["required"], ["monitor", "x", "y"])
         self.assertEqual(schemas["move_mouse_relative"]["required"], ["dx", "dy"])
+        for action in ("mouse_down", "mouse_up"):
+            self.assertEqual(schemas[action]["required"], ["button"])
+            self.assertEqual(set(schemas[action]["properties"]["button"]["enum"]), {"left", "middle", "right"})
         self.assertEqual(schemas["draw_overlay"]["required"], ["monitor", "elements"])
         self.assertIn("monitor", schemas["screenshot_monitor"]["properties"])
         self.assertNotIn("move_pointer_relative", schemas)
@@ -333,7 +337,8 @@ class QwenAgentTests(unittest.TestCase):
             self.assertEqual(answer, "Clicked.")
             self.assertEqual([command["command"] for command in desktop_commands], ["move", "click"])
             self.assertEqual(desktop_commands[0], {"command": "move", "monitor": 1,
-                                                   "x": 1230, "y": 920, "click_button": "left"})
+                                                   "x": 1230, "y": 920, "click_button": "left", "mouse_turn": ANY})
+            self.assertEqual(desktop_commands[0]["mouse_turn"], desktop_commands[1]["mouse_turn"])
             screenshot_metadata = [message["content"][0]["text"]
                                   for message in requests[1]
                                   if message.get("name") in ("screenshot_monitor", "screenshot_gaze", "screenshot_pointer")]
@@ -478,12 +483,47 @@ class QwenAgentTests(unittest.TestCase):
         self.assertFalse(any('"id":"move"' in message.get("content", "")
                              for message in reconsideration_request if message["role"] == "user"))
 
+    def test_completed_press_is_cleaned_up_even_when_inference_fails_or_yields(self) -> None:
+        for end in ("Done.", "", RuntimeError("model failed"), qwen_agent.AgentStopped()):
+            with self.subTest(end=end):
+                sent = []
+
+                def send(request):
+                    sent.append(request)
+                    return {"ok": True}
+
+                def ask(messages, tools):
+                    if not sent:
+                        self.assertNotIn("finish_mouse_turn", json.dumps(tools))
+                        return {"tool_calls": [{"id": "hold", "function": {"name": "run_tools",
+                            "arguments": json.dumps({"mode": "sequential", "calls": [
+                                {"name": "mouse_down", "arguments": {"button": "right"}}]})}}]}
+                    self.assertNotIn("_mouse_turn", json.dumps(messages))
+                    self.assertEqual([r["command"] for r in sent], ["mouse_down"])
+                    if isinstance(end, Exception):
+                        raise end
+                    return {"content": end}
+
+                def run():
+                    return run_turn([], ask, lambda name, args: qwen_agent.call_desktop(name, args, send))
+
+                if isinstance(end, Exception):
+                    with self.assertRaises(type(end)):
+                        run()
+                else:
+                    self.assertEqual(run(), end or None)
+                turn = sent[0]["mouse_turn"]
+                self.assertEqual(sent, [{"command": "mouse_down", "button": "right", "mouse_turn": turn},
+                                        {"command": "finish_mouse_turn", "mouse_turn": turn}])
+
     def test_parallel_tools_overlap_but_input_actions_remain_serial(self) -> None:
         for actions, expected in (
                 ([("desktop_state", {}), ("clear_overlays", {})], ["start", "start", "end", "end"]),
                 ([("run_python", {"code": "print(1)"}), ("click", {"button": "left"})],
                  ["start", "end", "start", "end"]),
                 ([("move_mouse_relative", {"dx": -5, "dy": 0}), ("click", {"button": "right"})],
+                 ["start", "end", "start", "end"]),
+                ([("mouse_down", {"button": "left"}), ("mouse_up", {"button": "left"})],
                  ["start", "end", "start", "end"]),
                 ([("press_keys", {"keys": ["t"]}), ("type_text", {"text": "hello"})],
                  ["start", "end", "start", "end"])):
@@ -496,6 +536,8 @@ class QwenAgentTests(unittest.TestCase):
                     {"content": "Done."}))
 
                 def desktop(name, arguments):
+                    if name == "finish_mouse_turn":
+                        return {"ok": True}
                     events.append("start")
                     if name in ("desktop_state", "clear_overlays"):
                         barrier.wait(timeout=2)
@@ -752,8 +794,10 @@ class QwenAgentTests(unittest.TestCase):
 
                     run_turn([], ask, lambda name, args: (dispatched.append(name), {"ok": True})[1],
                              profile=profile, python_mode=mode)
-                    self.assertEqual(dispatched, ["desktop_state", "run_python"]
-                                     if enabled and len(script) == 1 else [])
+                    expected = ["desktop_state", "run_python"] if enabled and len(script) == 1 else []
+                    if expected and mode == "control":
+                        expected.append("finish_mouse_turn")
+                    self.assertEqual(dispatched, expected)
 
     def test_invalid_batches_are_rejected_before_any_action_runs(self) -> None:
         valid = {"mode": "sequential", "calls": [{"name": "desktop_state", "arguments": {}}]}

@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import base64
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 import json
 import os
@@ -24,7 +25,7 @@ from pathlib import Path
 from typing import Callable
 
 from agent_control import AgentControl, AgentStopped, ModelRequests
-from desktop_control import (INPUT_TOOLS, MAX_SCREENSHOT_CAPTURES, ToolProfile, dispatch_action,
+from desktop_control import (INPUT_TOOLS, MAX_SCREENSHOT_CAPTURES, POINTER_TOOLS, ToolProfile, dispatch_action,
                              input_delay, record_capture, send_command, socket_path)
 from python_sandbox import (DEFAULT_SECONDS, MAX_OUTPUT, MAX_PYTHON_KEYS, MAX_SECONDS, MAX_SOURCE,
                             OBSERVATION_TOOLS, validate_script)
@@ -200,6 +201,14 @@ DESKTOP_INSTRUCTIONS = (
     "to correct mistakes, or clear everything. "
     "move_pointer and draw_overlay use monitor-relative coordinates; every monitor starts at (0, 0). "
     "Use move_pointer for positions in a full-monitor view or otherwise known in monitor coordinates. "
+    "For a drag or continuous stroke, move to the start, call mouse_down, move through the desired "
+    "positions, then mouse_up the same button at the destination. Put known steps in one sequential "
+    "batch. mouse_down returns immediately; the hold persists across tools, screenshots, batches and "
+    "model requests within this task. You can inspect a screenshot before deciding the next move. "
+    "Check desktop_state.held_buttons for your holds and release them as soon as you finish. "
+    "Task end, Stop or a three-minute fallback releases outstanding holds; release can commit a drop. "
+    "A physical press of the held button gives the user control. Do not retry interrupted mouse work "
+    "in this turn. Use click for ordinary clicks, not on a held button. "
     "For camera control when a game captures the mouse, use move_mouse_relative, never desktop pointer "
     "positioning. Start with small counts and verify the view. For menus and inventory use ordinary "
     "pointer and screenshot tools instead. "
@@ -265,10 +274,12 @@ def tool(name: str, description: str, properties: dict[str, object] | None = Non
     }
 
 
+BUTTON_SCHEMA = {"type": "string", "enum": ["left", "right", "middle"]}
 ACTION_TOOLS = [
     tool("thinking_about", "Tell the user briefly what you are doing or what you will do next; share progress, not private reasoning.", {
         "message": {"type": "string", "minLength": 1}}, ["message"]),
-    tool("desktop_state", "Get monitor-relative gaze and pointer positions, plus monitor IDs and sizes."),
+    tool("desktop_state", "Get monitor-relative gaze and pointer positions, monitor IDs and sizes, "
+         "and held_buttons (the buttons currently held by the agent, not the user)."),
     tool("mute_microphone", "Mute the BattleGazer microphone. Cannot unmute it."),
     tool("set_conversation_geometry", "Move or resize the BattleGazer conversation window using native Qt geometry.", {
         "x": {"type": "integer"}, "y": {"type": "integer"},
@@ -282,7 +293,7 @@ ACTION_TOOLS = [
     tool("click_in_screenshot", "Click pixel coordinates within a specific screenshot, using its capture_id. x and y start at the image's top-left; the tool adds the crop origin. Do not add screenshot offsets yourself. Screenshots describe capture-time observations; inspect again if the interface may have changed. Optional duration holds the button for up to 1 second; default 0 releases immediately.", {
         "capture_id": {"type": "integer", "minimum": 1},
         "x": {"type": "integer", "minimum": 0}, "y": {"type": "integer", "minimum": 0},
-        "button": {"type": "string", "enum": ["left", "right", "middle"]},
+        "button": BUTTON_SCHEMA,
         "duration": {"type": "number", "minimum": 0, "maximum": 1}},
         ["capture_id", "x", "y", "button"]),
     tool("move_pointer_delta", "Offset the desktop pointer by pixels, not game camera input. The returned pointer position is monitor-relative.", {
@@ -294,9 +305,14 @@ ACTION_TOOLS = [
         "dx": {"type": "integer", "minimum": -2400, "maximum": 2400},
         "dy": {"type": "integer", "minimum": -2400, "maximum": 2400},
         "duration": {"type": "number", "minimum": 0, "maximum": 10}}, ["dx", "dy"]),
+    tool("mouse_down", "Press a button at the pointer and return immediately. It stays down across batches "
+         "and screenshots for dragging. Release with mouse_up when finished. Do not press a held button.",
+         {"button": BUTTON_SCHEMA}, ["button"]),
+    tool("mouse_up", "Release only this task's hold on a button at the current pointer position. "
+         "This can drop an item. No effect if not held.", {"button": BUTTON_SCHEMA}, ["button"]),
     tool("click", "Click at the pointer. The returned pointer position is monitor-relative. left, right, or middle; count=2 double-clicks. "
          "Optional duration holds the button for up to 1 second and requires count=1; default 0 releases immediately.", {
-        "button": {"type": "string", "enum": ["left", "right", "middle"]},
+        "button": BUTTON_SCHEMA,
         "count": {"type": "integer", "minimum": 1, "maximum": 3},
         "duration": {"type": "number", "minimum": 0, "maximum": 1}}, ["button"]),
     tool("scroll", "Scroll at the pointer by a total approximate pixel distance, not wheel steps. "
@@ -405,8 +421,15 @@ def register_screenshot(result: dict[str, object]) -> dict[str, object]:
 
 def call_desktop(name: str, arguments: dict[str, object],
                  send: Callable[..., dict[str, object]] = send_command) -> dict[str, object]:
+    def forward(request: dict) -> dict:
+        if "_mouse_turn" in arguments:
+            request["mouse_turn"] = arguments["_mouse_turn"]
+        return send(request)
+
     try:
-        return dispatch_action(name, arguments, send, _screenshot_captures)
+        if name == "finish_mouse_turn":
+            return forward({"command": name})
+        return dispatch_action(name, arguments, forward, _screenshot_captures)
     except (OSError, RuntimeError, ValueError) as exc:
         return {"ok": False, "error": str(exc)}
 
@@ -1129,6 +1152,12 @@ def tool_details(name: str, arguments: dict[str, object], result: dict[str, obje
             return f"monitor {value}"
         return "monitor unknown"
 
+    if name in ("mouse_down", "mouse_up"):
+        if result.get("error"):
+            return str(result["error"])
+        action = "hold" if name == "mouse_down" else "release"
+        button = arguments.get("button")
+        return f"{button} not held" if result.get("released") is False else f"{action} {button} mouse button"
     if name == "click":
         count = arguments.get("count", 1)
         action = f"{arguments.get('button', 'left')} click" + (f" x{count}" if count != 1 else "") + hold_suffix
@@ -1177,7 +1206,8 @@ def tool_details(name: str, arguments: dict[str, object], result: dict[str, obje
     if name == "desktop_state":
         gaze = point(result.get("gaze")) or "unavailable"
         mouse = point(result.get("mouse")) or "unavailable"
-        return f"gaze at {gaze}, pointer at {mouse}"
+        held = ", ".join(result.get("held_buttons", []))
+        return f"gaze at {gaze}, pointer at {mouse}" + (f", holding {held}" if held else "")
     if name == "thinking_about":
         return str(arguments.get("message", ""))
     if name == "draw_overlay":
@@ -1249,8 +1279,9 @@ def select_profile(profile: ToolProfile, python_mode: str | None) -> ModelProfil
     if profile is not ToolProfile.DESKTOP or python_mode not in ("observe", "control"):
         return base
     allowed = OBSERVATION_TOOLS | INPUT_TOOLS if python_mode == "control" else OBSERVATION_TOOLS
-    key_help = (f"Hold at most {MAX_PYTHON_KEYS} keys at once; script exit releases all keys. "
-                if python_mode == "control" else "")
+    input_help = (f"Hold at most {MAX_PYTHON_KEYS} keys at once; script exit releases all keys. "
+                  "mouse_down holds belong to the task and survive successful script exit; use mouse_up. "
+                  if python_mode == "control" else "")
     python = tool("run_python", (
         "Run a short Python 3 script for local analysis or a frame-dependent loop. Fresh isolated runtime, "
         "NumPy and cv2, no host files, processes, network or direct display. import battlegazer as bg; "
@@ -1260,7 +1291,7 @@ def select_profile(profile: ToolProfile, python_mode: str | None) -> ModelProfil
         "script-local capture_id. bg.frames(monitor=0, region=(x,y,width,height), fps=30) yields RGB arrays "
         "up to 60 fps. Use small crops. Drawing and clearing affect only the temporary script layer. "
         "The script shares the input lane; input, if enabled, is real. Stop terminates the script. "
-        f"{key_help}"
+        f"{input_help}"
         f"Finish before timeout ({DEFAULT_SECONDS}s default); print a concise result (output limit {MAX_OUTPUT} bytes)."
     ), {"code": {"type": "string", "minLength": 1, "maxLength": MAX_SOURCE},
         "timeout": {"type": "integer", "minimum": 1, "maximum": MAX_SECONDS}}, ["code"])
@@ -1369,6 +1400,8 @@ def run_turn(messages: list[dict[str, object]],
              check_running: Callable[[], None] = lambda: None,
              profile: ToolProfile = ToolProfile.DESKTOP, python_mode: str | None = None) -> str | None:
     model_profile = select_profile(profile, python_mode)
+    mouse_turn = time.monotonic_ns()
+    mouse_cleanup = False
 
     def is_stop(call: dict[str, object]) -> bool:
         return profile is ToolProfile.DESKTOP and call.get("function", {}).get("name") == "stop_all_tools"
@@ -1644,6 +1677,9 @@ def run_turn(messages: list[dict[str, object]],
         if cancelled.is_set():
             return {"ok": False, "cancelled": True}
         try:
+            if name in POINTER_TOOLS or name == "run_python" and python_mode == "control":
+                # Stamp the transport copy, never the arguments recorded in model history.
+                arguments = {**arguments, "_mouse_turn": mouse_turn}
             result = desktop(name, arguments)
             if cancelled.is_set():
                 return {**result, "ok": False, "cancelled": True}
@@ -1662,7 +1698,15 @@ def run_turn(messages: list[dict[str, object]],
         desktop_paused = True
         return desktop("stop_all_tools", {})
 
-    with ThreadPoolExecutor(max_workers=4, thread_name_prefix="agent-tool") as executor:
+    def finish_mouse_turn() -> None:
+        try:
+            result = desktop("finish_mouse_turn", {"_mouse_turn": mouse_turn})
+            if not result.get("ok") and not result.get("cancelled"):
+                print(f"Could not release mouse holds: {result.get('error', 'unknown error')}", file=sys.stderr)
+        except Exception as exc:
+            print(f"Could not release mouse holds: {exc}", file=sys.stderr)
+
+    with ExitStack() as cleanup, ThreadPoolExecutor(max_workers=4, thread_name_prefix="agent-tool") as executor:
         try:
             while True:
                 check_running()
@@ -1738,7 +1782,8 @@ def run_turn(messages: list[dict[str, object]],
                 check_running()
                 pending_calls.pop(0)
                 calls += 1
-                if not profile.allows_action(name) or (name == "run_python" and batch is None):
+                if (name == "finish_mouse_turn" or not profile.allows_action(name)
+                        or name == "run_python" and batch is None):
                     error = ("run_python requires an enabled run_tools batch" if name == "run_python"
                              else f"{name} is disabled in the {profile.value} profile")
                     finish_call(call, {}, {"ok": False, "error": error})
@@ -1815,6 +1860,11 @@ def run_turn(messages: list[dict[str, object]],
                 elif name == "listen":
                     result = listen(arguments)
                 else:
+                    # Register before submission: the desktop may press even if its reply is lost.
+                    if not mouse_cleanup and (name == "mouse_down"
+                                              or name == "run_python" and python_mode == "control"):
+                        cleanup.callback(finish_mouse_turn)
+                        mouse_cleanup = True
                     cancelled = Event()
                     future = executor.submit(perform, name, arguments, cancelled)
                     running[future] = (call, arguments, cancelled)
@@ -1868,7 +1918,7 @@ def short_action(name: str, arguments: dict[str, object]) -> str:
         return f"move delta {arguments.get('dx')} {arguments.get('dy')}"
     if name == "move_mouse_relative":
         return f"relative mouse {tool_details(name, arguments, {})}"
-    if name == "press_keys":
+    if name in ("press_keys", "mouse_down", "mouse_up"):
         return tool_details(name, arguments, {})
     if name == "type_text":
         text = str(arguments.get("text", ""))
@@ -2003,6 +2053,8 @@ def main() -> None:
         update_status(status["user"], status["agent"], action_text, send)
 
     def desktop(name: str, arguments: dict[str, object]) -> dict[str, object]:
+        if name == "finish_mouse_turn":
+            return call_desktop(name, arguments, send)
         action = short_action(name, arguments)
         show_status(agent="working", action=action)
         result = call_desktop(name, arguments, send)
