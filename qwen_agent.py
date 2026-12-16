@@ -309,7 +309,8 @@ ACTION_TOOLS = [
          "and screenshots for dragging. Release with mouse_up when finished. Do not press a held button.",
          {"button": BUTTON_SCHEMA}, ["button"]),
     tool("mouse_up", "Release only this task's hold on a button at the current pointer position. "
-         "This can drop an item. No effect if not held.", {"button": BUTTON_SCHEMA}, ["button"]),
+         "This can drop an item. No effect if not held. A parallel release can interrupt timed "
+         "move_mouse_relative; use sequential to finish moving before release.", {"button": BUTTON_SCHEMA}, ["button"]),
     tool("click", "Click at the pointer. The returned pointer position is monitor-relative. left, right, or middle; count=2 double-clicks. "
          "Optional duration holds the button for up to 1 second and requires count=1; default 0 releases immediately.", {
         "button": BUTTON_SCHEMA,
@@ -390,7 +391,8 @@ def desktop_tools(functions: dict) -> list[dict]:
          "Use for all desktop actions, including one action. Include thinking_about first when announcing "
          "work. sequential waits for each action to finish before the next; use it for opening a field, "
          "typing, then Enter. parallel overlaps independent actions, up to four at once; keyboard/mouse "
-         "actions always share one input lane. Results are reported per action, in input order. "
+         "actions share one input lane except mouse_up can interrupt timed relative motion. "
+         "Results are reported per action, in input order. "
          "delay_ms defaults to 0 (range 0-1000): sequential waits this long after an action finishes "
          "before the next; parallel spaces action launches. No delay before the first or after the last. "
          "Delays remain interruptible by speech and stop_all_tools. "
@@ -1698,6 +1700,17 @@ def run_turn(messages: list[dict[str, object]],
         desktop_paused = True
         return desktop("stop_all_tools", {})
 
+    def input_busy(name: str) -> bool:
+        if name not in INPUT_LANE:
+            return False
+        for active, args, _ in running.values():
+            other = active.get("function", {}).get("name")
+            if name == "mouse_up" and other == "move_mouse_relative" and args.get("duration"):
+                continue  # The bridge ends active motion when the held button is released.
+            if other in INPUT_LANE:
+                return True
+        return False
+
     def finish_mouse_turn() -> None:
         try:
             result = desktop("finish_mouse_turn", {"_mouse_turn": mouse_turn})
@@ -1770,9 +1783,7 @@ def run_turn(messages: list[dict[str, object]],
                 control = is_stop(call) or name == "thinking_about" and batch is None
                 if not control and (desktop_paused or running and (
                         execution_mode == "sequential" or len(running) == 4 or name == "listen"
-                        or name in INPUT_LANE and any(
-                            active.get("function", {}).get("name") in INPUT_LANE
-                            for active, _, _ in running.values()))):
+                        or input_busy(name))):
                     continue
                 if batch is not None and batch.ready_at > time.monotonic():
                     time.sleep(min(0.02, max(0, batch.ready_at - time.monotonic())))

@@ -552,6 +552,28 @@ class QwenAgentTests(unittest.TestCase):
                 self.assertTrue(all(json.loads(message["content"])["ok"]
                                     for message in history if message.get("role") == "tool"))
 
+    def test_only_parallel_release_can_interrupt_timed_motion(self) -> None:
+        for mode in ("parallel", "sequential"):
+            with self.subTest(mode=mode):
+                released = Event()
+                interrupted = []
+                steps = [{"name": "mouse_down", "arguments": {"button": "left"}},
+                         {"name": "move_mouse_relative", "arguments": {"dx": 30, "dy": 0, "duration": 1}},
+                         {"name": "mouse_up", "arguments": {"button": "left"}}]
+                replies = iter(({"tool_calls": [{"id": "drag", "function": {"name": "run_tools",
+                                "arguments": json.dumps({"mode": mode, "calls": steps})}}]}, {"content": "Done"}))
+
+                def desktop(name, args):
+                    if name == "move_mouse_relative":
+                        interrupted.append(released.wait(1 if mode == "parallel" else 0.1))
+                    if name == "mouse_up":
+                        released.set()
+                    return {"ok": True}
+
+                run_turn([], lambda messages, tools: next(replies), desktop)
+                self.assertEqual(interrupted, [mode == "parallel"])
+                self.assertTrue(released.is_set())
+
     def test_kill_discards_inference_and_cancels_active_batches(self) -> None:
         for phase in ("inference", "tools"):
             with self.subTest(phase=phase):
