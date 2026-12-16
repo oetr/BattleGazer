@@ -26,8 +26,8 @@ from typing import Callable
 from agent_control import AgentControl, AgentStopped, ModelRequests
 from desktop_control import (INPUT_TOOLS, MAX_SCREENSHOT_CAPTURES, ToolProfile, dispatch_action,
                              input_delay, record_capture, send_command, socket_path)
-from python_sandbox import (DEFAULT_SECONDS, MAX_OUTPUT, MAX_SECONDS, MAX_SOURCE, OBSERVATION_TOOLS,
-                            validate_script)
+from python_sandbox import (DEFAULT_SECONDS, MAX_OUTPUT, MAX_PYTHON_KEYS, MAX_SECONDS, MAX_SOURCE,
+                            OBSERVATION_TOOLS, validate_script)
 from conversation_window import ConversationHistory
 from voice_input import SpeechEvent
 
@@ -307,8 +307,13 @@ ACTION_TOOLS = [
         "dy": {"type": "integer", "minimum": -2400, "maximum": 2400},
         "duration": {"type": "number", "minimum": 0, "maximum": 10}}),
     tool("press_keys", "Press keys together, e.g. [up, left], [w, a], [ctrl, c], [shift, tab]. "
-         "Optional duration holds the combination for up to 1 second; default 0 releases immediately.", {
+         "Default action=press taps or waits for duration (0-1 second). action=hold starts or extends "
+         "a hold and returns immediately; specify 0 < duration <= 1. Renew before expiry for continuous "
+         "input without re-pressing. For steering, hold [up], press [left] for 0.3s, then release [up]. "
+         "action=release lifts only the named keys; omit duration. Stop, focus changes, typing and "
+         "control script boundaries clear holds.", {
         "keys": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+        "action": {"type": "string", "enum": ["press", "hold", "release"]},
         "duration": {"type": "number", "minimum": 0, "maximum": 1}}, ["keys"]),
     tool("type_text", "Type literal text into the focused application.", {
         "text": {"type": "string"}}, ["text"]),
@@ -1137,7 +1142,9 @@ def tool_details(name: str, arguments: dict[str, object], result: dict[str, obje
     if name == "press_keys":
         keys = arguments.get("keys", [])
         keys = "+".join(map(str, keys)) if isinstance(keys, list) else str(keys)
-        return f"keys: {keys}{hold_suffix}"
+        action = arguments.get("action", "press")
+        label = "keys" if action == "press" else f"{action} keys"
+        return f"{label}: {keys}{hold_suffix}"
     if name == "move_pointer":
         position = result.get("mouse")
         if isinstance(position, dict):
@@ -1242,6 +1249,8 @@ def select_profile(profile: ToolProfile, python_mode: str | None) -> ModelProfil
     if profile is not ToolProfile.DESKTOP or python_mode not in ("observe", "control"):
         return base
     allowed = OBSERVATION_TOOLS | INPUT_TOOLS if python_mode == "control" else OBSERVATION_TOOLS
+    key_help = (f"Hold at most {MAX_PYTHON_KEYS} keys at once; script exit releases all keys. "
+                if python_mode == "control" else "")
     python = tool("run_python", (
         "Run a short Python 3 script for local analysis or a frame-dependent loop. Fresh isolated runtime, "
         "NumPy and cv2, no host files, processes, network or direct display. import battlegazer as bg; "
@@ -1251,6 +1260,7 @@ def select_profile(profile: ToolProfile, python_mode: str | None) -> ModelProfil
         "script-local capture_id. bg.frames(monitor=0, region=(x,y,width,height), fps=30) yields RGB arrays "
         "up to 60 fps. Use small crops. Drawing and clearing affect only the temporary script layer. "
         "The script shares the input lane; input, if enabled, is real. Stop terminates the script. "
+        f"{key_help}"
         f"Finish before timeout ({DEFAULT_SECONDS}s default); print a concise result (output limit {MAX_OUTPUT} bytes)."
     ), {"code": {"type": "string", "minLength": 1, "maxLength": MAX_SOURCE},
         "timeout": {"type": "integer", "minimum": 1, "maximum": MAX_SECONDS}}, ["code"])
@@ -1859,9 +1869,7 @@ def short_action(name: str, arguments: dict[str, object]) -> str:
     if name == "move_mouse_relative":
         return f"relative mouse {tool_details(name, arguments, {})}"
     if name == "press_keys":
-        keys = arguments.get("keys", [])
-        keys = "+".join(map(str, keys)) if isinstance(keys, list) else str(keys)
-        return f"keys {keys}{hold_suffix}"
+        return tool_details(name, arguments, {})
     if name == "type_text":
         text = str(arguments.get("text", ""))
         return f"type {text[:48]}"

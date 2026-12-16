@@ -27,6 +27,8 @@ MAX_SCREENSHOT_CAPTURES = 10
 
 
 def input_delay(name: str, arguments: dict) -> float:
+    if name == "press_keys" and arguments.get("action") in ("hold", "release"):
+        return 0
     # Native motion and typing already wait for completion on the desktop bridge.
     if name in ("scroll", "press_keys", "click", "click_in_screenshot"):
         duration = arguments.get("duration", 0.35 if name == "scroll" else 0)
@@ -90,7 +92,8 @@ def dispatch_action(name: str, arguments: dict, send: Callable[[dict], dict], ca
                             "duration": arguments.get("duration", 0)}),
         "scroll": ("scroll", {"dx": arguments.get("dx", 0), "dy": arguments.get("dy", 0),
                               "duration": arguments.get("duration", 0.35)}),
-        "press_keys": ("keys", {"keys": arguments.get("keys"), "duration": arguments.get("duration", 0)}),
+        "press_keys": ("keys", {"keys": arguments.get("keys"), "duration": arguments.get("duration", 0),
+                                "action": arguments.get("action", "press")}),
         "type_text": ("type", {"text": arguments.get("text")}),
         "screenshot_gaze": ("screenshot_gaze", {"mode": arguments.get("mode", "desktop")}),
         "screenshot_pointer": ("screenshot_pointer", {"mode": arguments.get("mode", "desktop")}),

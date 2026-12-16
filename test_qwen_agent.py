@@ -848,10 +848,12 @@ class QwenAgentTests(unittest.TestCase):
             for message in requests[0]
         ))
 
-    def test_timed_inputs_finish_before_the_next_model_step(self) -> None:
-        for name, arguments, duration in (
+    def test_only_blocking_inputs_wait_before_the_next_model_step(self) -> None:
+        for name, arguments, delay in (
                 ("scroll", {"dy": -120, "duration": 4}, 4),
                 ("press_keys", {"keys": ["down"], "duration": 0.5}, 0.5),
+                ("press_keys", {"keys": ["up"], "action": "hold", "duration": 1}, 0),
+                ("press_keys", {"keys": ["up"], "action": "release"}, 0),
                 ("press_keys", {"keys": ["down"]}, 0),
                 ("click", {"button": "left", "duration": 0.5}, 0.5),
                 ("click", {"button": "left"}, 0),
@@ -859,6 +861,7 @@ class QwenAgentTests(unittest.TestCase):
                                          "button": "left", "duration": 0.5}, 0.5)):
             with self.subTest(name=name, arguments=arguments):
                 events = []
+                sent = []
                 responses = iter((
                     {"tool_calls": [{"id": "input-1", "function": {
                         "name": name, "arguments": json.dumps(arguments)}}]},
@@ -873,7 +876,7 @@ class QwenAgentTests(unittest.TestCase):
                     if request["command"] == "move":
                         return {"ok": True}
                     events.append("desktop")
-                    self.assertEqual(request["duration"], duration)
+                    sent.append(request)
                     return {"ok": True}
 
                 with patch.object(qwen_agent, "Event") as event, patch.dict(qwen_agent._screenshot_captures, {
@@ -881,13 +884,16 @@ class QwenAgentTests(unittest.TestCase):
                     event.return_value.is_set.return_value = False
                     event.return_value.wait.side_effect = lambda seconds: (events.append("finished"), False)[1]
                     answer = run_turn([], ask, lambda name, args: qwen_agent.call_desktop(name, args, send))
-                    if duration:
-                        event.return_value.wait.assert_called_once_with(duration)
+                    if delay:
+                        event.return_value.wait.assert_called_once_with(delay)
                     else:
                         event.return_value.wait.assert_not_called()
 
                 self.assertEqual(answer, "Done.")
-                self.assertEqual(events, ["ask", "desktop"] + (["finished"] if duration else []) + ["ask"])
+                self.assertEqual(sent[0]["duration"], arguments.get("duration", 0))
+                if name == "press_keys":
+                    self.assertEqual(sent[0]["action"], arguments.get("action", "press"))
+                self.assertEqual(events, ["ask", "desktop"] + (["finished"] if delay else []) + ["ask"])
 
     def test_tool_names_and_results_are_printed(self) -> None:
         responses = iter((

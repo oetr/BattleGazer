@@ -478,6 +478,8 @@ class DesktopControlBridge(QObject):
         if self.python_job is not None or self.typing is not None or self.motion is not None:
             raise RuntimeError("Another Python or input action is active")
         job = SandboxJob(request.get("code"), request.get("timeout", DEFAULT_SECONDS))
+        if self.python_mode == "control":
+            self.controller.desktop.key_hold.stop()
 
         def send(command: dict) -> dict:
             job.check()
@@ -510,9 +512,12 @@ class DesktopControlBridge(QObject):
         job.cancelled.set()
         envelope = self.python_envelope
         self.python_job = self.python_envelope = None
+        if self.python_mode == "control" and not result.get("cancelled"):
+            if result.get("ok"):
+                self.controller.desktop.key_hold.stop()
+            else:
+                self.stop_inputs()
         self.controller.desktop.clear_overlays(temporary=True)
-        if not result.get("ok") and not result.get("cancelled") and self.python_mode == "control":
-            self.stop_inputs()
         self.finish(envelope, result)
 
     def set_enabled(self, enabled: bool) -> None:

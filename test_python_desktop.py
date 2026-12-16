@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from enum import Enum
 import json
 import os
 from pathlib import Path
@@ -9,7 +10,7 @@ import tempfile
 from threading import Event
 import time
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QRect, Qt
@@ -17,7 +18,8 @@ from PySide6.QtGui import QColor, QImage
 from PySide6.QtWidgets import QApplication
 
 from desktop_control import ToolProfile
-from gaze_overlay import DesktopController, DesktopControlBridge, DesktopSocketServer, GazeOverlay, OverlayApplication
+from gaze_overlay import (DesktopController, DesktopControlBridge, DesktopSocketServer, GazeOverlay,
+                          KeyHolds, OverlayApplication)
 
 
 class PythonDesktopTests(unittest.TestCase):
@@ -219,9 +221,45 @@ for mode in ('desktop','combined','overlays'):
         self.desktop.desktop_state.assert_not_called()
 
     @unittest.skipUnless(Path("/usr/bin/bwrap").exists(), "needs Bubblewrap")
+    def test_control_script_steers_while_accelerating_and_releases_keys_on_exit(self):
+        desktop = self.frame_desktop()
+        desktop.application = self.app
+        desktop.key_hold = KeyHolds(desktop.assert_focused_window_allowed)
+        self.bridge.python_mode = "control"
+        key = Enum("Key", "up left right")
+        keyboard = Mock()
+        self.enterContext(patch.dict("sys.modules", {"pynput.keyboard": Mock(Key=key, Controller=lambda: keyboard)}))
+        self.enterContext(patch("gaze_overlay.active_x11_window_id", return_value=0x200))
+        self.enterContext(patch("Xlib.display.Display"))
+
+        desktop.press_keys(["a"], 1, "hold")
+        result = self.result(self.script("""
+bg.call('press_keys', keys=['up'], action='hold', duration=1)
+bg.call('press_keys', keys=['left'], duration=0.03)
+bg.call('press_keys', keys=['right'], action='hold', duration=1)
+bg.call('press_keys', keys=['right'], action='release')
+bg.call('press_keys', keys=['b'])
+"""))
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(keyboard.method_calls, [
+            call.press("a"), call.release("a"), call.press(key.up),
+            call.press(key.left), call.release(key.left), call.press(key.right), call.release(key.right),
+            call.press("b"), call.release("b"), call.release(key.up)])
+
+        keyboard.reset_mock()
+        result = self.result(self.script("""
+bg.call('press_keys', keys=list('abcdefgh'), action='hold', duration=1)
+bg.call('press_keys', keys=['i'])
+"""))
+        self.assertFalse(result["ok"])
+        self.assertIn("at most 8 keys", result["output"])
+        self.assertEqual(keyboard.press.call_args_list, [call(k) for k in "abcdefgh"])
+        self.assertEqual(keyboard.release.call_args_list, [call(k) for k in "hgfedcba"])
+
+    @unittest.skipUnless(Path("/usr/bin/bwrap").exists(), "needs Bubblewrap")
     def test_broker_gates_tools_and_uses_existing_typing_path(self):
         result = self.result(self.script("""
-for name in ['click', 'resume_tools', 'run_python', 'take_typed_messages', 'type_text']:
+for name in ['click', 'resume_tools', 'run_python', 'take_typed_messages', 'type_text', 'press_keys']:
     try:
         bg.call(name, text='blocked')
     except RuntimeError:
@@ -233,6 +271,7 @@ print(bg.call('desktop_state', command='type', text='blocked')['gaze'])
         self.assertEqual(result["output"], "None\n")
         self.desktop.type_text.assert_not_called()
         self.desktop.click.assert_not_called()
+        self.desktop.press_keys.assert_not_called()
         self.bridge.python_mode = "control"
         self.desktop.type_text.return_value = {}
         result = self.result(self.script("print(bg.call('type_text', text='123456789')['characters'])"))
