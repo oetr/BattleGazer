@@ -92,6 +92,34 @@ class PythonDesktopTests(unittest.TestCase):
         self.assertEqual(frame["captured_at"], 0.101)
         desktop.overlay.show.assert_called_once()
 
+    def test_removed_task_cannot_trigger_a_color_match_before_repaint(self):
+        from gaze_overlay import paint_annotation
+        from task_layers import LayerTasks
+
+        desktop = self.frame_desktop()
+        overlay = desktop.overlay = GazeOverlay(self.app.primaryScreen(), desktop.geometry)
+        self.addCleanup(overlay.close)
+        tasks = desktop.tasks = LayerTasks(desktop, paint_annotation)
+        self.addCleanup(tasks.close)
+        art = tasks.start(dict(kind="drawing", elements=[dict(type="line", color="red", stroke_width=8,
+                                                               x1=0, y1=2, x2=20, y2=2)]))
+        overlay.show()
+        painted = overlay.grab().toImage()
+        self.assertEqual(painted.pixelColor(1, 1), QColor("red"))
+
+        def capture(x, y, width, height):
+            pixels = painted.copy(0, 0, width, height)
+            if not overlay.isVisible():
+                pixels.fill(QColor("black"))
+            return pixels
+
+        desktop._capture_region = capture
+        tasks.update(art.id, 1, {"action": "remove"})
+        watcher = tasks.start(dict(kind="color_watcher", monitor=0, region=[0, 0, 3, 2], color="red"))
+        tasks.frame(None)
+        self.assertEqual(watcher.detector.measurements, {"coverage_pct": 0})
+        self.assertIsNone(watcher.last_event)
+
     def test_nested_clean_grab_preserves_visibility_during_hide_and_restore(self):
         desktop = self.frame_desktop()
         overlay = desktop.overlay
