@@ -1,0 +1,269 @@
+"""Application-owned task state. All mutations run on the desktop thread."""
+
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass, field, replace
+import json
+import time
+import uuid
+
+from desktop_control import ToolProfile
+
+
+VISUAL = ("clock", "countdown", "stopwatch", "drawing", "picture")
+PLACEMENT = {"monitor", "anchor", "offset"}
+ANCHORS = ("top_left", "top_right", "bottom_left", "bottom_right", "center", "pointer")
+DELIVERY = ("local", "immediate", "batched")
+MAX_TASKS = 16
+MAX_EVENTS = 128
+EVENT_TTL = 60
+
+
+def integer(value, field, low, high):
+    if type(value) is not int or not low <= value <= high:
+        raise ValueError(f"{field} must be an integer from {low} to {high}")
+
+
+def label(value, field):
+    if not isinstance(value, str) or not value.strip() or len(value) > 80 or not value.isprintable():
+        raise ValueError(f"{field} must be 1..80 printable characters")
+
+
+def validate_spec(spec, profile):
+    if not isinstance(spec, dict) or profile is ToolProfile.CHAT:
+        raise ValueError("Tasks require an enabled profile and a spec object")
+    kind = spec.get("kind")
+    if kind not in VISUAL and not (kind == "pointer_trail" and profile is ToolProfile.DESKTOP):
+        raise ValueError("Unknown or disabled task kind")
+    allowed = {"name", "kind", "delivery", "restore"}
+    label(spec.get("name", kind), "name")
+    if type(spec.get("restore", False)) is not bool or spec.get("delivery", "local") not in DELIVERY:
+        raise ValueError("Expected boolean restore and local, immediate or batched delivery")
+    if kind in VISUAL:
+        allowed.update(PLACEMENT)
+        integer(spec.get("monitor", 0), "monitor", 0, 65535)
+        anchor = spec.get("anchor", "top_left")
+        if anchor not in ANCHORS or anchor == "pointer" and profile is not ToolProfile.DESKTOP:
+            raise ValueError("Unknown or disabled anchor")
+        offset = spec.get("offset", [0, 0])
+        if not isinstance(offset, list) or len(offset) != 2:
+            raise ValueError("Expected [dx,dy] offset")
+        for value in offset:
+            integer(value, "offset", -32768, 32768)
+    if kind == "countdown":
+        allowed.add("duration_ms")
+        integer(spec.get("duration_ms"), "duration_ms", 1, 365 * 86400000)
+    if kind == "clock":
+        allowed.add("format")
+        label(spec.get("format", "%H:%M:%S"), "format")
+    if kind in ("clock", "stopwatch", "countdown", "pointer_trail"):
+        allowed.update(("color", "size"))
+        label(spec.get("color", "white"), "color")
+        integer(spec.get("size", 24), "size", 1, 128)
+    if kind == "pointer_trail":
+        allowed.add("delay_ms")
+        integer(spec.get("delay_ms", 340), "delay_ms", 0, 3000)
+    if kind == "drawing":
+        allowed.add("elements")
+        if not isinstance(spec.get("elements"), list) or not 1 <= len(spec["elements"]) <= 100:
+            raise ValueError("Expected 1..100 drawing elements")
+    if kind == "picture":
+        allowed.add("image")
+        label(spec.get("image"), "image")
+    if set(spec) - allowed:
+        raise ValueError(f"Unknown {kind} fields: {sorted(set(spec) - allowed)}")
+    if len(json.dumps(spec, allow_nan=False)) > 65536:
+        raise ValueError("Task definition is too large")
+
+
+@dataclass
+class Task:
+    id: str
+    spec: dict
+    key: str | None
+    since: float
+    updated: float
+    revision: int = 1
+    status: str = "running"
+    visible: bool = True
+    elapsed: float = 0
+    error: str = ""
+    sequence: int = 0
+    last_event: dict | None = None
+    state: dict = field(default_factory=dict)
+    next_tick: float = 0
+    asset: object = None
+
+    @property
+    def kind(self):
+        return self.spec["kind"]
+
+    def seconds(self, now):
+        return self.elapsed + (now - self.since if self.status == "running" else 0)
+
+    def describe(self, now):
+        spec = self.spec
+        permissions = ["draw"]
+        if self.kind == "pointer_trail" or spec.get("anchor") == "pointer":
+            permissions.append("pointer")
+        delivery = spec.get("delivery", "local")
+        if delivery != "local":
+            permissions.append("wake")
+        info = dict(id=self.id, revision=self.revision, name=spec.get("name", self.kind), kind=self.kind,
+                    status=self.status, visible=self.visible, permissions=permissions, last_update=self.updated,
+                    delivery=delivery, last_event=self.last_event, error=self.error, restore=spec.get("restore", False))
+        info.update({k: spec[k] for k in PLACEMENT if k in spec})
+        if self.kind == "countdown":
+            info["remaining_ms"] = max(0, spec["duration_ms"] - int(self.seconds(now) * 1000))
+        if self.kind == "stopwatch":
+            info["elapsed_ms"] = int(self.seconds(now) * 1000)
+        return info
+
+
+class EventQueue:
+    def __init__(self):
+        self.pending = deque()
+        self.dropped = 0
+
+    def cancel(self, identifier):
+        self.pending = deque(item for item in self.pending if item[2]["task"] != identifier)
+
+    def push(self, now, delivery, event):
+        if delivery == "local":
+            return
+        if len(self.pending) == MAX_EVENTS:
+            self.pending.popleft()
+            self.dropped += 1
+        self.pending.append((now, delivery, event))
+
+    def take(self, now):
+        while self.pending and now - self.pending[0][0] >= EVENT_TTL:
+            self.pending.popleft()
+            self.dropped += 1
+        batch = [entry for entry in self.pending if entry[1] == "batched"]
+        ready = len(batch) >= 10 or batch and now - batch[0][0] >= 5
+        merged = {}
+        for _, delivery, event in self.pending:
+            if delivery == "batched" and not ready:
+                continue
+            key = event["task"], event["event"]
+            prior = merged.get(key, {})
+            merged[key] = dict(event, count=prior.get("count", 0) + 1,
+                               first=prior.get("first", event["at"]), last=event["at"])
+        self.pending = deque() if ready else deque(batch)
+        dropped, self.dropped = self.dropped, 0
+        return {"events": list(merged.values()), "dropped": dropped}
+
+
+class TaskManager:
+    def __init__(self, profile, *, clock=time.monotonic, wall=time.time):
+        self.profile = profile
+        self.clock = clock
+        self.wall = wall
+        self.tasks = {}
+        self.events = EventQueue()
+        self.keys = {}
+
+    def prepare(self, task):
+        validate_spec(task.spec, self.profile)
+
+    def changed(self, old, new):
+        if old is not None:
+            self.events.cancel(old.id)
+            del self.tasks[old.id]
+        if new is not None:
+            self.tasks[new.id] = new
+
+    def start(self, spec, key=None):
+        if key is not None:
+            label(key, "key")
+            if key in self.keys:
+                identifier, original = self.keys[key]
+                if spec != original or identifier not in self.tasks:
+                    raise ValueError("Start key already used; choose a fresh key")
+                return self.tasks[identifier]
+        if len(self.tasks) >= MAX_TASKS:
+            raise ValueError("Task limit reached")
+        task = Task(uuid.uuid4().hex, spec, key, self.clock(), self.wall())
+        self.prepare(task)
+        if key is not None:
+            self.keys[key] = (task.id, spec)
+            if len(self.keys) > 128:
+                expired = next(k for k, (i, _) in self.keys.items() if i not in self.tasks and k != key)
+                del self.keys[expired]
+        self.changed(None, task)
+        return task
+
+    def update(self, identifier, revision, change):
+        old = self.tasks.get(identifier)
+        if old is None or type(revision) is not int or revision != old.revision:
+            raise ValueError("Unknown task or stale revision; check task_list")
+        if not isinstance(change, dict) or not change:
+            raise ValueError("Expected a non-empty change")
+        action = change.get("action", "move")
+        if action == "remove" and len(change) == 1:
+            self.changed(old, None)
+            return None
+        now = self.clock()
+        task = replace(old, revision=revision + 1, updated=self.wall(), next_tick=0)
+        if action == "move" and old.kind in VISUAL and set(change) & PLACEMENT and not set(change) - PLACEMENT - {"action"}:
+            task.spec = {**old.spec, **{k: change[k] for k in PLACEMENT if k in change}}
+            self.prepare(task)
+        elif len(change) == 1 and action in ("hide", "show"):
+            task.visible = action == "show"
+        elif len(change) == 1 and action in ("pause", "suspend") and old.status == "running":
+            task.elapsed = old.seconds(now)
+            task.status = "paused" if action == "pause" else "suspended"
+        elif len(change) == 1 and action == "resume" and old.status in ("paused", "suspended", "failed"):
+            self.prepare(task)
+            task.since, task.status, task.error = now, "running", ""
+        else:
+            raise ValueError("Invalid change for this task or status")
+        self.changed(old, task)
+        return task
+
+    def execute(self, name, args):
+        if not isinstance(args, dict):
+            raise ValueError("Expected task arguments")
+        if name == "task_list" and not args:
+            return dict(tasks=[t.describe(self.clock()) for t in self.tasks.values()], dropped=self.events.dropped)
+        if name == "task_start" and set(args) in ({"spec"}, {"spec", "key"}):
+            task = self.start(**args)
+        elif name == "task_update" and set(args) == {"id", "revision", "change"}:
+            task = self.update(args["id"], args["revision"], args["change"])
+            if task is None:
+                return dict(id=args["id"], removed=True)
+        else:
+            raise ValueError("Invalid task command or arguments")
+        return task.describe(self.clock())
+
+    def suspend(self):
+        self.events = EventQueue()
+        for task in list(self.tasks.values()):
+            if task.status == "running":
+                self.update(task.id, task.revision, {"action": "suspend"})
+
+    def emit(self, task, event, **measurements):
+        task.updated = self.wall()
+        task.sequence += 1
+        task.last_event = dict(task=task.id, revision=task.revision, sequence=task.sequence,
+                               event=event, at=task.updated, **measurements)
+        self.events.push(self.clock(), task.spec.get("delivery", "local"), task.last_event)
+
+    def tick(self, task, now):
+        if task.kind == "countdown" and task.seconds(now) >= task.spec["duration_ms"] / 1000:
+            task.elapsed = task.spec["duration_ms"] / 1000
+            task.status = "finished"
+            self.emit(task, "expired")
+
+    def advance(self):
+        now = self.clock()
+        for task in list(self.tasks.values()):
+            if self.tasks.get(task.id) is task and task.status == "running" and task.next_tick <= now:
+                try:
+                    self.tick(task, now)
+                except Exception as exc:
+                    task.elapsed = task.seconds(now)
+                    task.status, task.error = "failed", str(exc)[:256]
+                    self.emit(task, "failed")
