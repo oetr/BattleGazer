@@ -816,6 +816,8 @@ class QwenAgentTests(unittest.TestCase):
         rule = dict(region=region, color="blue", press="t")
         react = dict(name="react_to_screen", arguments=dict(monitor=0, rules=[rule], max_actions=1))
         invalid = dict(react, arguments=dict(react["arguments"], rules=[rule, dict(rule, press=["ctrl", "t"])]))
+        slow_watch = dict(watch, arguments=dict(watch["arguments"], fps=2))
+        slow_reaction = dict(react, arguments=dict(react["arguments"], fps=1))
 
         def batch(calls):
             return {"id": "plan", "function": {"name": "run_tools", "arguments": json.dumps({
@@ -826,7 +828,8 @@ class QwenAgentTests(unittest.TestCase):
                 enabled = profile is qwen_agent.ToolProfile.DESKTOP
                 responses = iter([{"tool_calls": [
                     {"id": "direct", "function": {"name": react["name"], "arguments": json.dumps(react["arguments"])}}]},
-                    {"tool_calls": [batch([keys, invalid])]}, {"tool_calls": [batch([inspect, watch, react])]},
+                    {"tool_calls": [batch([keys, invalid])]}, {"tool_calls": [batch([keys, slow_watch])]},
+                    {"tool_calls": [batch([keys, slow_reaction])]}, {"tool_calls": [batch([inspect, watch, react])]},
                     {"content": "Done."}])
                 sent, history = [], []
                 metrics = qwen_agent.TurnMetrics()

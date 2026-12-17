@@ -56,14 +56,22 @@ def _condition(rule: dict, *, tap: bool) -> list[int]:
     return _region(rule.get("region"))
 
 
+def _sampling(fps: int, field: str, milliseconds: int) -> None:
+    _integer("fps", fps, 1, MAX_FPS)
+    # The deadline is exclusive, so a frame due exactly then is already too late.
+    if fps * milliseconds <= 1000:
+        raise ValueError(f"{field} must exceed one frame interval (1000 / fps) to sample twice")
+
+
 def _reaction_bounds(args: dict) -> list[int]:
     if set(args) - {"monitor", "rules", "success", "progress_region", "progress_pixels", "max_actions",
                     "timeout_ms", "stall_timeout_ms", "fps"}:
         raise ValueError("Unknown react_to_screen arguments")
     timeout = args.get("timeout_ms", 5000)
     _integer("timeout_ms", timeout, 100, MAX_MS)
-    _integer("stall_timeout_ms", args.get("stall_timeout_ms", min(750, timeout // 2)), 50, timeout - 1)
-    _integer("fps", args.get("fps", 30), 1, MAX_FPS)
+    stall = args.get("stall_timeout_ms", min(750, timeout // 2))
+    _integer("stall_timeout_ms", stall, 50, timeout - 1)
+    _sampling(args.get("fps", 30), "stall_timeout_ms", stall)
     _integer("max_actions", args.get("max_actions"), 1, MAX_ACTIONS)
     rules = args.get("rules")
     if not isinstance(rules, list) or not 1 <= len(rules) <= MAX_RULES:
@@ -100,7 +108,7 @@ def validate_screen(name: str, args: dict) -> list[int]:
         if set(args) - {"monitor", "region", "duration_ms", "fps", "min_pixels"}:
             raise ValueError("Unknown watch_region arguments")
         _integer("duration_ms", args.get("duration_ms"), 50, MAX_MS)
-        _integer("fps", args.get("fps", 30), 1, MAX_FPS)
+        _sampling(args.get("fps", 30), "duration_ms", args["duration_ms"])
         _integer("min_pixels", args.get("min_pixels", 1), 1, region[2] * region[3])
     else:
         raise ValueError("Unknown screen action")
@@ -303,8 +311,12 @@ class ScreenJob(DesktopJob):
                 if self.report["actions"] >= self.args["max_actions"]:
                     reason = "action_limit"
                 self.report.update(ok=False, stop_reason=reason)
-            elif self.label == "watch_region" and self.report["frames_examined"] and self.clock() >= self.deadline:
-                self.report.update(ok=True, stop_reason="duration")
+            elif self.label == "watch_region" and self.clock() >= self.deadline:
+                if self.report["frames_examined"] >= 2:
+                    self.report.update(ok=True, stop_reason="duration")
+                else:
+                    self.report.update(ok=False, stop_reason="insufficient_samples",
+                                       error="Need at least two frames to compare; increase duration_ms")
             else:
                 self.report.update(ok=False, error=str(exc))
         except Exception as exc:

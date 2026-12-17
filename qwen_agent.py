@@ -360,7 +360,8 @@ ACTION_TOOLS = [
         "mode": {"type": "string", "enum": ["desktop", "overlays", "combined"]}}, ["monitor"]),
     tool("watch_region", "Report when and where pixels change, with before/after colors.", {
         "monitor": MONITOR_SCHEMA, "region": REGION_SCHEMA, "fps": FPS_SCHEMA,
-        "duration_ms": {"type": "integer", "minimum": 50, "maximum": screen_tools.MAX_MS},
+        "duration_ms": {"type": "integer", "minimum": 50, "maximum": screen_tools.MAX_MS,
+                        "description": "Must exceed 1000 / fps."},
         "min_pixels": {"type": "integer", "minimum": 1, "default": 1}}, ["monitor", "region", "duration_ms"]),
     tool("inspect_region", "Measure colors and brightness; supply color for coverage, bounds and centers.", {
         "monitor": MONITOR_SCHEMA, "region": REGION_SCHEMA, **COLOR_FIELDS}, ["monitor", "region"]),
@@ -376,7 +377,7 @@ ACTION_TOOLS = [
         "progress_pixels": {"type": "integer", "minimum": 1, "description": "Changed pixels required (default ~0.1%)."},
         "max_actions": {"type": "integer", "minimum": 1, "maximum": screen_tools.MAX_ACTIONS},
         "timeout_ms": {"type": "integer", "minimum": 100, "maximum": screen_tools.MAX_MS, "default": 5000},
-        "stall_timeout_ms": {"type": "integer", "minimum": 50, "description": "Shorter than timeout_ms."}},
+        "stall_timeout_ms": {"type": "integer", "minimum": 50, "description": "1000 / fps < stall_timeout_ms < timeout_ms."}},
         ["monitor", "rules", "max_actions"]),
     tool("draw_overlay", "Draw onto a persistent transparent layer on the specified monitor. Element coordinates, line endpoints, and erase rectangles are monitor-relative; drawing is clipped to that monitor. Use erase to repair a region or clear_overlays to remove everything.", {
         "monitor": {"type": "integer", "minimum": 0},

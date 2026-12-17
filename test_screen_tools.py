@@ -66,6 +66,28 @@ class ScreenTests(unittest.TestCase):
         self.assertEqual((result["elapsed_ms"], result["frames_examined"], result["screenshot_pixels"]),
                          (500, 5, 120))
 
+    def test_sampling_interval_must_fit_strictly_inside_each_window(self):
+        for ms in (100, 200):
+            with self.subTest(ms=ms), self.assertRaises(ValueError):
+                ScreenJob("watch_region", dict(self.crop, duration_ms=ms, fps=5))
+            with self.subTest(ms=ms), self.assertRaises(ValueError):
+                ScreenJob("react_to_screen", dict(self.reaction, stall_timeout_ms=ms, fps=5))
+        result = self.run_frames("watch_region", dict(self.crop, duration_ms=201, fps=5), [self.blank] * 2)
+        self.assertEqual((result["frames_examined"], result["change_count"]), (2, 0))
+
+    def test_slow_first_capture_is_not_a_successful_watch(self):
+        job = ScreenJob("watch_region", dict(self.crop, duration_ms=100), clock=lambda: self.now)
+
+        def delayed_capture(request):
+            self.now += 0.15
+            return dict(ok=True, monitor=2, region=dict(x=35, y=18), width=6, height=4,
+                        captured_at=self.now, pixel_format="RGBA", pixels=self.blank.tobytes())
+
+        result = job.run_desktop(delayed_capture)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["stop_reason"], "insufficient_samples")
+        self.assertEqual((result["frames_examined"], result["screenshot_pixels"]), (1, 24))
+
     def test_busy_watch_retains_total_and_last_change_in_bounded_report(self):
         result = self.run_frames("watch_region", dict(self.crop, duration_ms=1000, fps=32),
                                  [self.blank, self.lit] * 16)
