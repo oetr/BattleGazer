@@ -576,8 +576,6 @@ class DesktopControlBridge(QObject):
             result["elapsed_ms"] = round((time.monotonic() - job.started) * 1000)
             if result.get("cancelled"):
                 result["stop_reason"] = "cancelled"
-            if job.capture_id != result.get("frames_examined"):
-                result["frames_captured"] = job.capture_id
             if job.label == "react_to_screen":
                 self.controller.desktop.key_hold.stop()
                 keys = envelope.get("taps", [])

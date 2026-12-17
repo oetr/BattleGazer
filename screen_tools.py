@@ -207,6 +207,17 @@ class ScreenJob(DesktopJob):
             self.stall = self.args["stall_timeout_ms"] / 1000
         self.report = {"frames_examined": 0}
 
+    def with_capture_cost(self, result: dict) -> dict:
+        if self.capture_id != result.get("frames_examined"):
+            result = {**result, "frames_captured": self.capture_id}
+        return super().with_capture_cost(result)
+
+    def frame_time(self, captured_at: float) -> int | None:
+        """Apply the exclusive watch deadline before rounding times for the report."""
+        if self.label == "watch_region" and captured_at >= self.end:
+            return None
+        return round((captured_at - self.started) * 1000)
+
     def _request(self, send: Callable[[dict], dict], name: str, args: dict) -> dict:
         result = self.call(name, args, send)
         if result.get("cancelled"):
@@ -223,18 +234,32 @@ class ScreenJob(DesktopJob):
         while True:
             start = self.clock()
             result = self._request(send, "screenshot_monitor", crop)
+            if self.cancelled.is_set():
+                raise InterruptedError
+            at = self.frame_time(result["captured_at"])
+            if at is None:
+                return
             if (result.get("pixel_format") != "RGBA" or (result["width"], result["height"]) != (w, h)
                     or result["monitor"] != crop["monitor"] or (result["region"]["x"], result["region"]["y"]) != (x, y)):
                 raise RuntimeError("Unexpected frame format or region")
             frame = np.frombuffer(result["pixels"], np.uint8).reshape(h, w, 4)
             self.report["frames_examined"] += 1
-            yield round((result["captured_at"] - self.started) * 1000), frame
+            yield at, frame
             self.cancelled.wait(min(start + interval, self.deadline) - self.clock())
 
     def _watch(self, send: Callable[[dict], dict]) -> None:
         watch = RegionWatch(self.args)
-        for at, frame in self._frames(send):
-            self.report.update(watch.sample(at, frame))
+        try:
+            for at, frame in self._frames(send):
+                self.report.update(watch.sample(at, frame))
+        except TimeoutError:
+            if self.clock() < self.deadline:
+                raise
+        if self.report["frames_examined"] >= 2:
+            self.report.update(ok=True, stop_reason="duration")
+        else:
+            self.report.update(ok=False, stop_reason="insufficient_samples",
+                               error="Need at least two frames to compare; increase duration_ms")
 
     def _crop(self, frame: np.ndarray, region: list[int]) -> np.ndarray:
         x, y, w, h = region
@@ -323,12 +348,6 @@ class ScreenJob(DesktopJob):
                 if self.report["actions"] >= self.args["max_actions"]:
                     reason = "action_limit"
                 self.report.update(ok=False, stop_reason=reason)
-            elif self.label == "watch_region" and self.clock() >= self.deadline:
-                if self.report["frames_examined"] >= 2:
-                    self.report.update(ok=True, stop_reason="duration")
-                else:
-                    self.report.update(ok=False, stop_reason="insufficient_samples",
-                                       error="Need at least two frames to compare; increase duration_ms")
             else:
                 self.report.update(ok=False, error=str(exc))
         except Exception as exc:

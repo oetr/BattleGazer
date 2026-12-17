@@ -86,7 +86,33 @@ class ScreenTests(unittest.TestCase):
         result = job.run_desktop(delayed_capture)
         self.assertFalse(result["ok"])
         self.assertEqual(result["stop_reason"], "insufficient_samples")
-        self.assertEqual((result["frames_examined"], result["screenshot_pixels"]), (1, 24))
+        self.assertEqual((result["frames_examined"], result["frames_captured"], result["screenshot_pixels"]), (0, 1, 24))
+
+    def test_watch_uses_unrounded_capture_time_not_delivery_time(self):
+        def capture(request):
+            first = job.capture_id == 0
+            if not first:
+                self.now = 0.070  # Delivery is late even when the grab was in time.
+            return dict(ok=True, monitor=2, region=dict(x=35, y=18), width=6, height=4,
+                        captured_at=0 if first else second, pixel_format="RGBA",
+                        pixels=(self.blank if first else self.lit).tobytes())
+
+        def wait(seconds):
+            self.now += max(0, seconds)
+
+        for second, in_time in ((0.0599, True), (0.060, False), (0.065, False)):
+            with self.subTest(second=second):
+                self.now = 0
+                job = ScreenJob("watch_region", dict(self.crop, duration_ms=60, fps=20), clock=lambda: self.now)
+                job.cancelled.wait = wait
+                result = job.run_desktop(capture)
+                self.assertEqual(result["ok"], in_time)
+                self.assertEqual(result["stop_reason"], "duration" if in_time else "insufficient_samples")
+                self.assertEqual((result["frames_examined"], result["change_count"]), (2, 1) if in_time else (1, 0))
+                self.assertEqual(result["screenshot_pixels"], 48)
+                if not in_time:
+                    self.assertEqual(result["frames_captured"], 2)
+                    self.assertEqual(result["changes"], [])
 
     def test_busy_watch_retains_total_and_last_change_in_bounded_report(self):
         result = self.run_frames("watch_region", dict(self.crop, duration_ms=1000, fps=32),

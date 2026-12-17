@@ -42,12 +42,12 @@ class AlternateCue:
         if job.label == "watch_region":
             self.watch = RegionWatch(job.args)
 
-    def sample(self, crop, captured_at):
+    def sample(self, crop, at):
         frame = cv2.cvtColor(crop, cv2.COLOR_BGR2RGBA)
         if self.job.label == "inspect_region":
             self.report = inspect_frame(frame, self.job.args)
         elif self.job.label == "watch_region":
-            self.report = self.watch.sample(round((captured_at - self.job.started) * 1000), frame)
+            self.report = self.watch.sample(at, frame)
         else:
             self.report, matches, _ = self.job.reaction_sample(frame)
             rules = self.job.args["rules"]
@@ -193,11 +193,15 @@ class Panel:
         native = raw and self.alternate is not None
         captured_at = self.active_job.clock() if native else now
         if native:
-            # Compare the same crop and instant, varying only the cue or calibration reading.
-            other = "b" if self.target == "a" else "a"
-            before = self.adjusted_from if self.adjusted_from is not None else self.remaining + 1
-            alternate, _, _ = self.render(region, other, before, live)
-            self.alternate.sample(alternate, captured_at)
+            at = self.active_job.frame_time(captured_at)
+            if at is None:
+                visible = False
+            else:
+                # Compare the same crop and instant, varying only the cue or calibration reading.
+                other = "b" if self.target == "a" else "a"
+                before = self.adjusted_from if self.adjusted_from is not None else self.remaining + 1
+                alternate, _, _ = self.render(region, other, before, live)
+                self.alternate.sample(alternate, at)
         elif receipt:
             self.receipt_seen = True  # Native color summaries don't deliver receipt text.
         if visible:
