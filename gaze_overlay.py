@@ -32,7 +32,7 @@ from pathlib import Path
 import tempfile
 from typing import Sequence
 
-from desktop_control import ToolProfile
+from desktop_control import ToolProfile, canonical_key_name
 from mouse_buttons import MouseHolds, button_number, check_released
 from python_sandbox import CAPTURE_TOOLS, DEFAULT_SECONDS, MAX_PYTHON_KEYS, SandboxJob
 from smooth_scroll import MouseOutput
@@ -63,7 +63,6 @@ _CANDY_GRAYS = np.vstack((
 ))
 _CANDY_PRIMARIES = np.array([(0, 232, 255), (255, 91, 0), (105, 255, 0)], dtype=np.float32)
 
-KEY_ALIASES = {"control": "ctrl", "super": "cmd", "escape": "esc"}
 MAX_CONTROL_LINE = 32 * 1024 * 1024
 POINTER_COMMANDS = {"move", "move_delta", "move_mouse_relative", "click", "mouse_down"}
 INPUT_COMMANDS = POINTER_COMMANDS | {"mouse_up", "scroll", "keys", "type"}
@@ -759,12 +758,12 @@ class VoiceUpdateBridge(QObject):
 def resolve_key(name: str) -> object:
     from pynput.keyboard import Key, KeyCode
 
-    lower = name.lower()
-    key = Key.__members__.get(KEY_ALIASES.get(lower, lower))
+    canonical = canonical_key_name(name)
+    key = Key.__members__.get(canonical)
     if key is not None:
         return key
-    if len(lower) == 1:
-        return lower
+    if len(canonical) == 1:
+        return canonical
     from Xlib import XK
 
     XK.load_keysym_group("xkb")

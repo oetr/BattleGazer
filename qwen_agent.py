@@ -26,7 +26,7 @@ from typing import Callable
 
 from agent_control import AgentControl, AgentStopped, ModelRequests
 from desktop_control import (INPUT_TOOLS, MAX_SCREENSHOT_CAPTURES, POINTER_TOOLS, ToolProfile, action_request,
-                             dispatch_action, input_delay, record_capture, send_command, socket_path)
+                             canonical_key_name, dispatch_action, input_delay, record_capture, send_command, socket_path)
 from python_sandbox import (DEFAULT_SECONDS, MAX_OUTPUT, MAX_PYTHON_KEYS, MAX_SECONDS, MAX_SOURCE,
                             OBSERVATION_TOOLS, validate_script)
 from conversation_window import ConversationHistory
@@ -878,6 +878,25 @@ class TurnBudgetExceeded(RuntimeError):
     """The turn ran out of model requests or tool calls."""
 
 
+def _retry_signature(name: str, arguments: dict) -> int:
+    request = action_request(name, arguments)
+    if request is None:
+        request = {key: value for key, value in arguments.items() if not key.startswith("_") and key != "purpose"}
+    if name == "run_python":
+        request.setdefault("timeout", DEFAULT_SECONDS)
+    elif name == "press_keys":
+        keys = request["keys"]
+        if isinstance(keys, list) and all(isinstance(key, str) for key in keys):
+            request["keys"] = list(dict.fromkeys(canonical_key_name(key) for key in keys))
+    # Duration and pointer coordinates accept both integers and floats. Counts and IDs do not.
+    numeric = ("x", "y", "dx", "dy") if name in ("move_pointer", "move_pointer_delta") else ("duration",)
+    for key in numeric:
+        value = request.get(key)
+        if type(value) is float and value.is_integer():
+            request[key] = int(value)
+    return hash((name, json.dumps(request, sort_keys=True)))
+
+
 @dataclass
 class TurnMetrics:
     """Count model requests and dispatched desktop actions, not batch wrappers or UI updates."""
@@ -911,17 +930,7 @@ class TurnMetrics:
     def record(self, name: str, arguments: dict, result: dict, seconds: float) -> None:
         # A retry here means the same operation following an explicit tool failure,
         # not a judgment about whether the application made progress.
-        request = action_request(name, arguments)
-        if request is None:
-            request = {key: value for key, value in arguments.items() if not key.startswith("_") and key != "purpose"}
-        if name == "run_python":
-            request.setdefault("timeout", DEFAULT_SECONDS)
-        # Duration and pointer coordinates accept both integers and floats. Counts and IDs do not.
-        for key in ("duration", "x", "y", "dx", "dy"):
-            value = request.get(key)
-            if (key == "duration" or name in ("move_pointer", "move_pointer_delta")) and type(value) is float and value.is_integer():
-                request[key] = int(value)
-        signature = hash((name, json.dumps(request, sort_keys=True)))
+        signature = _retry_signature(name, arguments)
         with self._lock:
             self.tool_calls += 1
             self.tool_seconds += seconds  # Sum of worker times; parallel actions overlap.

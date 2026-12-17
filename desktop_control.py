@@ -25,6 +25,17 @@ POINTER_TOOLS = {"move_pointer", "move_pointer_delta", "move_mouse_relative", "c
                  "click_in_screenshot", "mouse_down", "mouse_up"}
 INPUT_TOOLS = POINTER_TOOLS | {"scroll", "press_keys", "type_text"}
 MAX_SCREENSHOT_CAPTURES = 10
+KEY_ALIASES = {"control": "ctrl", "super": "cmd", "escape": "esc"}
+
+
+def canonical_key_name(name: str) -> str:
+    lower = name.lower()
+    if lower != name and len(lower) > 1:
+        # Named X11 symbols such as Aacute and aacute can be distinct keys.
+        from Xlib import XK
+        if XK.string_to_keysym(name) and XK.string_to_keysym(lower):
+            return name
+    return KEY_ALIASES.get(lower, lower)
 
 
 def input_delay(name: str, arguments: dict) -> float:
