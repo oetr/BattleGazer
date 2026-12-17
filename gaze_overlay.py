@@ -170,7 +170,7 @@ def overlay_local_rect(rect: Sequence[int], desktop_bounds: Sequence[int]) -> tu
     return x - origin_x, y - origin_y, width, height
 
 
-def paint_annotation(canvas: QImage, desktop_bounds: Sequence[int], request: object,
+def paint_annotation(canvas: QImage | QPainter, desktop_bounds: Sequence[int], request: object,
                      clip_rect: Sequence[int] | None = None) -> None:
     if not isinstance(request, dict):
         raise ValueError("Drawing request must be an object")
@@ -235,7 +235,10 @@ def paint_annotation(canvas: QImage, desktop_bounds: Sequence[int], request: obj
         except ValueError as exc:
             raise ValueError(f"element {index}: {exc}") from exc
 
-    painter = QPainter(canvas)
+    shared = isinstance(canvas, QPainter)
+    painter = canvas if shared else QPainter(canvas)
+    if shared:
+        painter.save()
     painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
     if clip_rect is not None:
         painter.setClipRect(*map(int, clip_rect))
@@ -265,7 +268,10 @@ def paint_annotation(canvas: QImage, desktop_bounds: Sequence[int], request: obj
                 else:
                     painter.drawLine(element["x1"], element["y1"], element["x2"], element["y2"])
     finally:
-        painter.end()
+        if shared:
+            painter.restore()
+        else:
+            painter.end()
 
 
 def screenshot_image(selected: frozenset[str], desktop_image: object, annotation_canvas: QImage | None,

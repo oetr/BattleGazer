@@ -1,0 +1,113 @@
+"""Wire format shared by the agent, task manager and isolated live canvas."""
+
+import re
+
+from desktop_control import CAPTURE_FIELDS, capture_options
+from python_sandbox import validate_script
+
+
+MAX_PIXELS = 32 * 1024**2
+MAX_VIEWS = 100
+MAX_SOURCES = 16
+
+
+def check_size(width, height):
+    if min(width, height) < 1 or max(width, height) > 32768 or width * height > MAX_PIXELS:
+        raise ValueError("Live image must fit 32 megapixels and 32768 pixels per side")
+
+
+def box(value, *, placement=False):
+    if (not isinstance(value, list) or len(value) != 4 or any(type(v) is not int for v in value)
+            or min(value[:2]) < (-32768 if placement else 0) or max(value[:2]) > 32768):
+        raise ValueError("Expected a live [x,y,width,height] rectangle")
+    check_size(*value[2:])
+    return value
+
+
+def index(value, field, minimum=0):
+    if type(value) is not int or not minimum <= value <= 0xffffffff:
+        raise ValueError(f"Invalid live {field}")
+
+
+def validate_views(views, names, *, dynamic=False):
+    if not isinstance(views, list) or len(views) > MAX_VIEWS:
+        raise ValueError("Expected at most 100 live views")
+    total = 0
+    for view in views:
+        if not isinstance(view, dict):
+            raise ValueError("Expected live view objects")
+        if 'type' in view:
+            if (view['type'] not in ('line', 'ellipse', 'rect', 'text', 'erase') or
+                    len(str(view.get('text', ''))) > 512):
+                raise ValueError("Expected a live drawing primitive with at most 512 characters")
+            continue
+        allowed = {'rect', 'crop', 'opacity', 'fit', 'rotate', 'flip_x', 'flip_y'}
+        if dynamic and 'array' in view:
+            size = view['array']
+            if not isinstance(size, list) or len(size) != 2 or any(type(v) is not int for v in size):
+                raise ValueError("Expected RGBA [width,height]")
+            check_size(*size)
+            total += size[0] * size[1]
+            if total > MAX_PIXELS:
+                raise ValueError("Live pixel output limit exceeded")
+            allowed.add('array')
+        else:
+            if not isinstance(view.get('source'), str) or view['source'] not in names:
+                raise ValueError("Expected a declared live source name")
+            allowed.add('source')
+        if set(view) - allowed or view.get('fit', 'contain') not in ('contain', 'stretch', 'cover'):
+            raise ValueError("Invalid live view fields or fit")
+        if 'rect' in view:
+            box(view['rect'], placement=True)
+        if 'crop' in view:
+            box(view['crop'])
+        for field in ('flip_x', 'flip_y'):
+            if type(view.get(field, False)) is not bool:
+                raise ValueError(f"Expected boolean {field}")
+        for field, low, high in [('opacity', 0, 1), ('rotate', -360, 360)]:
+            v = view.get(field, 0)
+            if type(v) not in (int, float) or not low <= v <= high:
+                raise ValueError(f"Invalid live {field}")
+
+
+def validate_live(spec, python_enabled):
+    index(spec.get('monitor'), 'destination monitor')
+    if 'output' in spec:
+        box(spec['output'])
+    rate = spec.get('fps', 'auto')
+    if rate != 'auto' and (type(rate) is not int or not 1 <= rate <= 360):
+        raise ValueError("Expected auto or 1..360 live fps")
+    if type(spec.get('sync', False)) is not bool:
+        raise ValueError("Expected boolean sync")
+    sources = spec.get('sources')
+    if not isinstance(sources, list) or not 1 <= len(sources) <= MAX_SOURCES:
+        raise ValueError("Expected 1..16 named live sources")
+    names = set()
+    for src in sources:
+        if not isinstance(src, dict):
+            raise ValueError("Expected live source objects")
+        name = src.get('name')
+        if not isinstance(name, str) or not re.fullmatch('[a-zA-Z_]\\w{0,47}', name) or name in names:
+            raise ValueError("Expected unique live source identifiers")
+        names.add(name)
+        if 'region' in src:
+            box(src['region'])
+        allowed = {'name', 'region', 'color_mode'}
+        if 'window' in src:
+            index(src['window'], 'window', 1)
+            index(src.get('pid'), 'pid', 1)
+            allowed.update(('window', 'pid'))
+        else:
+            index(src.get('monitor'), 'source monitor')
+            allowed.update(('monitor', *CAPTURE_FIELDS))
+        capture_options(src, 'original')
+        if set(src) - allowed:
+            raise ValueError("Unknown or conflicting live source fields")
+    validate_views(spec.get('views', []), names)
+    if 'code' in spec:
+        if not python_enabled:
+            raise ValueError("Live code requires the Python sandbox")
+        validate_script(spec['code'], 1)
+    elif not spec.get('views'):
+        raise ValueError("Live tasks require views or code")
+    return {'monitor', 'output', 'sources', 'views', 'code', 'fps', 'sync'}

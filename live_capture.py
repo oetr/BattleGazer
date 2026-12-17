@@ -9,12 +9,7 @@ from PySide6.QtCore import QRect, Qt
 from PySide6.QtGui import QImage, QPainter, QRegion
 
 
-MAX_PIXELS = 32 * 1024**2
-
-
-def check_size(width, height):
-    if min(width, height) < 1 or max(width, height) > 32768 or width * height > MAX_PIXELS:
-        raise ValueError("Live image must fit 32 megapixels and 32768 pixels per side")
+from live_spec import check_size
 
 
 def _connect(name=None):

@@ -1,0 +1,43 @@
+import os
+import unittest
+
+os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+from PySide6.QtGui import QColor, QImage
+from PySide6.QtWidgets import QApplication
+
+from gaze_overlay import paint_annotation
+from live_canvas import compose
+from live_spec import validate_live, validate_views
+
+
+class CanvasTests(unittest.TestCase):
+    def setUp(self):
+        self.app = QApplication.instance() or QApplication([])
+        self.frame = QImage(4, 2, QImage.Format.Format_RGB32)
+        self.frame.fill(QColor('red'))
+        self.frame.setPixelColor(0, 0, QColor('blue'))
+
+    def test_native_reference_and_ordered_transparent_composition(self):
+        frames = {'a': self.frame}
+        self.assertIs(compose((4, 2), frames, [dict(source='a')], paint_annotation), self.frame)
+        views = [dict(source='a', rect=[0, 0, 4, 2], flip_x=True),
+                 dict(source='a', crop=[0, 0, 1, 1], rect=[1, 0, 2, 2], opacity=0.5),
+                 dict(type='erase', x=0, y=1, width=1, height=1)]
+        validate_views(views, frames)
+        out = compose((6, 3), frames, views, paint_annotation)
+        self.assertEqual(out.pixelColor(3, 0), QColor('blue'))
+        self.assertEqual(out.pixelColor(0, 1).alpha(), 0)
+        self.assertEqual(out.pixelColor(5, 1).alpha(), 0)
+        self.assertAlmostEqual(out.pixelColor(1, 0).blue(), 128, delta=1)
+
+    def test_declarations_and_worker_results_cannot_grant_new_sources(self):
+        spec = dict(monitor=0, sources=[dict(name='a', window=42, pid=80)], views=[dict(source='a')])
+        validate_live(spec, False)
+        for change in (dict(code='pass'), dict(sources=[dict(name='a', monitor=0, window=42, pid=80)]),
+                       dict(views=[dict(source='other')]), dict(views=[dict(array=[5, 5])])):
+            with self.assertRaises(ValueError):
+                validate_live(dict(spec, **change), False)
+        for view in (dict(type='image', image='secret.png'), dict(source='a', opacity=float('nan')),
+                     dict(array=[8192, 8192]), dict(source='a', rect=[0, 0, -1, 1])):
+            with self.assertRaises(ValueError):
+                validate_views([view], {'a'}, dynamic=True)
