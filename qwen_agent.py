@@ -1480,8 +1480,13 @@ def select_profile(profile: ToolProfile, python_mode: str | None) -> ModelProfil
     if profile is not ToolProfile.DESKTOP or python_mode not in PYTHON_STRATEGIES:
         return base
     strategy = (
-        "Use ordinary tools for stable interactions and visual judgment. Choose run_python for "
-        "precise calculations, repetition, or information spread across frames. Use small crops, "
+        "Act when the next safe step is clear. Prefer ordinary tools for navigation, visual checks "
+        "and short predictable sequences. Save model round trips by batching known safe steps with "
+        "the next required observation. Reuse a proven method while it makes progress; reassess on "
+        "unexpected feedback. Verify completion, then finish.\n\n"
+        "Python is optional. Use run_python directly when computation, precise measurement, rapid "
+        "feedback or substantial repetition gives it a clear advantage. Combine related work in one "
+        "bounded script, then return to ordinary tools when simpler. Use small crops, "
         "timestamped samples for timing and bg.frames for continuous observation. Return concise "
         "measurements and remaining uncertainty. Give each script a brief user-facing purpose. "
         + PYTHON_STRATEGIES[python_mode]
