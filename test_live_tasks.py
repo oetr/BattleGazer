@@ -1,6 +1,7 @@
 import os
 import time
 import unittest
+from concurrent.futures import Future
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
@@ -95,6 +96,25 @@ class LiveTests(unittest.TestCase):
         paused = self.manager.update(task.id, 4, {'action':'pause'})
         self.assertIsNotNone(paused.asset)
         self.assertFalse(self.manager.live.streams)
+
+    def test_slow_scripts_only_refresh_unsynchronized_source_views(self):
+        def scripted(result):
+            first = Future()
+            first.set_result((result, None))
+            return Mock(submit=Mock(side_effect=[first, Future()]))
+
+        array = [{'array': canvas(10, 10)}]
+        workers = [scripted(array), scripted(array), scripted([{'source': 'work'}])]
+        self.enterContext(patch('live_tasks.LiveWorker', side_effect=workers))
+        spec = dict(self.spec, code='def on_frame(ctx): pass')
+        synced = self.manager.start(dict(spec, sync=True))
+        processed = self.manager.start(dict(spec, views=[]))
+        native = self.manager.start(dict(spec, views=[], sources=[dict(name='work', monitor=1)]))
+        self.wait(lambda: native.metrics.get('frames', 0) >= 4)
+        self.assertEqual(self.backend.grab.call_args.args[0], {1: QRect(0, 0, 200, 100)})
+        self.assertEqual(synced.metrics['frames'], 1)
+        self.assertEqual(processed.metrics['frames'], 1)
+        self.assertEqual(native.metrics['callbacks'], 1)
 
     @unittest.skipUnless(Path('/usr/bin/bwrap').exists(), 'requires Bubblewrap')
     def test_processed_and_original_share_a_synchronized_capture_and_wake_agent(self):

@@ -70,6 +70,14 @@ class Stream:
         self.started = None
         self.count = self.skipped = self.callbacks = 0
 
+    def needs_frame(self):
+        if self.pending is None or self.pending.done():
+            return True
+        # A pending callback can only be bypassed by a view of current source pixels.
+        spec = self.task.spec
+        return not spec.get('sync') and any('source' in view and 'type' not in view
+                                            for view in spec.get('views', []) + self.drawings)
+
     def render(self, frames, paint, elapsed, captured_at, gpu):
         spec = self.task.spec
         event = None
@@ -260,7 +268,8 @@ class LiveEngine(QObject):
             return
         try:
             screens = self._layout()
-            for stream, _ in due:
+            active = []
+            for stream, elapsed in due:
                 spec = stream.task.spec
                 rate = spec.get('fps', 'auto')
                 if rate == 'auto':
@@ -270,9 +279,16 @@ class LiveEngine(QObject):
                 skipped = int((now - stream.due) * rate)
                 stream.skipped += skipped
                 stream.due += (skipped + 1) / rate
-            batch = FrameBatch(due, self.manager.screens, self._scene(due))
+                if stream.needs_frame():
+                    active.append((stream, elapsed))
+                else:
+                    stream.skipped += 1
+            if not active:
+                self._schedule()
+                return
+            batch = FrameBatch(active, self.manager.screens, self._scene(active))
             future = self.pool.submit(self._produce, batch)
-            self.pending = future, due, bridge.cancelled, now
+            self.pending = future, active, bridge.cancelled, now
             future.add_done_callback(lambda _: self.ready.emit())
         except Exception as exc:
             for stream, _ in due:
