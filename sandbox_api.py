@@ -13,7 +13,9 @@ import time
 def _restrict(seconds):
     for limit, value in ((resource.RLIMIT_AS, 1536 * 1024**2), (resource.RLIMIT_CPU, seconds),
                          (resource.RLIMIT_CORE, 0), (resource.RLIMIT_FSIZE, 0), (resource.RLIMIT_NOFILE, 64)):
-        resource.setrlimit(limit, (value, value))
+        # Live workers have a host deadline per frame, not a cumulative lifetime CPU timeout.
+        if limit != resource.RLIMIT_CPU or seconds:
+            resource.setrlimit(limit, (value, value))
 
     # Install before reading any supplied source. The root is read-only; there is no
     # fork, exec, networking, namespace management, ptrace or new IPC endpoint.
@@ -74,6 +76,76 @@ def frames(monitor, region=None, fps=30, *, mode=None, layers=None, color_mode=N
         time.sleep(max(0, start + 1 / fps - time.monotonic()))
 
 
+class _Source:
+    def __init__(self, name, size):
+        self.name = name
+        self.size = tuple(size)
+        self._pixels = None
+
+    def rgba(self):
+        if self._pixels is None:
+            import numpy as np
+            w, h = self.size
+            _write({'read': self.name})
+            self._pixels = np.frombuffer(_channel.read(w*h*4), np.uint8).reshape(h, w, 4)
+        return self._pixels
+
+
+class _Canvas:
+    def __init__(self, size):
+        self.size = tuple(size)
+        self.views = []
+        self.arrays = []
+
+    def draw_image(self, image, rect=None, **options):
+        if rect is not None:
+            options['rect'] = rect
+        if isinstance(image, _Source):
+            options['source'] = image.name
+        else:
+            import numpy as np
+            if image.ndim != 3 or image.shape[2] != 4 or image.dtype != np.uint8:
+                raise ValueError('Expected uint8 HxWx4 RGBA pixels')
+            options['array'] = [image.shape[1], image.shape[0]]
+            self.arrays.append(np.ascontiguousarray(image))
+        self.views.append(options)
+
+    def draw(self, **element):
+        self.views.append(element)
+
+    def text(self, x, y, text, **style):
+        self.draw(type='text', x=x, y=y, text=text, **style)
+
+
+class _Context:
+    def __init__(self, packet):
+        self.sources = {name: _Source(name, size) for name, size in packet['sources'].items()}
+        self.canvas = _Canvas(packet['size'])
+        self.elapsed_ms = packet['elapsed_ms']
+        self.captured_at = packet['captured_at']
+
+
+def _write(packet):
+    _channel.write(json.dumps(packet, allow_nan=False).encode() + b'\n')
+    _channel.flush()
+
+
+def _live():
+    try:
+        scope = {'__name__': '__live__'}
+        exec(compile(json.loads(_channel.readline()), '<live>', 'exec'), scope)
+        callback = scope['on_frame']
+        while line := _channel.readline():
+            ctx = _Context(json.loads(line))
+            event = callback(ctx)
+            _write({'views': ctx.canvas.views, 'event': event})
+            for array in ctx.canvas.arrays:
+                _channel.write(memoryview(array).cast('B'))
+            _channel.flush()
+    except Exception as exc:
+        _write({'error': (type(exc).__name__ + ': ' + str(exc))[:512]})
+
+
 if __name__ == "__main__":
     _restrict(int(sys.argv[1]))
     sys.path.append("/packages")
@@ -81,5 +153,8 @@ if __name__ == "__main__":
     sys.modules["battlegazer"] = sys.modules["bg"] = api
     transport = io.FileIO(0, "r+", closefd=False)
     _channel = io.BufferedRWPair(transport, transport)
-    source = json.loads(_channel.readline())
-    exec(compile(source, "<script>", "exec"), {"__name__": "__main__", "bg": api})
+    if int(sys.argv[1]) == 0:
+        _live()
+    else:
+        source = json.loads(_channel.readline())
+        exec(compile(source, "<script>", "exec"), {"__name__": "__main__", "bg": api})

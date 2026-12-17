@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -56,6 +57,29 @@ def _command(seconds: int) -> list[str]:
     return [*command, "--remount-ro", "/", "/runtime/bin/python3", "-ISBu", "/worker.py", str(seconds)]
 
 
+@contextmanager
+def isolated_process(seconds, *, output=subprocess.PIPE):
+    channel, child = socket.socketpair()
+    with channel, child:
+        process = subprocess.Popen(
+            _command(seconds), stdin=child, stdout=output, stderr=subprocess.STDOUT,
+            start_new_session=True, env={"LC_ALL": "C.UTF-8", "OPENBLAS_NUM_THREADS": "1",
+                                         "OPENCV_FOR_THREADS_NUM": "1", "OMP_NUM_THREADS": "1"},
+        )
+        child.close()
+        try:
+            yield process, channel
+        finally:
+            if process.returncode is None:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            process.wait()
+            if process.stdout is not None:
+                process.stdout.close()
+
+
 class SandboxJob(DesktopJob):
     def __init__(self, code: str, timeout: int = DEFAULT_SECONDS) -> None:
         validate_script(code, timeout)
@@ -91,24 +115,8 @@ class SandboxJob(DesktopJob):
         output = bytearray()
         try:
             self.check()
-            channel, child = socket.socketpair()
-            with channel, child:
-                process = subprocess.Popen(
-                    _command(self.timeout), stdin=child, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                    start_new_session=True, env={"LC_ALL": "C.UTF-8", "OPENBLAS_NUM_THREADS": "1",
-                                                 "OPENCV_FOR_THREADS_NUM": "1", "OMP_NUM_THREADS": "1"},
-                )
-                child.close()
-                try:
-                    status = self._communicate(process, channel, output, dispatch)
-                finally:
-                    if process.returncode is None:
-                        try:
-                            os.killpg(process.pid, signal.SIGKILL)
-                        except ProcessLookupError:
-                            pass
-                    process.wait()
-                    process.stdout.close()
+            with isolated_process(self.timeout) as (process, channel):
+                status = self._communicate(process, channel, output, dispatch)
             result = {"ok": status == 0}
             if status:
                 result["error"] = f"Isolated Python exited with status {status}"
