@@ -427,7 +427,7 @@ ACTION_TOOLS = [
         "user": {"type": "string"}, "agent": {"type": "string"},
         "action": {"type": "string"}}),
 ]
-def task_tools(profile):
+def task_tools(profile, python_enabled=False):
     if profile is ToolProfile.CHAT:
         return []
     desktop = profile is ToolProfile.DESKTOP
@@ -454,6 +454,15 @@ def task_tools(profile):
         description += (" Trail delay_ms defaults to 340. Watchers require monitor and region [x,y,w,h], "
                         "default 2 fps. Region: min_pixels; color: color and optional min_percent; progress: "
                         "tight left-to-right fill crop, supply fill color or start partially filled, stall_ms default 30000.")
+    if desktop and python_enabled:
+        kinds.append("custom_python")
+        fields.update(code={"type": "string", "maxLength": MAX_SOURCE},
+                      hook={"type": "string", "enum": list(local_tasks.HOOKS)}, source_id=label)
+        description += (" custom_python requires code defining one hook(ctx) named by hook: on_tick, "
+                        "on_frame (monitor and region; ctx['frame'] RGBA), on_event (source_id of built-in "
+                        "task; ctx['event'] latest transition). ctx has elapsed_ms and state. Return a dict "
+                        "with optional state (JSON object <=4096 bytes), elements (replace own drawing, no "
+                        "images), event (short lowercase identifier). Isolated, no desktop calls; 1s per callback, 1-2 fps.")
     fields["kind"] = {"type": "string", "enum": kinds}
     spec = {"type": "object", "properties": fields, "required": ["kind"], "additionalProperties": False}
     change = {"type": "object", "properties": {**placement, "restore": {"type": "boolean"}, "action": {"type": "string", "enum": [
@@ -1628,6 +1637,7 @@ def select_profile(profile: ToolProfile, python_mode: str | None) -> ModelProfil
         "code": {"type": "string", "minLength": 1, "maxLength": MAX_SOURCE},
         "timeout": {"type": "integer", "minimum": 1, "maximum": MAX_SECONDS}}, ["code"])
     actions = {**ACTION_FUNCTIONS, "run_python": python["function"]}
+    actions.update({d["function"]["name"]: d["function"] for d in task_tools(profile, python_enabled=True)})
     return replace(base, prompt=base.prompt + "\n\n" + strategy, tools=desktop_tools(actions), actions=actions)
 
 
@@ -1640,7 +1650,7 @@ def batch_error(steps: list, actions: dict) -> str | None:
             return "Each action needs a known name and its required arguments"
         if step["name"] in TASK_TOOLS:
             try:
-                local_tasks.validate_command(step["name"], step["arguments"], ToolProfile.DESKTOP)
+                local_tasks.validate_command(step["name"], step["arguments"], ToolProfile.DESKTOP, "run_python" in actions)
             except ValueError as exc:
                 return str(exc)
         if step["name"] in SCREEN_TOOLS:
@@ -2165,7 +2175,7 @@ def run_turn(messages: list[dict[str, object]],
 
                 if name in TASK_TOOLS:
                     try:
-                        local_tasks.validate_command(name, arguments, profile)
+                        local_tasks.validate_command(name, arguments, profile, "run_python" in (model_profile.actions or {}))
                     except ValueError as exc:
                         finish_call(call, arguments, {"ok": False, "error": str(exc)})
                         if not pending_calls:

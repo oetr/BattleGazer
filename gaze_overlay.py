@@ -1755,7 +1755,7 @@ class OverlayApplication:
         print(f"Microphone capture error: {error}", file=sys.stderr, flush=True)
 
     def _task_frame(self):
-        if self.tasks.tasks and not getattr(self, "capturing_clean", False):
+        if (self.tasks.tasks or self.tasks.inflight) and not getattr(self, "capturing_clean", False):
             self.tasks.frame(QCursor.pos())
 
     def _voice_desktop_snapshot(self) -> dict[str, object]:

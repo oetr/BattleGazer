@@ -161,3 +161,36 @@ class LayerTests(unittest.TestCase):
             self.manager.frame(QPoint())
         event, = self.manager.events.take(95)["events"]
         self.assertEqual((event["event"], event["count"]), ("lost_tracking", 1))
+
+    @unittest.skipUnless(Path("/usr/bin/bwrap").exists(), "needs Bubblewrap")
+    def test_isolated_callbacks_keep_state_and_discard_superseded_results(self):
+        spec = dict(kind="custom_python", hook="on_tick", code="""
+def on_tick(ctx):
+    return {'state': {'n': ctx['state'].get('n', 0) + 1}, 'event': 'pulse',
+            'elements': [{'type':'text', 'text':'Hi', 'x':1, 'y':30}]}
+""")
+        with self.assertRaises(ValueError):
+            self.manager.start(spec)
+        self.desktop.control_bridge = SimpleNamespace(stopped=False, cancelled=Event(),
+                           profile=ToolProfile.DESKTOP, python_mode="observe")
+        tasks = LayerTasks(self.desktop, paint_annotation, clock=lambda: self.now)
+        self.addCleanup(tasks.close)
+        effect = tasks.start(spec)
+        for self.now in range(3):
+            tasks.frame(QPoint())
+            tasks.inflight[effect.id][2].result(timeout=3)
+            if self.now == 2:
+                tasks.update(effect.id, 1, {"action": "pause"})
+            tasks.collect_callbacks()
+        self.assertIn(effect.id, tasks.layers)
+        self.assertEqual(tasks.tasks[effect.id].state, {"n": 2})
+        self.assertEqual(tasks.tasks[effect.id].sequence, 2)
+
+        timer = tasks.start(dict(kind="countdown", duration_ms=500))
+        reaction = tasks.start(dict(kind="custom_python", source_id=timer.id, hook="on_event",
+            code="def on_event(ctx): return {'state': {'received': ctx['event']['event']}}"))
+        self.now += 1
+        tasks.frame(QPoint())
+        tasks.inflight[reaction.id][2].result(timeout=3)
+        tasks.collect_callbacks()
+        self.assertEqual(reaction.state, {"received": "expired"})

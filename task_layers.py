@@ -1,6 +1,7 @@
 """Small cached images positioned in desktop coordinates, independent of freehand annotations."""
 
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import json
 import math
@@ -12,6 +13,7 @@ from PySide6.QtCore import QPoint, QRect, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QImage, QImageReader, QPainter
 
 from local_tasks import TaskManager, VISUAL
+from task_callbacks import TaskCallback
 
 
 PICTURES = Path.home() / ".local" / "share" / "battlegazer" / "pictures"
@@ -67,7 +69,8 @@ def time_text(task, now, wall):
 
 class LayerTasks(TaskManager):
     def __init__(self, desktop, paint, **options):
-        super().__init__(desktop.control_bridge.profile, **options)
+        enabled = getattr(desktop.control_bridge, "python_mode", None) in ("observe", "control")
+        super().__init__(desktop.control_bridge.profile, python_enabled=enabled, **options)
         self.desktop = desktop
         self.paint = paint
         self.layers = desktop.overlay.task_layers
@@ -78,6 +81,8 @@ class LayerTasks(TaskManager):
         self.captures = None
         self.settings = None
         self.restore_errors = []
+        self.pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="task-callback") if enabled else None
+        self.inflight = {}
 
     def open_store(self, settings, layout):
         self.layout = layout
@@ -88,7 +93,8 @@ class LayerTasks(TaskManager):
                 data = json.loads(saved)
                 if data["version"] != 1 or data["layout"] != layout:
                     raise ValueError("Saved tasks skipped: layout or version changed")
-                for record in data["tasks"]:
+                records = data["tasks"]
+                for record in sorted(records, key=lambda r: "source_id" in r["spec"]):
                     try:
                         self.restore(record)
                     except Exception as exc:
@@ -108,6 +114,11 @@ class LayerTasks(TaskManager):
         self.next_save = self.clock() + 10
 
     def close(self):
+        for _, job, _, _, _ in self.inflight.values():
+            job.cancelled.set()
+        if self.pool:
+            self.pool.shutdown(wait=True, cancel_futures=True)
+        self.inflight.clear()
         self.save()
         # Shutdown also uses the Stop path; don't overwrite the user's running/paused choices.
         self.settings = None
@@ -159,10 +170,12 @@ class LayerTasks(TaskManager):
             if task.kind == "clock" and re.search(r"%(?![%aAbBcdHIjmMpSUwWxXyYZz])", spec.get("format", "")):
                 raise ValueError("Use simple strftime directives such as %H:%M:%S")
             self.render_time(task, self.clock())
-        if task.asset is not None:
-            others = sum(t.asset.sizeInBytes() for t in self.tasks.values() if t.id != task.id and t.asset is not None)
-            if others + task.asset.sizeInBytes() > 128 * 1024**2:
-                raise ValueError("Task image budget exhausted")
+        self.check_budget(task, task.asset)
+
+    def check_budget(self, task, image):
+        others = sum(t.asset.sizeInBytes() for t in self.tasks.values() if t.id != task.id and t.asset is not None)
+        if image is not None and others + image.sizeInBytes() > 128 * 1024**2:
+            raise ValueError("Task image budget exhausted")
 
     def render_time(self, task, now):
         text = time_text(task, now, self.wall())
@@ -222,6 +235,8 @@ class LayerTasks(TaskManager):
         self.desktop.overlay.update()
 
     def changed(self, old, new):
+        if old is not None and old.id in self.inflight:
+            self.inflight[old.id][1].cancelled.set()
         super().changed(old, new)
         if new is not None:
             self.refresh(new)
@@ -234,7 +249,7 @@ class LayerTasks(TaskManager):
     def frame(self, point):
         if self.captures is not None:
             return  # A clean capture can pump the Qt event loop.
-        if not self.tasks:
+        if not self.tasks and not self.inflight:
             self.positions.clear()
             return
         self.pointer = point
@@ -244,6 +259,7 @@ class LayerTasks(TaskManager):
             self.positions.clear()
         self.captures = {}
         try:
+            self.collect_callbacks()
             self.advance()
             if self.settings is not None and self.clock() >= self.next_save:
                 self.save()
@@ -272,8 +288,65 @@ class LayerTasks(TaskManager):
             return None
         return self.captures[key]
 
+    def schedule_callback(self, task, now):
+        if task.id in self.inflight or len(self.inflight) >= 2:
+            return
+        bridge = self.desktop.control_bridge
+        token = bridge.cancelled
+        if token.is_set() or bridge.stopped:
+            return
+        spec = task.spec
+        task.next_tick = now + 1 / spec.get("fps", 2)
+        context = dict(elapsed_ms=round(task.seconds(now) * 1000), state=task.state)
+        frame = source = None
+        if spec["hook"] == "on_frame":
+            frame = self.sample(task)
+            if frame is None:
+                return
+            context["region"] = spec["region"]
+        elif spec["hook"] == "on_event":
+            source = self.tasks.get(spec["source_id"])
+            if source is None:
+                raise ValueError("Callback source was removed")
+            if (source.sequence == task.source_sequence or source.last_event is None
+                    or source.last_event["revision"] != source.revision):
+                return
+            context["event"] = source.last_event
+            task.source_sequence = source.sequence
+        job = TaskCallback(spec["code"], spec["hook"], context, frame)
+        self.inflight[task.id] = task, job, self.pool.submit(job.invoke), token, source
+
+    def collect_callbacks(self):
+        for identifier, (task, job, future, token, source) in list(self.inflight.items()):
+            if not future.done():
+                continue
+            del self.inflight[identifier]
+            if (job.cancelled.is_set() or token.is_set() or self.tasks.get(identifier) is not task
+                    or source is not None and self.tasks.get(source.id) is not source):
+                continue
+            try:
+                result = future.result()
+                image = task.asset
+                if "elements" in result:
+                    image = self.drawing(task, result["elements"]) if result["elements"] else None
+                    self.check_budget(task, image)
+                if token.is_set():
+                    continue
+                task.asset = image
+                task.state = result.get("state", task.state)
+                task.updated = self.wall()
+                if "elements" in result:
+                    self.refresh(task)
+                if "event" in result:
+                    self.emit(task, result["event"])
+            except Exception as exc:
+                self.fail(task, exc)
+
     def tick(self, task, now):
         super().tick(task, now)
+        if task.kind == "custom_python":
+            self.schedule_callback(task, now)
+            return
         if task.detector:
             task.next_tick = now + 1 / task.spec.get("fps", 2)
             result = self.sample(task)

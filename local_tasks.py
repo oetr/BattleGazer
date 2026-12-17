@@ -11,6 +11,8 @@ import uuid
 
 from desktop_control import ToolProfile
 from screen_tools import TaskDetector, WATCHERS, validate_watcher
+from python_sandbox import validate_script
+from task_callbacks import HOOKS, validate_state
 
 
 VISUAL = ("clock", "countdown", "stopwatch", "drawing", "picture")
@@ -32,15 +34,29 @@ def label(value, field):
         raise ValueError(f"{field} must be 1..80 printable characters")
 
 
-def validate_spec(spec, profile):
+def validate_spec(spec, profile, python_enabled=False):
     if not isinstance(spec, dict) or profile is ToolProfile.CHAT:
         raise ValueError("Tasks require an enabled profile and a spec object")
     kind = spec.get("kind")
-    if kind not in VISUAL and not (kind in (*WATCHERS, "pointer_trail") and profile is ToolProfile.DESKTOP):
+    custom = kind == "custom_python" and python_enabled
+    if kind not in VISUAL and not (profile is ToolProfile.DESKTOP and (kind in (*WATCHERS, "pointer_trail") or custom)):
         raise ValueError("Unknown or disabled task kind")
     allowed = {"name", "kind", "delivery", "restore"}
     if kind in WATCHERS:
         allowed.update(validate_watcher(spec))
+    if custom:
+        allowed.update(("monitor", "code", "hook", "fps"))
+        validate_script(spec.get("code"), 1)
+        integer(spec.get("fps", 2), "fps", 1, 2)
+        integer(spec.get("monitor", 0), "monitor", 0, 65535)
+        if spec.get("hook") not in HOOKS:
+            raise ValueError("Expected on_tick, on_frame or on_event")
+        if spec["hook"] == "on_frame":
+            validate_watcher({**spec, "kind": "region_watcher"})
+            allowed.add("region")
+        if spec["hook"] == "on_event":
+            allowed.add("source_id")
+            label(spec.get("source_id"), "source_id")
     label(spec.get("name", kind), "name")
     if type(spec.get("restore", False)) is not bool or spec.get("delivery", "local") not in DELIVERY:
         raise ValueError("Expected boolean restore and local, immediate or batched delivery")
@@ -81,7 +97,7 @@ def validate_spec(spec, profile):
         raise ValueError("Task definition is too large")
 
 
-def validate_command(name, args, profile):
+def validate_command(name, args, profile, python_enabled=False):
     if not isinstance(args, dict) or not profile.allows_action(name):
         raise ValueError("Invalid or disabled task command")
     if name == "task_list" and not args:
@@ -89,7 +105,7 @@ def validate_command(name, args, profile):
     if name == "task_start" and set(args) in ({"spec"}, {"spec", "key"}):
         if "key" in args:
             label(args["key"], "key")
-        validate_spec(args["spec"], profile)
+        validate_spec(args["spec"], profile, python_enabled)
         return
     if name == "task_update" and set(args) == {"id", "revision", "change"}:
         label(args["id"], "id")
@@ -125,6 +141,7 @@ class Task:
     next_tick: float = 0
     asset: object = None
     detector: TaskDetector | None = None
+    source_sequence: int = 0
 
     @property
     def kind(self):
@@ -145,8 +162,17 @@ class Task:
                     status=self.status, visible=self.visible, permissions=permissions, last_update=self.updated,
                     delivery=delivery, last_event=self.last_event, error=self.error, restore=spec.get("restore", False))
         info.update({k: spec[k] for k in PLACEMENT if k in spec})
+        if "region" in spec:
+            info.update(region=spec["region"])
         if self.detector:
-            info.update(region=spec["region"], measurements=self.detector.measurements)
+            info.update(measurements=self.detector.measurements)
+        if self.kind == "custom_python":
+            permissions.append("sandbox")
+            if "region" in spec:
+                permissions.append("crop")
+            if "source_id" in spec:
+                permissions.append("events")
+                info["source_id"] = spec["source_id"]
         if self.kind == "countdown":
             info["remaining_ms"] = max(0, spec["duration_ms"] - int(self.seconds(now) * 1000))
         if self.kind == "stopwatch":
@@ -190,8 +216,9 @@ class EventQueue:
 
 
 class TaskManager:
-    def __init__(self, profile, *, clock=time.monotonic, wall=time.time):
+    def __init__(self, profile, *, clock=time.monotonic, wall=time.time, python_enabled=False):
         self.profile = profile
+        self.python_enabled = python_enabled
         self.clock = clock
         self.wall = wall
         self.tasks = {}
@@ -199,7 +226,15 @@ class TaskManager:
         self.keys = {}
 
     def prepare(self, task):
-        validate_spec(task.spec, self.profile)
+        validate_spec(task.spec, self.profile, self.python_enabled)
+        if task.kind == "custom_python":
+            if sum(t.kind == task.kind and t.id != task.id for t in self.tasks.values()) >= 4:
+                raise ValueError("Custom task limit reached")
+            if task.spec["hook"] == "on_event":
+                source = self.tasks.get(task.spec["source_id"])
+                if source is None or source.kind == "custom_python":
+                    raise ValueError("Choose a built-in task as the event source")
+                task.source_sequence = source.sequence
         if task.kind in WATCHERS and task.detector is None:
             task.detector = TaskDetector(task.spec)
 
@@ -261,7 +296,7 @@ class TaskManager:
         return task
 
     def execute(self, name, args):
-        validate_command(name, args, self.profile)
+        validate_command(name, args, self.profile, self.python_enabled)
         if name == "task_list":
             return dict(tasks=[t.describe(self.clock()) for t in self.tasks.values()], dropped=self.events.dropped)
         if name == "task_start":
@@ -305,6 +340,9 @@ class TaskManager:
             status = "suspended"
         task = Task(identifier, spec, key, self.clock(), self.wall(), revision=record["revision"] + 1,
                     status=status, elapsed=elapsed, visible=record["visible"], sequence=record["sequence"])
+        if task.kind == "custom_python":
+            validate_state(record["state"])
+            task.state = record["state"]
         self.prepare(task)
         if key is not None:
             self.keys[key] = (identifier, spec)
@@ -323,15 +361,17 @@ class TaskManager:
             task.status = "finished"
             self.emit(task, "expired")
 
+    def fail(self, task, exc):
+        if self.tasks.get(task.id) is task:
+            task.elapsed = task.seconds(self.clock())
+            task.status, task.error = "failed", str(exc)[:256]
+            self.emit(task, "failed")
+
     def advance(self):
         now = self.clock()
-        for task in list(self.tasks.values()):
+        for task in sorted(self.tasks.values(), key=lambda t: t.next_tick):
             if self.tasks.get(task.id) is task and task.status == "running" and task.next_tick <= now:
                 try:
                     self.tick(task, now)
                 except Exception as exc:
-                    if self.tasks.get(task.id) is not task:
-                        continue
-                    task.elapsed = task.seconds(now)
-                    task.status, task.error = "failed", str(exc)[:256]
-                    self.emit(task, "failed")
+                    self.fail(task, exc)
