@@ -1818,8 +1818,9 @@ class QwenAgentTests(unittest.TestCase):
                 "http://127.0.0.1:9931/v1/chat/completions"), "Local model")
 
     def test_backend_compaction_paths_preserve_system_message_and_tools(self) -> None:
-        for backend in ("chat", "codex"):
-            with self.subTest(backend=backend):
+        from itertools import product
+        for backend, profile in product(("chat", "codex"), qwen_agent.ToolProfile):
+            with self.subTest(backend=backend, profile=profile):
                 messages = self._large_history()
                 original_system = dict(messages[0])
                 captured = []
@@ -1832,15 +1833,19 @@ class QwenAgentTests(unittest.TestCase):
                     with patch.object(qwen_agent, "estimate_tokens", side_effect=lambda current, *args: self._context_size(current)), \
                             patch.object(qwen_agent, "chat", side_effect=lambda prompt, tools, *args:
                                           (captured.append((prompt, tools)), response)[1]):
-                        success = qwen_agent.maybe_compact(messages, "http://local/chat", 1)
+                        success = qwen_agent.maybe_compact(messages, "http://local/chat", 1, profile=profile)
                 else:
                     session_id = "compaction-session"
                     with patch.object(qwen_agent, "codex_chat", side_effect=lambda prompt, tools, *args, **kwargs:
                                           (captured.append((prompt, tools, kwargs)), response)[1]):
                         success = qwen_agent.maybe_compact_codex(
-                            messages, 1, "test-model", session_id=session_id, effort="Custom-Level",
+                            messages, 1, "test-model", session_id=session_id, effort="Custom-Level", profile=profile,
                         )
                 self.assertTrue(success)
+                instructions = captured[0][0][1]["content"]
+                desktop = profile is qwen_agent.ToolProfile.DESKTOP
+                self.assertEqual(qwen_agent.DESKTOP_MEMORY in instructions, desktop)
+                self.assertEqual(qwen_agent.CONVERSATION_MEMORY in instructions, not desktop)
                 self.assertEqual(messages[0], original_system)
                 self.assertEqual(captured[0][0][0], original_system)
                 self.assertIn("Do not guess.", messages[1]["content"])
