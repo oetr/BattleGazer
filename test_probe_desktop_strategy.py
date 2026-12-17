@@ -32,7 +32,7 @@ class StrategyProbeTests(unittest.TestCase):
         self.assertEqual(model.call_count, sum(row["model_requests"] for row in rows))
         self.assertTrue(all(row["model_requests"] == 12 and row["budget_exhausted"] for row in rows))
         self.assertEqual([row["scenario"] for row in rows if row["condition"] == "hint"],
-                         ["route", "pulse", "calibrate"])
+                         ["route", "pulse", "calibrate", "relay"])
         self.assertEqual(summarize(rows)["unassisted_rate"], 0)
         self.assertEqual(summarize(rows)["errors"], 0)
 
@@ -80,7 +80,7 @@ class StrategyProbeTests(unittest.TestCase):
         self.assertIsNone(rows[-1]["error"])
         self.assertFalse(any(row["scenario"] == "route" and row["condition"] == "hint" for row in rows))
         scores = json.loads(diagnostics.getvalue().splitlines()[-1])
-        self.assertEqual((scores["errors"], scores["trials"]), (len(failures), 2))
+        self.assertEqual((scores["errors"], scores["trials"]), (len(failures), 3))
 
     def test_malformed_reply_is_unavailable_before_any_sibling_call_runs(self):
         state = {"name": "desktop_state", "arguments": "{}"}
@@ -210,6 +210,52 @@ class StrategyProbeTests(unittest.TestCase):
             now = delay
             panel.send(dict(command="screenshot_monitor"), raw=True)
             self.assertEqual(panel.observed_at, expected)
+
+    def test_relay_controller_can_follow_live_pixels_and_verify_the_receipt(self):
+        now = 0
+        layout = Panel("relay", 1, lambda: now)
+        script = plan([{"name": "run_python", "arguments": {"code": "pass"}},
+                       {"name": "screenshot_monitor", "arguments": {"monitor": 0}}])
+
+        def play(dispatch):
+            nonlocal now
+            dispatch("press_keys", {"keys": ["space"]})
+            for _ in range(8):
+                now += 0.25
+                lamp = dispatch("screenshot_monitor", dict(monitor=0, x=100, y=120, width=1, height=1))
+                key = "a" if lamp["pixels"][1] == 255 else "b"
+                dispatch("press_keys", {"keys": [key]})
+            dispatch("press_keys", {"keys": ["enter"]})
+            return {"ok": True, "output": ""}
+
+        ask = Mock(side_effect=[script, {"content": layout.receipt}])
+        with patch("probe_desktop_strategy.SandboxJob.run", side_effect=play):
+            row = trial(ask, "relay", "solo", 1, "control", clock=lambda: now)
+        self.assertTrue(row["verified"])
+        self.assertEqual(row["strategy_seconds"], 0.5)  # First feedback after a correct tap.
+
+    def test_relay_requires_a_fresh_timely_observation_for_each_correct_tap(self):
+        for fault in ("stale", "queued", "late", "wrong"):
+            with self.subTest(fault=fault):
+                now = 0
+                panel = Panel("relay", 1, lambda: now)
+
+                def tap(key):
+                    panel.send(dict(command="keys", keys=[key], action="press", duration=0), raw=True)
+
+                tap("space")
+                for step in range(8):
+                    problem = fault if step == 1 else None
+                    if problem != "stale":
+                        panel.send(dict(command="screenshot_monitor"), raw=problem != "queued")
+                    if problem == "late":
+                        now += 0.5
+                    key = panel.target  # Even a lucky guess cannot substitute for fresh feedback.
+                    if problem == "wrong":
+                        key = "b" if key == "a" else "a"
+                    tap(key)
+                tap("enter")
+                self.assertIsNone(panel.committed)
 
     def test_calibration_distinguishes_stalls_from_convergence_and_scores_hint_once(self):
         layout = Panel("calibrate", 1, lambda: 0)

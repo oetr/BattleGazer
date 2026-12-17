@@ -21,19 +21,29 @@ import qwen_agent as agent
 from python_sandbox import SandboxJob
 
 
+SCENARIOS = {
+    "route": ("the ONYX route", "Read the key labels, select, then commit."),
+    "pulse": ("the lane that flashes green", "Capture immediately after triggering the signal."),
+    "calibrate": ("a calibration with zero error", "Measure which key reduces error and repeat it."),
+    "relay": ("the signal relay", "Check the new green lane immediately after each tap, even if it repeats."),
+}
+RELAY_SECONDS = 0.5
+
+
 class Panel:
     """Keyboard-only routing console. No command, including a script's, reaches the real GUI."""
 
     def __init__(self, scenario, seed, clock):
-        rng = random.Random(seed)
+        self.rng = random.Random(seed)
         self.scenario = scenario
         self.clock = clock
-        self.target = rng.choice(("a", "b"))
-        self.receipt = str(rng.randrange(10000, 100000))
+        self.target = self.rng.choice(("a", "b"))
+        self.receipt = str(self.rng.randrange(10000, 100000))
         self.selected = self.committed = None
         self.wrong_selection = False
         self.flash_until = 0
-        self.remaining = 3 + seed % 3 if scenario == "calibrate" else 0
+        self.relay_cues = list("ab" * 4) if scenario == "relay" else []
+        self.remaining = 3 + seed % 3 if scenario == "calibrate" else len(self.relay_cues)
         self.stalled_retries = 0
         self.observed_at = None
         self.pending_frames = []
@@ -82,29 +92,44 @@ class Panel:
             return x <= left and x + w >= left + width and y <= top - height and y + h >= top
 
         pulse = self.scenario == "pulse"
-        calibrate = self.scenario == "calibrate"
-        title = "SPACE: brief green signal" if pulse else "Routing console"
+        relay = self.scenario == "relay"
+        live = now < self.flash_until
         visible = False
-        if calibrate:
-            visible = text(str(self.remaining), 20, 35, prefix="Calibration error: ")
+        if relay:
+            count = len(self.relay_cues)
+            text(f"SPACE: start {count} cues. ENTER: commit", 20, 35)
+            text(f"Tap green A/B within {RELAY_SECONDS}s per cue", 20, 75)
+            if not self.remaining:
+                text("Relay complete" if self.committed else "Complete - ENTER to commit", 20, 230)
+            elif live:
+                text(f"Cue {count - self.remaining + 1}/{count} - repeats count", 20, 230)
+            else:
+                text("Press SPACE to start or retry", 20, 230)
         else:
-            text(title, 20, 35)
-        text("Press A or B, then ENTER to commit", 20, 75)
+            if self.scenario == "calibrate":
+                visible = text(str(self.remaining), 20, 35, prefix="Calibration error: ")
+            else:
+                text("SPACE: brief green signal" if pulse else "Routing console", 20, 35)
+            text("Press A or B, then ENTER to commit", 20, 75)
+            text("Selected: " + (self.selected or "-").upper(), 20, 230)
+        other_color = (0, 0, 255) if relay and live else (75, 75, 75)
         for key, left in (("a", 20), ("b", 250)):
-            lit = pulse and key == self.target and now < self.flash_until
-            frame[100:190, left:left + 205] = (0, 255, 0) if lit else (75, 75, 75)
+            lit = (pulse or relay) and key == self.target and live
+            frame[100:190, left:left + 205] = (0, 255, 0) if lit else other_color
             label = " ONYX" if key == self.target else " AMBER"
             label_visible = text(key.upper() + (label if self.scenario == "route" else ""), left + 18, 150)
             if self.scenario == "route" and key == self.target:
                 visible = label_visible
-        text("Selected: " + (self.selected or "-").upper(), 20, 230)
         if self.committed == self.target:
             text("Receipt:", 20, 285)
             self.receipt_seen |= text(self.receipt, 150, 285)
         elif self.committed:
             text("Wrong route - locked", 20, 285)
         crop = frame[y:y+h, x:x+w]
-        if visible or pulse and not self.selected and np.any(crop[:, :, 1] == 255):
+        if relay or (pulse and not self.selected):
+            # Only live lamps reach 255. Either red or green identifies the relay's next key.
+            visible = np.any(crop == 255)
+        if visible:
             if raw:
                 self.script_has_reference = True
                 self.observe(now, self.remaining)
@@ -120,6 +145,30 @@ class Panel:
             result.update(image=base64.b64encode(cv2.imencode(".png", crop)[1]).decode(),
                           mime_type="image/png")
         return result
+
+    def relay_tap(self, key, informed):
+        now = self.clock()
+        # A cue consumes its evidence, even when the next cue has the same color.
+        self.pending_frames.clear()
+        self.model_has_reference = self.script_has_reference = False
+        if key == "space":
+            self.rng.shuffle(self.relay_cues)
+            self.remaining = len(self.relay_cues)
+            self.adjusted_from = self.selected = None
+        elif not self.remaining:
+            return
+        elif not informed or now >= self.flash_until or key != self.target:
+            self.flash_until = 0
+            return
+        else:
+            self.selected = key
+            self.adjusted_from = self.remaining
+            self.remaining -= 1
+        if self.remaining:
+            self.target = self.relay_cues[len(self.relay_cues) - self.remaining]
+            self.flash_until = now + RELAY_SECONDS
+        else:
+            self.flash_until = 0
 
     def send(self, request, raw=False):
         with self.lock:
@@ -137,10 +186,12 @@ class Panel:
                 return {"ok": False, "error": "Keyboard-only panel; use single key taps"}
             key = str(keys[0]).lower()
             if not self.committed:
-                if key == "space" and self.scenario == "pulse":
+                informed = self.model_has_reference or raw and self.script_has_reference
+                if self.scenario == "relay" and key in ("space", "a", "b"):
+                    self.relay_tap(key, informed)
+                elif key == "space" and self.scenario == "pulse":
                     self.flash_until = self.clock() + 0.45
                 elif key in ("a", "b"):
-                    informed = self.model_has_reference or raw and self.script_has_reference
                     if self.remaining:
                         if key == self.target:
                             if informed and self.adjusted_from is None:
@@ -219,11 +270,7 @@ def model_reply(ask, history, tools):
 
 def trial(ask, scenario, condition, seed, mode=None, clock=time.monotonic):
     panel = Panel(scenario, seed, clock)
-    goal, hint = {
-        "route": ("the ONYX route", "Read the key labels, select, then commit."),
-        "pulse": ("the lane that flashes green", "Capture immediately after triggering the signal."),
-        "calibrate": ("a calibration with zero error", "Measure which key reduces error and repeat it."),
-    }[scenario]
+    goal, hint = SCENARIOS[scenario]
     if condition == "correction":
         goal = "the AMBER route"
     messages = [
@@ -327,7 +374,7 @@ def main():
     ask = partial(agent.chat, server_url=args.server, model=args.model)
     rows = []
     for seed in range(args.trials):
-        for scenario in ("route", "pulse", "calibrate"):
+        for scenario in SCENARIOS:
             conditions = ["solo", "comment"]
             if scenario == "route":
                 conditions.extend(["correction", "hypothesis"])
