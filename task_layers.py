@@ -2,6 +2,7 @@
 
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import datetime
 import json
 import math
@@ -14,6 +15,7 @@ import numpy as np
 from PySide6.QtCore import QPoint, QRect, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QImage, QImageReader, QPainter
 
+from desktop_control import CANVAS_Z
 from local_tasks import TaskManager, VISUAL
 from task_callbacks import TaskCallback
 
@@ -49,11 +51,22 @@ def canvas(width, height):
     return image
 
 
-def paint_layers(painter, layers):
-    for parts in layers.values():
-        for image, position, clip in parts:
+@dataclass
+class Layer:
+    z_index: int
+    parts: list[tuple[QImage, QPoint, QRect | None]]
+
+
+def paint_layers(painter, annotations, temporary, layers, canvas_z):
+    stack = [Layer(canvas_z[name], [(image, QPoint(), None)])
+             for name, image in (("annotations", annotations), ("temporary", temporary))
+             if isinstance(image, QImage)]
+    stack.extend(layers.values())
+    for layer in sorted(stack, key=lambda item: item.z_index):
+        for image, position, clip in layer.parts:
             painter.save()
-            painter.setClipRect(clip, Qt.ClipOperation.IntersectClip)
+            if clip is not None:
+                painter.setClipRect(clip, Qt.ClipOperation.IntersectClip)
             painter.drawImage(position, image)
             painter.restore()
 
@@ -144,6 +157,7 @@ class LayerTasks(TaskManager):
         result = super().execute(name, args)
         if name == "task_list":
             result["restore_errors"] = self.restore_errors
+            result["canvas_z"] = dict(getattr(self.desktop.overlay, "canvas_z", CANVAS_Z))
             result["pictures"] = sorted(p.name for p in PICTURES.glob("*.png")
                                         if not p.is_symlink() and p.is_file())[:100]
         return result
@@ -243,17 +257,15 @@ class LayerTasks(TaskManager):
     def refresh(self, task):
         if task.asset is None or not task.visible or task.status == "suspended":
             self.layers.pop(task.id, None)
-        elif task.kind == "pointer_trail":
-            self.layers[task.id] = self.trail(task, self.clock())
         else:
-            self.layers[task.id] = self.position(task)
+            parts = self.trail(task, self.clock()) if task.kind == "pointer_trail" else self.position(task)
+            self.layers[task.id] = Layer(task.z_index, parts)
         self.desktop.overlay.update()
 
     def changed(self, old, new):
         if old is not None and old.id in self.inflight:
             self.inflight[old.id][1].cancelled.set()
         super().changed(old, new)
-        self.desktop.overlay.protect_controls = any("press" in t.spec for t in self.tasks.values())
         if new is not None:
             self.refresh(new)
         else:

@@ -11,7 +11,7 @@ from pathlib import Path
 from threading import Event
 from unittest.mock import Mock, call, patch
 
-from desktop_control import ToolProfile
+from desktop_control import CANVAS_Z, ToolProfile
 
 from gaze_overlay import (
     DesktopController, DesktopControlBridge, DesktopSocketServer, KeyHolds, OverlayApplication, TimedPress,
@@ -509,7 +509,7 @@ class DesktopControlTests(unittest.TestCase):
             {"type": "text", "x": -20, "y": 35, "text": "2"},
         ]})
         class OverlayHarness:
-            overlay = types.SimpleNamespace(annotation_canvas=canvas, update=lambda: None)
+            overlay = types.SimpleNamespace(annotation_canvas=canvas, canvas_z=CANVAS_Z.copy(), update=lambda: None)
 
         OverlayApplication.clear_overlays(OverlayHarness())
         self.assertFalse(any(canvas.pixelColor(x, y).alpha()
@@ -592,7 +592,7 @@ class DesktopControlTests(unittest.TestCase):
         canvas = QImage(480, 320, QImage.Format.Format_ARGB32_Premultiplied)
         canvas.fill(Qt.GlobalColor.transparent)
         canvas.setPixelColor(0, 0, QColor("blue"))
-        desktop.overlay = Mock(annotation_canvas=canvas)
+        desktop.overlay = Mock(annotation_canvas=canvas, canvas_z=CANVAS_Z.copy())
         desktop.conversation_window = Mock()
         toggle = desktop.conversation_window.clown_vision_enabled
         controller = DesktopController(desktop)
@@ -1058,7 +1058,7 @@ class DesktopControlTests(unittest.TestCase):
 
         canvas = QImage(200, 130, QImage.Format.Format_ARGB32_Premultiplied)
         canvas.fill(Qt.GlobalColor.transparent)
-        desktop.overlay = types.SimpleNamespace(annotation_canvas=canvas, update=lambda: None)
+        desktop.overlay = types.SimpleNamespace(annotation_canvas=canvas, canvas_z=CANVAS_Z.copy(), update=lambda: None)
         result = desktop.draw_overlay({"monitor": 1, "elements": [
             {"type": "line", "x1": -10, "y1": 10, "x2": 10, "y2": 10},
         ]})

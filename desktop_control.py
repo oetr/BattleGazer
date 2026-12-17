@@ -32,6 +32,9 @@ CAPTURE_TOOLS = {"screenshot_gaze", "screenshot_pointer", "screenshot_monitor"}
 SCREEN_TOOLS = {"inspect_region", "watch_region", "react_to_screen"}
 JOB_TOOLS = SCREEN_TOOLS | {"run_python"}
 MAX_SCREENSHOT_CAPTURES = 10
+CANVAS_Z = {"annotations": 0, "temporary": 10}
+TASK_Z = 20
+Z_MIN, Z_MAX = -32768, 32767
 KEY_ALIASES = {"control": "ctrl", "super": "cmd", "escape": "esc",
                "alt_l": "alt", "cmd_l": "cmd", "ctrl_l": "ctrl", "shift_l": "shift"}
 # Importing pynput's Xorg backend opens a display. The agent only needs its named keys.
@@ -60,6 +63,11 @@ def key_identity(name: str, named_keys: Container[str] = _XORG_KEYS) -> str | in
     if len(key) == 1 or key in named_keys:
         return key
     return _x11_keysyms().string_to_keysym(name) or None
+
+
+def validate_z_index(value: int) -> None:
+    if type(value) is not int or not Z_MIN <= value <= Z_MAX:
+        raise ValueError(f"z_index must be an integer from {Z_MIN} to {Z_MAX}")
 
 
 def overlay_element_with_defaults(element: dict) -> dict:
@@ -198,7 +206,8 @@ def action_request(name: str, arguments: dict) -> dict | None:
             **{key: arguments[key] for key in ("monitor", "x", "y", "width", "height") if key in arguments},
             "mode": arguments.get("mode", "desktop")
         }),
-        "draw_overlay": ("draw_overlay", {key: arguments.get(key) for key in ("monitor", "elements")}),
+        "draw_overlay": ("draw_overlay", {key: arguments[key] for key in ("monitor", "elements", "z_index")
+                                           if key in arguments}),
         "clear_overlays": ("clear_overlays", {}),
         "set_status": ("status", {key: arguments.get(key, "") for key in ("user", "agent", "action")}),
     }

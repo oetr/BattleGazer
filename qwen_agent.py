@@ -32,7 +32,7 @@ from python_sandbox import (DEFAULT_SECONDS, MAX_OUTPUT, MAX_PYTHON_KEYS, MAX_SE
                             OBSERVATION_TOOLS, validate_script)
 import screen_tools
 import local_tasks
-from desktop_control import TASK_TOOLS
+from desktop_control import TASK_TOOLS, Z_MAX, Z_MIN
 from conversation_window import ConversationHistory
 from voice_input import SpeechEvent
 
@@ -293,6 +293,8 @@ def tool(name: str, description: str, properties: dict[str, object] | None = Non
 
 BUTTON_SCHEMA = {"type": "string", "enum": ["left", "right", "middle"]}
 MONITOR_SCHEMA = {"type": "integer", "minimum": 0}
+Z_SCHEMA = {"type": "integer", "minimum": Z_MIN, "maximum": Z_MAX,
+            "description": "Higher draws on top. Defaults: annotations 0, temporary 10, tasks 20."}
 REGION_SCHEMA = {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 4, "maxItems": 4}
 FPS_SCHEMA = {"type": "integer", "minimum": 1, "maximum": screen_tools.MAX_FPS, "default": screen_tools.DEFAULT_FPS}
 COLOR_FIELDS = {"color": {"type": "string"}, "tolerance": {"type": "integer", "minimum": 0, "maximum": 255,
@@ -392,9 +394,10 @@ ACTION_TOOLS = [
                        "default": screen_tools.DEFAULT_TIMEOUT_MS},
         "stall_timeout_ms": {"type": "integer", "minimum": 50, "description": "1000 / fps < stall_timeout_ms < timeout_ms."}},
         ["monitor", "rules", "max_actions"]),
-    tool("draw_overlay", "Draw persistent annotations clipped to a monitor. Coordinates are monitor-relative. Use image names from task_list. Erase or clear_overlays affects only ordinary annotations.", {
+    tool("draw_overlay", "Draw persistent annotations clipped to a monitor. Coordinates are monitor-relative. Use image names from task_list. Erase or clear_overlays affects only ordinary annotations. Set z_index for the whole canvas; use empty elements only to reorder.", {
+        "z_index": Z_SCHEMA,
         "monitor": {"type": "integer", "minimum": 0},
-        "elements": {"type": "array", "minItems": 1, "maxItems": 100, "items": {"anyOf": [
+        "elements": {"type": "array", "maxItems": 100, "items": {"anyOf": [
             {"type": "object", "properties": {
                 "type": {"type": "string", "enum": ["image"]}, "x": {"type": "number"}, "y": {"type": "number"},
                 "image": {"type": "string"}}, "required": ["type", "x", "y", "image"], "additionalProperties": False},
@@ -433,7 +436,7 @@ def task_tools(profile, python_enabled=False):
     desktop = profile is ToolProfile.DESKTOP
     kinds = list(local_tasks.VISUAL)
     anchors = [a for a in local_tasks.ANCHORS if desktop or a != "pointer"]
-    placement = dict(monitor=MONITOR_SCHEMA, anchor={"type": "string", "enum": anchors},
+    placement = dict(monitor=MONITOR_SCHEMA, z_index=Z_SCHEMA, anchor={"type": "string", "enum": anchors},
                      offset={"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "integer"}})
     label = {"type": "string", "minLength": 1, "maxLength": 80}
     fields = dict(placement, name=label, restore={"type": "boolean"},
@@ -470,7 +473,7 @@ def task_tools(profile, python_enabled=False):
         "move", "hide", "show", "pause", "resume", "remove"]}}, "additionalProperties": False}
     return [tool("task_start", description, {"spec": spec, "key": label}, ["spec"]),
             tool("task_list", "List managed tasks, revisions, permissions, status, events and available pictures."),
-            tool("task_update", "Apply one action at the current revision; move takes placement fields. Set restore separately.",
+            tool("task_update", "Apply one action at the current revision; move takes placement fields. Set z_index alone to reorder any drawing task. Set restore separately.",
                  {"id": label, "revision": {"type": "integer", "minimum": 1}, "change": change},
                  ["id", "revision", "change"])]
 

@@ -35,9 +35,9 @@ class LayerTests(unittest.TestCase):
         pic = self.manager.start(dict(kind="picture", image="icon.png", offset=[190, 0]))
         watch = self.manager.start(dict(kind="stopwatch", monitor=1))
         art = self.manager.start(dict(kind="drawing", elements=[dict(type="image", x=20, y=30, image="icon.png")]))
-        self.assertEqual(self.manager.layers[art.id][0][1], QPoint(20, 30))
+        self.assertEqual(self.manager.layers[art.id].parts[0][1], QPoint(20, 30))
         self.manager.update(art.id, 1, {"anchor": "top_right"})
-        self.assertEqual(self.manager.layers[art.id][0][1], QPoint(180, 0))
+        self.assertEqual(self.manager.layers[art.id].parts[0][1], QPoint(180, 0))
         self.manager.update(art.id, 2, {"action": "hide"})
         self.now = 2
         self.manager.frame(QPoint())
@@ -54,11 +54,11 @@ class LayerTests(unittest.TestCase):
         self.manager.frame(QPoint(-10, 50))
         self.now = .34
         self.manager.frame(QPoint(50, 50))
-        self.assertEqual(self.manager.layers[trail.id][0][1].x(), 190)
+        self.assertEqual(self.manager.layers[trail.id].parts[0][1].x(), 190)
         self.manager.update(trail.id, 1, {"action": "pause"})
         self.now = 5
         self.manager.frame(QPoint(260, 50))
-        self.assertEqual(self.manager.layers[trail.id][0][1].x(), 190)
+        self.assertEqual(self.manager.layers[trail.id].parts[0][1].x(), 190)
 
     def test_hidden_trail_requests_no_repaint_until_shown(self):
         trail = self.manager.start(dict(kind="pointer_trail", delay_ms=0))
@@ -69,7 +69,7 @@ class LayerTests(unittest.TestCase):
         self.desktop.overlay.update.assert_not_called()
         self.manager.update(trail.id, 2, {"action": "show"})
         self.manager.frame(QPoint(50, 50))
-        self.assertTrue(self.manager.layers[trail.id])
+        self.assertTrue(self.manager.layers[trail.id].parts)
 
     def test_companion_cannot_follow_pointer_or_load_arbitrary_files(self):
         self.manager.profile = ToolProfile.COMPANION

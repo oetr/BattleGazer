@@ -32,8 +32,8 @@ from pathlib import Path
 import tempfile
 from typing import Sequence
 
-from desktop_control import (CAPTURE_TOOLS, JOB_TOOLS, TASK_TOOLS, DesktopJob, ToolProfile, key_identity,
-                             overlay_element_with_defaults)
+from desktop_control import (CANVAS_Z, CAPTURE_TOOLS, JOB_TOOLS, TASK_TOOLS, DesktopJob, ToolProfile, key_identity,
+                             overlay_element_with_defaults, validate_z_index)
 from mouse_buttons import MouseHolds, button_number, check_released
 from python_sandbox import DEFAULT_SECONDS, MAX_PYTHON_KEYS, SandboxJob
 from screen_tools import ScreenJob
@@ -271,7 +271,7 @@ def paint_annotation(canvas: QImage, desktop_bounds: Sequence[int], request: obj
 
 def screenshot_image(mode: str, desktop_image: object, annotation_canvas: QImage | None,
                      rect: Sequence[int], desktop_bounds: Sequence[int], temporary: QImage | None = None,
-                     layers: dict | None = None) -> object:
+                     layers: dict | None = None, canvas_z: dict | None = None) -> object:
     if mode not in SCREENSHOT_MODES:
         raise ValueError(f"mode must be one of: {', '.join(SCREENSHOT_MODES)}")
     if mode == "desktop":
@@ -280,28 +280,21 @@ def screenshot_image(mode: str, desktop_image: object, annotation_canvas: QImage
         return desktop_image
     if annotation_canvas is None:
         raise ValueError("annotation canvas is required for this screenshot mode")
-    local_rect = overlay_local_rect(rect, desktop_bounds)
-    annotations = annotation_canvas.copy(*local_rect)
-    if isinstance(temporary, QImage):
-        painter = QPainter(annotations)
-        painter.drawImage(-local_rect[0], -local_rect[1], temporary)
-        painter.end()
-    if layers:
-        painter = QPainter(annotations)
-        painter.translate(-local_rect[0], -local_rect[1])
-        paint_layers(painter, layers)
-        painter.end()
+    left, top, width, height = overlay_local_rect(rect, desktop_bounds)
     if mode == "overlays":
-        return annotations
-    if desktop_image is None:
-        raise ValueError("desktop image is required for this screenshot mode")
-    desktop = desktop_image.toImage() if isinstance(desktop_image, QPixmap) else desktop_image.copy()
-    if not isinstance(desktop, QImage) or desktop.size() != annotations.size():
-        raise ValueError("Desktop and annotation crops must have matching dimensions")
-    painter = QPainter(desktop)
-    painter.drawImage(0, 0, annotations)
+        image = QImage(width, height, QImage.Format.Format_ARGB32_Premultiplied)
+        image.fill(Qt.GlobalColor.transparent)
+    else:
+        if desktop_image is None:
+            raise ValueError("desktop image is required for this screenshot mode")
+        image = desktop_image.toImage() if isinstance(desktop_image, QPixmap) else desktop_image.copy()
+        if not isinstance(image, QImage) or (image.width(), image.height()) != (width, height):
+            raise ValueError("Desktop and annotation crops must have matching dimensions")
+    painter = QPainter(image)
+    painter.translate(-left, -top)
+    paint_layers(painter, annotation_canvas, temporary, layers or {}, canvas_z or CANVAS_Z)
     painter.end()
-    return desktop
+    return image
 
 
 def clown_vision_image(image: QImage | QPixmap) -> QImage:
@@ -1411,7 +1404,7 @@ class GazeOverlay(QWidget):
         self.temporary_canvas: QImage | None = None
         self.task_layers = {}
         self.painted_overlays = QRegion()
-        self.protect_controls = False
+        self.canvas_z = CANVAS_Z.copy()
         self.protected_window: QWidget | None = None
         self.has_annotations = False
         self.flash_rect: tuple[int, int, int, int] | None = None
@@ -1438,8 +1431,8 @@ class GazeOverlay(QWidget):
         self.update()
 
     def task_rects(self):
-        for parts in self.task_layers.values():
-            for image, point, clip in parts:
+        for layer in self.task_layers.values():
+            for image, point, clip in layer.parts:
                 yield QRect(point, image.size()).intersected(clip)
 
     def overlays_cover(self, rect: QRect) -> bool:
@@ -1453,19 +1446,14 @@ class GazeOverlay(QWidget):
             self.painted_overlays = self.painted_overlays.united(event.region())
         elif not self.painted_overlays.isEmpty():
             self.painted_overlays = self.painted_overlays.subtracted(event.region())
-        if not self.protect_controls:
-            painter.drawImage(0, 0, self.annotation_canvas)
-        if self.temporary_canvas is not None or self.task_layers or self.protect_controls:
+        if self.has_annotations or self.temporary_canvas is not None or self.task_layers:
             painter.save()
             window = self.protected_window
             if window is not None and window.isVisible():
                 protected = window.frameGeometry().translated(-self.screen_bounds[0], -self.screen_bounds[1])
                 painter.setClipRegion(QRegion(self.rect()).subtracted(QRegion(protected)))
-            if self.protect_controls:
-                painter.drawImage(0, 0, self.annotation_canvas)
-            if self.temporary_canvas is not None:
-                painter.drawImage(0, 0, self.temporary_canvas)
-            paint_layers(painter, self.task_layers)
+            paint_layers(painter, self.annotation_canvas if self.has_annotations else None,
+                         self.temporary_canvas, self.task_layers, self.canvas_z)
             for rect in self.task_rects():
                 self.painted_overlays = self.painted_overlays.united(rect)
             painter.restore()
@@ -2183,6 +2171,8 @@ class OverlayApplication:
         return {"status": True}
 
     def draw_overlay(self, request: dict[str, object], *, temporary: bool = False) -> dict[str, object]:
+        if "z_index" in request:
+            validate_z_index(request["z_index"])
         monitor = request.get("monitor")
         if isinstance(monitor, bool) or not isinstance(monitor, int) or not 0 <= monitor < len(self.screen_geometries):
             raise ValueError("monitor must be a valid zero-based index")
@@ -2215,13 +2205,18 @@ class OverlayApplication:
                 self.overlay.temporary_canvas = QImage(canvas.size(), canvas.format())
                 self.overlay.temporary_canvas.fill(Qt.GlobalColor.transparent)
             canvas = self.overlay.temporary_canvas
-        paint_annotation(canvas, self.geometry, global_request, clip)
-        if not temporary:
-            self.overlay.has_annotations = True
+        if elements or "z_index" not in request:
+            paint_annotation(canvas, self.geometry, global_request, clip)
+            if not temporary:
+                self.overlay.has_annotations = True
+        if "z_index" in request:
+            self.overlay.canvas_z["temporary" if temporary else "annotations"] = request["z_index"]
         self.overlay.update()
         return {"elements": len(elements)}
 
     def clear_overlays(self, *, temporary: bool = False) -> dict[str, object]:
+        name = "temporary" if temporary else "annotations"
+        self.overlay.canvas_z[name] = CANVAS_Z[name]
         if temporary:
             self.overlay.temporary_canvas = None
         else:
@@ -2322,7 +2317,7 @@ class OverlayApplication:
             image, captured_at = self._capture_clean_region(*rect, reaction_expired=expired, check_task=check_task)
         if mode != "desktop":
             image = screenshot_image(mode, image, self.overlay.annotation_canvas, rect, self.geometry,
-                                     self.overlay.temporary_canvas, layers)
+                                     self.overlay.temporary_canvas, layers, self.overlay.canvas_z)
         if clown_vision:
             image = clown_vision_image(image)
         if raw:

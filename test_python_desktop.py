@@ -17,7 +17,7 @@ from PySide6.QtCore import QRect, Qt
 from PySide6.QtGui import QColor, QImage
 from PySide6.QtWidgets import QApplication
 
-from desktop_control import ToolProfile
+from desktop_control import CANVAS_Z, ToolProfile
 from gaze_overlay import (DesktopController, DesktopControlBridge, DesktopSocketServer, GazeOverlay,
                           KeyHolds, OverlayApplication)
 
@@ -67,7 +67,7 @@ class PythonDesktopTests(unittest.TestCase):
         desktop.conversation_window.clown_vision_enabled.return_value = False
         canvas = QImage(640, 480, QImage.Format.Format_ARGB32_Premultiplied)
         canvas.fill(Qt.GlobalColor.transparent)
-        desktop.overlay = Mock(annotation_canvas=canvas, temporary_canvas=None, has_annotations=False,
+        desktop.overlay = Mock(annotation_canvas=canvas, canvas_z=CANVAS_Z.copy(), temporary_canvas=None, has_annotations=False,
                                gaze_point=None, flash_rect=None, overlays_cover=Mock(return_value=False))
         def capture(x, y, width, height):
             frame = QImage(width, height, QImage.Format.Format_RGB32)
@@ -91,6 +91,33 @@ class PythonDesktopTests(unittest.TestCase):
             frame = desktop.capture_monitor(0, request=dict(x=0, y=0, width=3, height=2), raw=True)
         self.assertEqual(frame["captured_at"], 0.101)
         desktop.overlay.show.assert_called_once()
+
+    def test_z_order_matches_screen_and_capture_including_annotation_reorder(self):
+        from gaze_overlay import paint_annotation
+        from task_layers import LayerTasks
+
+        desktop = self.frame_desktop()
+        overlay = desktop.overlay = GazeOverlay(self.app.primaryScreen(), desktop.geometry)
+        self.addCleanup(overlay.close)
+        tasks = desktop.tasks = LayerTasks(desktop, paint_annotation)
+        self.addCleanup(tasks.close)
+        line = dict(type="line", stroke_width=8, x1=0, y1=2, x2=20, y2=2)
+        desktop.draw_overlay(dict(monitor=0, elements=[dict(line, color="blue")]))
+        art = tasks.start(dict(kind="drawing", elements=[dict(line, color="red")]))
+
+        def verify(color):
+            frame = desktop.capture_monitor(0, "overlays", dict(x=0, y=0, width=3, height=2), raw=True)
+            self.assertEqual(frame["pixels"], bytes(QColor(color).getRgb()) * 6)
+            self.assertEqual(overlay.grab().toImage().pixelColor(1, 1), QColor(color))
+
+        verify("red")
+        tasks.execute("task_update", dict(id=art.id, revision=1, change={"z_index": -5}))
+        verify("blue")
+        desktop.draw_overlay(dict(monitor=0, elements=[], z_index=-10))
+        verify("red")
+        with self.assertRaises(ValueError):
+            desktop.draw_overlay(dict(monitor=0, elements=[], z_index=True))
+        verify("red")
 
     def test_cleared_annotations_are_excluded_even_before_repaint(self):
         desktop = self.frame_desktop()

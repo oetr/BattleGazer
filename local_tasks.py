@@ -9,14 +9,14 @@ import math
 import time
 import uuid
 
-from desktop_control import ToolProfile
+from desktop_control import TASK_Z, ToolProfile, validate_z_index
 from screen_tools import TaskDetector, WATCHERS, validate_watcher
 from python_sandbox import validate_script
 from task_callbacks import HOOKS, validate_state
 
 
 VISUAL = ("clock", "countdown", "stopwatch", "drawing", "picture")
-PLACEMENT = {"monitor", "anchor", "offset"}
+PLACEMENT = {"monitor", "anchor", "offset", "z_index"}
 ANCHORS = ("top_left", "top_right", "bottom_left", "bottom_right", "center", "pointer")
 DELIVERY = ("local", "immediate", "batched")
 MAX_TASKS = 16
@@ -44,6 +44,9 @@ def validate_spec(spec, profile, python_enabled=False):
     allowed = {"name", "kind", "delivery", "restore"}
     if kind in WATCHERS:
         allowed.update(validate_watcher(spec))
+    else:
+        allowed.add("z_index")
+        validate_z_index(spec.get("z_index", TASK_Z))
     if custom:
         allowed.update(("monitor", "code", "hook", "fps"))
         validate_script(spec.get("code"), 1)
@@ -150,6 +153,10 @@ class Task:
     def kind(self):
         return self.spec["kind"]
 
+    @property
+    def z_index(self):
+        return self.spec.get("z_index", TASK_Z)
+
     def seconds(self, now):
         return self.elapsed + (now - self.since if self.status == "running" else 0)
 
@@ -165,6 +172,8 @@ class Task:
                     status=self.status, visible=self.visible, permissions=permissions, last_update=self.updated,
                     delivery=delivery, last_event=self.last_event, error=self.error, restore=spec.get("restore", False))
         info.update({k: spec[k] for k in PLACEMENT if k in spec})
+        if not self.detector:
+            info["z_index"] = self.z_index
         if "region" in spec:
             info.update(region=spec["region"])
         if self.detector:
@@ -289,6 +298,9 @@ class TaskManager:
                        target=None, approved_at=None, probe_at=0)
         if set(change) == {"restore"} and type(change["restore"]) is bool:
             task.spec = {**old.spec, **change}
+        elif action == "move" and not old.detector and set(change) - {"action"} == {"z_index"}:
+            validate_z_index(change["z_index"])
+            task.spec = {**old.spec, "z_index": change["z_index"]}
         elif action == "move" and old.kind in VISUAL and set(change) & PLACEMENT and not set(change) - PLACEMENT - {"action"}:
             task.spec = {**old.spec, **{k: change[k] for k in PLACEMENT if k in change}}
             self.prepare(task)
