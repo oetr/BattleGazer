@@ -88,6 +88,10 @@ class LayerTests(unittest.TestCase):
         self.now = 5
         self.manager.frame(QPoint(260, 50))
         self.assertEqual(self.manager.layers[trail.id].parts[0][1].x(), 190)
+        frozen = self.manager.layers[trail.id].parts.copy()
+        self.manager.update(trail.id, 2, {"z_index": -5})
+        self.assertEqual(self.manager.layers[trail.id].z_index, -5)
+        self.assertEqual(self.manager.layers[trail.id].parts, frozen)
 
     def test_hidden_trail_requests_no_repaint_until_shown(self):
         trail = self.manager.start(dict(kind="pointer_trail", delay_ms=0))

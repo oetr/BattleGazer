@@ -267,6 +267,9 @@ class LayerTasks(TaskManager):
     def refresh(self, task):
         if task.asset is None or not task.visible or task.status == "suspended":
             self.layers.pop(task.id, None)
+        elif task.kind == "pointer_trail" and task.status == "paused" and task.id in self.layers:
+            # The live pointer history no longer represents the frozen trail.
+            self.layers[task.id].z_index = task.z_index
         else:
             parts = self.trail(task, self.clock()) if task.kind == "pointer_trail" else self.position(task)
             inserted = task.id not in self.layers
