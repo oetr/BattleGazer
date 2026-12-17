@@ -142,10 +142,15 @@ for mode in ('desktop','combined','overlays'):
         self.assertTrue(result["ok"], result)
         self.assertEqual(result["output"], "[0, 232, 255, 255]\n[105, 255, 0, 255]\n[105, 255, 0, 255]\n")
         self.assertIsNone(desktop.overlay.temporary_canvas)
-        run = self.script("bg.call('draw_overlay', monitor=0, elements=[dict(type='text',x=0,y=20,text='live')])\nwhile True: pass")
+        run = self.script("""
+bg.call('screenshot_monitor', monitor=0, x=0, y=0, width=9, height=8)
+bg.call('draw_overlay', monitor=0, elements=[dict(type='text',x=0,y=20,text='live')])
+while True: pass
+""")
         self.wait(lambda: desktop.overlay.temporary_canvas is not None)
         self.bridge.set_enabled(False)
-        self.assertTrue(self.result(run)["cancelled"])
+        self.assertTrue(run["response"]["cancelled"])
+        self.assertEqual(run["response"]["screenshot_pixels"], 9 * 8)
         self.assertIsNone(desktop.overlay.temporary_canvas)
         self.assertEqual(desktop.overlay.annotation_canvas, before)
 
@@ -280,7 +285,11 @@ for mode in ('desktop','combined','overlays'):
         self.frame_desktop()
         self.bridge.python_mode = "control"
         turn = time.monotonic_ns()
-        code = "import battlegazer as bg\nbg.call('mouse_down', button='left')"
+        code = """
+import battlegazer as bg
+bg.call('screenshot_monitor', monitor=0, x=1, y=2, width=4, height=5)
+bg.call('mouse_down', button='left')
+"""
         result = self.result(self.request("run_python", mouse_turn=turn, code=code))
         self.assertTrue(result["ok"], result)
         self.assertEqual(list(self.bridge.buttons.held), ["left"])
@@ -289,7 +298,8 @@ for mode in ('desktop','combined','overlays'):
         self.wait(lambda: "left" in self.bridge.buttons.held)
         events.append(raw_event(1))
         self.bridge.buttons.drain()
-        self.assertTrue(self.result(run)["cancelled"])
+        self.assertTrue(run["response"]["cancelled"])
+        self.assertEqual(run["response"]["screenshot_pixels"], 4 * 5)
         self.assertFalse(self.bridge.buttons.held)
         self.assertTrue(self.request("run_python", mouse_turn=turn, code=code)["response"]["cancelled"])
 

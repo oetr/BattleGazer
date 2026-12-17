@@ -34,7 +34,7 @@ from typing import Sequence
 
 from desktop_control import ToolProfile
 from mouse_buttons import MouseHolds, button_number, check_released
-from python_sandbox import DEFAULT_SECONDS, MAX_PYTHON_KEYS, SandboxJob
+from python_sandbox import CAPTURE_TOOLS, DEFAULT_SECONDS, MAX_PYTHON_KEYS, SandboxJob
 from smooth_scroll import MouseOutput
 
 import numpy as np
@@ -543,7 +543,7 @@ class DesktopControlBridge(QObject):
                 self.buttons.stop(envelope["request"].get("mouse_turn"))
                 self.stop_inputs()
         self.controller.desktop.clear_overlays(temporary=True)
-        self.finish(envelope, result)
+        self.finish(envelope, job.with_capture_cost(result))
 
     def set_enabled(self, enabled: bool) -> None:
         with self.lock:
@@ -735,6 +735,9 @@ class DesktopControlBridge(QObject):
                 if command == "move" and "click_button" in request:
                     check_clickable(request["click_button"])
                 response = self.controller.dispatch(request, sandbox=job is not None)
+                # Stop can finish the job before the worker wakes to read this frame.
+                if job is not None and job is self.python_job and command in CAPTURE_TOOLS and response.get("ok"):
+                    response = job.register_frame(response)
         except Exception as exc:
             response = {"ok": False, "error": str(exc)}
         self.finish(envelope, response)

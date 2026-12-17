@@ -65,6 +65,9 @@ class SandboxJob:
         self.timeout = timeout
         self.deadline = time.monotonic() + timeout
         self.cancelled = Event()
+        self.captures = {}
+        self.capture_id = 0
+        self.screenshot_pixels = 0
 
     def check(self) -> None:
         if self.cancelled.is_set():
@@ -72,14 +75,21 @@ class SandboxJob:
         if time.monotonic() >= self.deadline:
             raise TimeoutError("Python timed out")
 
+    def register_frame(self, result: dict) -> dict:
+        self.capture_id += 1
+        capture = record_capture(result, self.captures, self.capture_id)
+        if capture.get("ok"):
+            self.screenshot_pixels += capture["width"] * capture["height"]
+        return capture
+
+    def with_capture_cost(self, result: dict) -> dict:
+        return {**result, "screenshot_pixels": self.screenshot_pixels} if self.screenshot_pixels else result
+
     def run_desktop(self, send: Callable[[dict], dict], allow_input: bool) -> dict:
-        captures = {}
-        capture_id = 0
-        screenshot_pixels = 0
         next_frame = 0.0
 
         def dispatch(name: str, arguments: dict) -> dict:
-            nonlocal capture_id, screenshot_pixels, next_frame
+            nonlocal next_frame
             if name not in OBSERVATION_TOOLS and not (allow_input and name in INPUT_TOOLS):
                 return {"ok": False, "error": "Tool not permitted in this Python sandbox"}
             # One key chord is an atomic GUI operation, unlike chunked typing.
@@ -90,23 +100,17 @@ class SandboxJob:
                 self.cancelled.wait(next_frame - time.monotonic())
                 self.check()
                 next_frame = time.monotonic() + 1 / 60
-            result = dispatch_action(name, arguments, send, captures)
-            if name in CAPTURE_TOOLS and result.get("ok"):
-                capture_id += 1
-                capture = record_capture(result, captures, capture_id)
-                if capture.get("ok"):
-                    screenshot_pixels += capture["width"] * capture["height"]
-                return capture
+            result = dispatch_action(name, arguments, send, self.captures)
+            # Synchronous senders have no GUI bridge to register the frame.
+            if name in CAPTURE_TOOLS and result.get("ok") and "capture_id" not in result:
+                return self.register_frame(result)
             delay = input_delay(name, arguments)
             if result.get("ok") and delay:
                 self.cancelled.wait(min(delay, self.deadline - time.monotonic()))
                 self.check()
             return result
 
-        result = self.run(dispatch)
-        if screenshot_pixels:
-            result["screenshot_pixels"] = screenshot_pixels
-        return result
+        return self.with_capture_cost(self.run(dispatch))
 
     def run(self, dispatch: Callable[[str, dict], dict]) -> dict:
         output = bytearray()
