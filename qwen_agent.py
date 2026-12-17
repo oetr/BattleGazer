@@ -25,11 +25,12 @@ from pathlib import Path
 from typing import Callable
 
 from agent_control import AgentControl, AgentStopped, ModelRequests
-from desktop_control import (INPUT_TOOLS, MAX_SCREENSHOT_CAPTURES, POINTER_TOOLS, ToolProfile, action_request,
-                             dispatch_action, input_delay, key_identity, overlay_element_with_defaults,
-                             record_capture, send_command, socket_path)
+from desktop_control import (INPUT_TOOLS, JOB_TOOLS, MAX_SCREENSHOT_CAPTURES, POINTER_TOOLS, SCREEN_TOOLS,
+                             ToolProfile, action_request, dispatch_action, input_delay, key_identity,
+                             overlay_element_with_defaults, record_capture, send_command, socket_path)
 from python_sandbox import (DEFAULT_SECONDS, MAX_OUTPUT, MAX_PYTHON_KEYS, MAX_SECONDS, MAX_SOURCE,
                             OBSERVATION_TOOLS, validate_script)
+import screen_tools
 from conversation_window import ConversationHistory
 from voice_input import SpeechEvent
 
@@ -186,7 +187,7 @@ DESKTOP_INSTRUCTIONS = (
     "them or repeat completed steps. Use stop_all_tools before replacing an active batch. "
     "For changing state, prefer bounded waits for observable conditions over guessed delays. Use "
     "delay_ms only for short predictable gaps. For fleeting events prepare observation BEFORE "
-    "triggering: establish a baseline and schedule immediate captures without a model round trip. "
+    "triggering: batch the trigger with a screenshot, watch_region or react_to_screen in sequence. "
     "Compare samples over time; adjust from measured effects rather than assuming constant motion.\n\n"
     "New live speech and chat can reach you while tools are running. When the user asks you to stop, immediately "
     "call stop_all_tools; do not merely say you stopped. It cancels queued work and cooperatively stops "
@@ -248,7 +249,7 @@ VOICE_INSTRUCTIONS = (
 )
 SYSTEM_PROMPT = DESKTOP_INSTRUCTIONS + "\n\n" + VOICE_INSTRUCTIONS
 MAX_TOOL_CALLS = 10000
-INPUT_LANE = INPUT_TOOLS | {"run_python"}
+INPUT_LANE = INPUT_TOOLS | JOB_TOOLS
 _screenshot_captures: dict[int, dict[str, object]] = {}
 _next_capture_id = 1
 SERVER_URL = "http://127.0.0.1:9931/v1/chat/completions"
@@ -281,6 +282,13 @@ def tool(name: str, description: str, properties: dict[str, object] | None = Non
 
 
 BUTTON_SCHEMA = {"type": "string", "enum": ["left", "right", "middle"]}
+MONITOR_SCHEMA = {"type": "integer", "minimum": 0}
+REGION_SCHEMA = {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 4, "maxItems": 4}
+FPS_SCHEMA = {"type": "integer", "minimum": 1, "maximum": screen_tools.MAX_FPS, "default": 30}
+COLOR_FIELDS = {"color": {"type": "string"}, "tolerance": {"type": "integer", "minimum": 0, "maximum": 255,
+                                                         "default": 32}}
+CONDITION_FIELDS = {"region": REGION_SCHEMA, **COLOR_FIELDS,
+                    "min_percent": {"type": "integer", "minimum": 1, "maximum": 100, "default": 10}}
 ACTION_TOOLS = [
     tool("thinking_about", "Tell the user briefly what you are doing or what you will do next; share progress, not private reasoning.", {
         "message": {"type": "string", "minLength": 1}}, ["message"]),
@@ -335,7 +343,7 @@ ACTION_TOOLS = [
          "a hold and returns immediately; specify 0 < duration <= 1. Renew before expiry for continuous "
          "input without re-pressing. For steering, hold [up], press [left] for 0.3s, then release [up]. "
          "action=release lifts only the named keys; omit duration. Stop, focus changes, typing and "
-         "control script boundaries clear holds.", {
+         "starting reactions or control scripts clear holds.", {
         "keys": {"type": "array", "items": {"type": "string"}, "minItems": 1},
         "action": {"type": "string", "enum": ["press", "hold", "release"]},
         "duration": {"type": "number", "minimum": 0, "maximum": 1}}, ["keys"]),
@@ -350,6 +358,26 @@ ACTION_TOOLS = [
         "x": {"type": "integer", "minimum": 0}, "y": {"type": "integer", "minimum": 0},
         "width": {"type": "integer", "minimum": 1}, "height": {"type": "integer", "minimum": 1},
         "mode": {"type": "string", "enum": ["desktop", "overlays", "combined"]}}, ["monitor"]),
+    tool("watch_region", "Report when and where pixels change, with before/after colors.", {
+        "monitor": MONITOR_SCHEMA, "region": REGION_SCHEMA, "fps": FPS_SCHEMA,
+        "duration_ms": {"type": "integer", "minimum": 50, "maximum": screen_tools.MAX_MS},
+        "min_pixels": {"type": "integer", "minimum": 1, "default": 1}}, ["monitor", "region", "duration_ms"]),
+    tool("inspect_region", "Measure colors and brightness; supply color for coverage, bounds and centers.", {
+        "monitor": MONITOR_SCHEMA, "region": REGION_SCHEMA, **COLOR_FIELDS}, ["monitor", "region"]),
+    tool("react_to_screen", "Tap a key on a unique color match. Re-arm on cue change or, if set, progress_region "
+         "change. Stops on success, ambiguity, stall or limits. Limits aren't success.", {
+        "monitor": MONITOR_SCHEMA, "fps": FPS_SCHEMA,
+        "rules": {"type": "array", "minItems": 1, "maxItems": screen_tools.MAX_RULES, "items": {
+            "type": "object", "properties": {**CONDITION_FIELDS, "press": {"type": "string", "maxLength": 48}},
+            "required": ["region", "color", "press"], "additionalProperties": False}},
+        "success": {"type": "object", "properties": CONDITION_FIELDS, "required": ["region", "color"],
+                    "additionalProperties": False},
+        "progress_region": REGION_SCHEMA,
+        "progress_pixels": {"type": "integer", "minimum": 1, "description": "Changed pixels required (default ~0.1%)."},
+        "max_actions": {"type": "integer", "minimum": 1, "maximum": screen_tools.MAX_ACTIONS},
+        "timeout_ms": {"type": "integer", "minimum": 100, "maximum": screen_tools.MAX_MS, "default": 5000},
+        "stall_timeout_ms": {"type": "integer", "minimum": 50, "description": "Shorter than timeout_ms."}},
+        ["monitor", "rules", "max_actions"]),
     tool("draw_overlay", "Draw onto a persistent transparent layer on the specified monitor. Element coordinates, line endpoints, and erase rectangles are monitor-relative; drawing is clipped to that monitor. Use erase to repair a region or clear_overlays to remove everything.", {
         "monitor": {"type": "integer", "minimum": 0},
         "elements": {"type": "array", "minItems": 1, "maxItems": 100, "items": {"anyOf": [
@@ -387,7 +415,7 @@ LISTEN_TOOL = tool("listen", "Wait briefly for newly finalized speech. A timeout
                    "the user to finish speaking.", {
                        "silence_timeout_ms": {"type": "integer", "minimum": 0, "maximum": 1000}},
                    ["silence_timeout_ms"])
-STOP_TOOL = tool("stop_all_tools", "Cancel queued calls, Python, typing, scrolling, mouse motion and key or button holds. "
+STOP_TOOL = tool("stop_all_tools", "Cancel queued calls, desktop jobs, typing, scrolling, motion and key or button holds. "
                  "Use immediately when the user asks to stop, including while tools or batches are running. "
                  "This also cancels remaining calls in this response. Already-sent input cannot be undone; "
                  "atomic operations may finish. New work requires a subsequent response.")
@@ -397,8 +425,9 @@ def desktop_tools(functions: dict) -> list[dict]:
     batch = tool("run_tools", "Run a known action plan in ONE tool call, without model round trips between steps. "
          "Use for all desktop actions, including one action. Include thinking_about first when announcing "
          "work. sequential waits for completion, not success; split at prerequisites that need checking. "
-         "parallel overlaps independent actions, up to four at once; keyboard/mouse "
-         "actions share one input lane except mouse_up can interrupt timed relative motion. "
+         "parallel overlaps up to four independent actions. Input and screen jobs share one lane; "
+         "mouse_up can interrupt timed relative motion. Regions: monitor [x,y,width,height]. "
+         "Screen colors: #RRGGBB or pure red/green/blue/yellow/cyan/magenta/black/white; tolerance per channel. "
          "Results are reported per action, in input order. "
          "delay_ms defaults to 0 (range 0-1000): sequential waits this long after an action finishes "
          "before the next; parallel spaces action launches. No delay before the first or after the last. "
@@ -922,6 +951,8 @@ class TurnMetrics:
     tool_calls: int = 0
     tool_seconds: float = 0.0
     python_runs: int = 0
+    native_frames: int = 0
+    reaction_taps: int = 0
     screenshot_pixels: int = 0
     failures: int = 0
     retries: int = 0
@@ -951,7 +982,11 @@ class TurnMetrics:
             self.tool_calls += 1
             self.tool_seconds += seconds  # Sum of worker times; parallel actions overlap.
             self.python_runs += name == "run_python"
-            if name == "run_python":
+            if name in SCREEN_TOOLS:
+                self.native_frames += result.get("frames_examined", 0)
+            if name == "react_to_screen":
+                self.reaction_taps += result.get("actions", 0)
+            if name in JOB_TOOLS:
                 self.screenshot_pixels += result.get("screenshot_pixels", 0)
             elif name.startswith("screenshot_") and result.get("ok"):
                 width, height = result.get("width"), result.get("height")
@@ -1382,6 +1417,14 @@ def tool_details(name: str, arguments: dict[str, object], result: dict[str, obje
     if name == "scroll":
         duration = arguments.get("duration", 0.35)
         return f"dx={arguments.get('dx', 0)}px, dy={arguments.get('dy', 0)}px, duration={duration}s"
+    if name in SCREEN_TOOLS:
+        if result.get("error"):
+            return str(result["error"])
+        if name == "react_to_screen":
+            return f"{result.get('actions', 0)} taps · {result.get('stop_reason', 'stopped')}"
+        if name == "watch_region" and "change_count" in result:
+            return f"{result['change_count']} changes in {result['frames_examined']} frames"
+        return f"{name.replace('_', ' ')} · {monitor(arguments.get('monitor'))}"
     if name in ("screenshot_gaze", "screenshot_pointer"):
         center_name = "gaze" if name == "screenshot_gaze" else "pointer"
         gaze = point(result.get("gaze")) or "unavailable"
@@ -1476,9 +1519,8 @@ PYTHON_STRATEGIES = {
     ),
     "control": (
         "If a brief event can be interpreted from one image later, batch the permitted trigger and "
-        "immediate screenshot in one sequential run_tools call. If repeated measurements or reactions "
-        "must beat model latency, start with a run_python step in run_tools. Check fresh task state "
-        "after each adjustment."
+        "immediate screenshot in one sequential run_tools call. Use Python for feedback loops beyond "
+        "react_to_screen. Check fresh task state after each adjustment."
     ),
 }
 
@@ -1492,8 +1534,8 @@ def select_profile(profile: ToolProfile, python_mode: str | None) -> ModelProfil
         "and short predictable sequences. Save model round trips by batching known safe steps with "
         "the next required observation. Reuse a proven method while it makes progress; reassess on "
         "unexpected feedback. Verify completion, then finish.\n\n"
-        "Python is optional. Use run_python directly when computation, precise measurement, rapid "
-        "feedback or substantial repetition gives it a clear advantage. Combine related work in one "
+        "Python is optional. Use run_python when custom analysis or repetition gives it a clear "
+        "advantage over native tools. Combine related work in one "
         "bounded script, then return to ordinary tools when simpler. Use small crops, "
         "timestamped samples for timing and bg.frames for continuous observation. In feedback loops, "
         "set a fixed end time and a shorter stall deadline based on the expected response time. "
@@ -1535,6 +1577,11 @@ def batch_error(steps: list, actions: dict) -> str | None:
                 or not isinstance(step["arguments"], dict)
                 or not set(actions[step["name"]]["parameters"]["required"]).issubset(step["arguments"])):
             return "Each action needs a known name and its required arguments"
+        if step["name"] in SCREEN_TOOLS:
+            try:
+                screen_tools.validate_screen(step["name"], step["arguments"])
+            except ValueError as exc:
+                return str(exc)
         if step["name"] == "run_python":
             arguments = step["arguments"]
             if set(arguments) - {"code", "timeout", "purpose"}:
@@ -1927,7 +1974,7 @@ def run_turn(messages: list[dict[str, object]],
         start = time.monotonic()
         result = perform(name, arguments, cancelled)
         metrics.record(name, arguments, result, time.monotonic() - start)
-        if name == "run_python" and "screenshot_pixels" in result:
+        if name in JOB_TOOLS and "screenshot_pixels" in result:
             result = {key: value for key, value in result.items() if key != "screenshot_pixels"}
         return result
 
@@ -2033,8 +2080,8 @@ def run_turn(messages: list[dict[str, object]],
                 pending_calls.pop(0)
                 calls += 1
                 if (name == "finish_mouse_turn" or not profile.allows_action(name)
-                        or name == "run_python" and batch is None):
-                    error = ("run_python requires an enabled run_tools batch" if name == "run_python"
+                        or name in JOB_TOOLS and batch is None):
+                    error = (f"{name} requires an enabled run_tools batch" if name in JOB_TOOLS
                              else f"{name} is disabled in the {profile.value} profile")
                     finish_call(call, {}, {"ok": False, "error": error})
                     if not pending_calls:
@@ -2117,7 +2164,8 @@ def run_turn(messages: list[dict[str, object]],
                         mouse_cleanup = True
                     cancelled = Event()
                     submitted = arguments
-                    if name in POINTER_TOOLS or name == "run_python" and python_mode == "control":
+                    if (name in POINTER_TOOLS or name == "react_to_screen"
+                            or name == "run_python" and python_mode == "control"):
                         submitted = {**arguments, "_mouse_turn": mouse_turn}
                         if name == "move_mouse_relative" and arguments.get("duration"):
                             # A parallel release can reach the bridge before this worker even starts.

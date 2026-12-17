@@ -521,6 +521,9 @@ class QwenAgentTests(unittest.TestCase):
                 ([("desktop_state", {}), ("clear_overlays", {})], ["start", "start", "end", "end"]),
                 ([("run_python", {"code": "print(1)"}), ("click", {"button": "left"})],
                  ["start", "end", "start", "end"]),
+                ([("react_to_screen", dict(monitor=0, max_actions=2, rules=[
+                    dict(region=[1, 2, 3, 4], color="blue", press="up")])), ("press_keys", {"keys": ["t"]})],
+                 ["start", "end", "start", "end"]),
                 ([("move_mouse_relative", {"dx": -5, "dy": 0}), ("click", {"button": "right"})],
                  ["start", "end", "start", "end"]),
                 ([("mouse_down", {"button": "left"}), ("mouse_up", {"button": "left"})],
@@ -805,6 +808,52 @@ class QwenAgentTests(unittest.TestCase):
                 if profile is not qwen_agent.ToolProfile.DESKTOP or mode is None:
                     self.assertEqual(selected, qwen_agent.MODEL_PROFILES[profile])
 
+    def test_screen_actions_are_desktop_only_and_validate_before_a_trigger(self) -> None:
+        region = [1, 2, 30, 40]
+        keys = dict(name="press_keys", arguments=dict(keys=["space"]))
+        inspect = dict(name="inspect_region", arguments=dict(monitor=0, region=region))
+        watch = dict(name="watch_region", arguments=dict(monitor=0, region=region, duration_ms=500))
+        rule = dict(region=region, color="blue", press="t")
+        react = dict(name="react_to_screen", arguments=dict(monitor=0, rules=[rule], max_actions=1))
+        invalid = dict(react, arguments=dict(react["arguments"], rules=[rule, dict(rule, press=["ctrl", "t"])]))
+
+        def batch(calls):
+            return {"id": "plan", "function": {"name": "run_tools", "arguments": json.dumps({
+                "mode": "sequential", "calls": calls})}}
+
+        for profile in qwen_agent.ToolProfile:
+            for mode in (None, "observe", "control"):
+                enabled = profile is qwen_agent.ToolProfile.DESKTOP
+                responses = iter([{"tool_calls": [
+                    {"id": "direct", "function": {"name": react["name"], "arguments": json.dumps(react["arguments"])}}]},
+                    {"tool_calls": [batch([keys, invalid])]}, {"tool_calls": [batch([inspect, watch, react])]},
+                    {"content": "Done."}])
+                sent, history = [], []
+                metrics = qwen_agent.TurnMetrics()
+
+                def ask(messages, tools):
+                    for step in (inspect, watch, react):
+                        self.assertEqual(step["name"] in json.dumps(tools), enabled)
+                    return next(responses)
+
+                def send(request):
+                    sent.append(request)
+                    if request["command"] == "react_to_screen":
+                        return dict(ok=False, cancelled=True, actions=1, screenshot_pixels=2400, frames_examined=2)
+                    return dict(ok=True, screenshot_pixels=1200, frames_examined=1)
+
+                run_turn(history, ask, lambda name, args: qwen_agent.call_desktop(name, args, send),
+                         profile=profile, python_mode=mode, metrics=metrics)
+                if not enabled:
+                    self.assertFalse(sent)
+                    continue
+                self.assertEqual([r["command"] for r in sent], ["inspect_region", "watch_region", "react_to_screen"])
+                self.assertIn("mouse_turn", sent[-1])
+                self.assertEqual(sent[-1]["arguments"], react["arguments"])
+                self.assertNotIn("screenshot_pixels", json.dumps(history))
+                self.assertEqual((metrics.tool_calls, metrics.native_frames, metrics.reaction_taps,
+                                  metrics.screenshot_pixels, metrics.python_runs), (3, 4, 1, 4800, 0))
+
     def test_python_schema_and_dispatch_require_opt_in_and_valid_batch(self) -> None:
         from desktop_control import ToolProfile
         for profile in ToolProfile:
@@ -872,7 +921,8 @@ class QwenAgentTests(unittest.TestCase):
         for field in ("model_seconds", "tool_seconds", "elapsed_seconds"):
             self.assertGreaterEqual(totals.pop(field), 0)
         self.assertEqual(totals, dict(model_requests=2, tool_calls=5, python_runs=1,
-                                      screenshot_pixels=800, failures=1, retries=1, cancelled=1))
+                                      native_frames=0, reaction_taps=0, screenshot_pixels=800,
+                                      failures=1, retries=1, cancelled=1))
 
     def test_drawing_retries_match_nested_style_defaults(self) -> None:
         text = {"type": "text", "x": 1, "y": 20, "text": "A"}
