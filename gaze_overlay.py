@@ -32,9 +32,9 @@ from pathlib import Path
 import tempfile
 from typing import Sequence
 
-from desktop_control import ToolProfile, key_identity, overlay_element_with_defaults
+from desktop_control import CAPTURE_TOOLS, ToolProfile, key_identity, overlay_element_with_defaults
 from mouse_buttons import MouseHolds, button_number, check_released
-from python_sandbox import CAPTURE_TOOLS, DEFAULT_SECONDS, MAX_PYTHON_KEYS, SandboxJob
+from python_sandbox import DEFAULT_SECONDS, MAX_PYTHON_KEYS, SandboxJob
 from smooth_scroll import MouseOutput
 
 import numpy as np

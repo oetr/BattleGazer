@@ -12,6 +12,8 @@ import os
 import socket
 import tempfile
 from pathlib import Path
+from threading import Event
+import time
 
 
 _CONVERSATION_COMMANDS = frozenset({
@@ -25,6 +27,7 @@ _COMPANION_ACTIONS = _COMPANION_GUI_ACTIONS | {"thinking_about", "set_status"}
 POINTER_TOOLS = {"move_pointer", "move_pointer_delta", "move_mouse_relative", "click",
                  "click_in_screenshot", "mouse_down", "mouse_up"}
 INPUT_TOOLS = POINTER_TOOLS | {"scroll", "press_keys", "type_text"}
+CAPTURE_TOOLS = {"screenshot_gaze", "screenshot_pointer", "screenshot_monitor"}
 MAX_SCREENSHOT_CAPTURES = 10
 KEY_ALIASES = {"control": "ctrl", "super": "cmd", "escape": "esc",
                "alt_l": "alt", "cmd_l": "cmd", "ctrl_l": "ctrl", "shift_l": "shift"}
@@ -87,6 +90,44 @@ def record_capture(result: dict, captures: dict, capture_id: int) -> dict:
     while len(captures) > MAX_SCREENSHOT_CAPTURES:
         del captures[next(iter(captures))]
     return {**result, "capture_id": capture_id}
+
+
+class DesktopJob:
+    """One cancellable worker with its own raw-frame references and capture budget."""
+
+    def __init__(self, label: str, seconds: float, clock: Callable[[], float] = time.monotonic) -> None:
+        self.label = label
+        self.clock = clock
+        self.started = clock()
+        self.deadline = self.started + seconds
+        self.cancelled = Event()
+        self.captures = {}
+        self.capture_id = 0
+        self.screenshot_pixels = 0
+
+    def check(self) -> None:
+        if self.cancelled.is_set():
+            raise InterruptedError(f"{self.label} stopped")
+        if self.clock() >= self.deadline:
+            raise TimeoutError(f"{self.label} timed out")
+
+    def register_frame(self, result: dict) -> dict:
+        self.capture_id += 1
+        capture = record_capture(result, self.captures, self.capture_id)
+        if capture.get("ok"):
+            self.screenshot_pixels += capture["width"] * capture["height"]
+        return capture
+
+    def with_capture_cost(self, result: dict) -> dict:
+        return {**result, "screenshot_pixels": self.screenshot_pixels} if self.screenshot_pixels else result
+
+    def call(self, name: str, arguments: dict, send: Callable[[dict], dict]) -> dict:
+        self.check()
+        result = dispatch_action(name, arguments, send, self.captures)
+        # Synchronous senders have no GUI bridge to register the frame.
+        if name in CAPTURE_TOOLS and result.get("ok") and "capture_id" not in result:
+            return self.register_frame(result)
+        return result
 
 
 def dispatch_action(name: str, arguments: dict, send: Callable[[dict], dict], captures: dict) -> dict:

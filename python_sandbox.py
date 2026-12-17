@@ -12,10 +12,9 @@ import socket
 import subprocess
 import sys
 import sysconfig
-from threading import Event
 import time
 
-from desktop_control import INPUT_TOOLS, dispatch_action, input_delay, record_capture
+from desktop_control import CAPTURE_TOOLS, INPUT_TOOLS, DesktopJob, input_delay
 
 
 MAX_SOURCE = 32768
@@ -24,7 +23,6 @@ MAX_REQUEST = 32768
 MAX_PYTHON_KEYS = 8
 MAX_SECONDS = 25  # The enclosing desktop request expires at 29 seconds.
 DEFAULT_SECONDS = 10
-CAPTURE_TOOLS = {"screenshot_gaze", "screenshot_pointer", "screenshot_monitor"}
 OBSERVATION_TOOLS = {"desktop_state", "draw_overlay", "clear_overlays"} | CAPTURE_TOOLS
 
 
@@ -58,32 +56,12 @@ def _command(seconds: int) -> list[str]:
     return [*command, "--remount-ro", "/", "/runtime/bin/python3", "-ISBu", "/worker.py", str(seconds)]
 
 
-class SandboxJob:
+class SandboxJob(DesktopJob):
     def __init__(self, code: str, timeout: int = DEFAULT_SECONDS) -> None:
         validate_script(code, timeout)
+        super().__init__("Python", timeout)
         self.code = code
         self.timeout = timeout
-        self.deadline = time.monotonic() + timeout
-        self.cancelled = Event()
-        self.captures = {}
-        self.capture_id = 0
-        self.screenshot_pixels = 0
-
-    def check(self) -> None:
-        if self.cancelled.is_set():
-            raise InterruptedError("Python stopped")
-        if time.monotonic() >= self.deadline:
-            raise TimeoutError("Python timed out")
-
-    def register_frame(self, result: dict) -> dict:
-        self.capture_id += 1
-        capture = record_capture(result, self.captures, self.capture_id)
-        if capture.get("ok"):
-            self.screenshot_pixels += capture["width"] * capture["height"]
-        return capture
-
-    def with_capture_cost(self, result: dict) -> dict:
-        return {**result, "screenshot_pixels": self.screenshot_pixels} if self.screenshot_pixels else result
 
     def run_desktop(self, send: Callable[[dict], dict], allow_input: bool) -> dict:
         next_frame = 0.0
@@ -100,10 +78,7 @@ class SandboxJob:
                 self.cancelled.wait(next_frame - time.monotonic())
                 self.check()
                 next_frame = time.monotonic() + 1 / 60
-            result = dispatch_action(name, arguments, send, self.captures)
-            # Synchronous senders have no GUI bridge to register the frame.
-            if name in CAPTURE_TOOLS and result.get("ok") and "capture_id" not in result:
-                return self.register_frame(result)
+            result = self.call(name, arguments, send)
             delay = input_delay(name, arguments)
             if result.get("ok") and delay:
                 self.cancelled.wait(min(delay, self.deadline - time.monotonic()))
