@@ -123,23 +123,28 @@ class Stream:
         return compose(self.size, display, views, paint, gpu), event
 
 
+def _requests(streams, screens):
+    requests = {}
+    for stream in streams:
+        for src in stream.task.spec['sources']:
+            if 'window' in src:
+                requests[src['window'], src['pid']] = None
+            elif 'desktop' in capture_options(src)[0]:
+                monitor = src['monitor']
+                region = _region(src, screens)
+                requests[monitor] = requests.get(monitor, QRect()).united(region)
+    return requests
+
+
 class FrameBatch:
     """One read per window or union of requested regions per monitor, before layer selection."""
     def __init__(self, streams, screens, scene):
         self.streams = streams
         self.screens = screens
         self.scene = scene
-        self.requests = {}
+        self.requests = _requests((s for s, _ in streams), screens)
         self.images = {}
         self.cache = {}
-        for stream, _ in streams:
-            for src in stream.task.spec['sources']:
-                if 'window' in src:
-                    self.requests[src['window'], src['pid']] = None
-                elif 'desktop' in capture_options(src)[0]:
-                    monitor = src['monitor']
-                    region = _region(src, screens)
-                    self.requests[monitor] = self.requests.get(monitor, QRect()).united(region)
 
     def source(self, src, desktop):
         layers, color = capture_options(src, 'original')
@@ -207,8 +212,17 @@ class LiveEngine(QObject):
         if not self.streams:
             self.timer.stop()
             self.pool.submit(self._release)
-        elif self.pending is None:
+            return
+        if previous:
+            self.pool.submit(self._retain, _requests(self.streams.values(), self.manager.screens))
+        if self.pending is None:
             self.timer.start(0)
+
+    def _retain(self, requests):
+        if not requests:
+            self._release()
+        elif self.capture is not None:
+            self.capture.retain(requests)
 
     def _release(self):
         self.gpu.close()

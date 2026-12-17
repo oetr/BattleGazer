@@ -83,6 +83,7 @@ class XCapture:
         self.display = d = _connect(name)
         self.root = d.screen().root
         self.pixmaps = {}
+        self.monitor_windows = {}
         self.clients = set()
         self.lost = set()
         self.visuals = {v.visual_id for depth in d.screen().allowed_depths for v in depth.visuals
@@ -117,6 +118,26 @@ class XCapture:
             window, pixmap, _ = self.pixmaps.pop(xid)
             pixmap.free(onerror=error.CatchError())
             window.composite_unredirect_window(composite.RedirectAutomatic, onerror=error.CatchError())
+
+    def _prune(self):
+        # A slower monitor or client stream may not have been due in this batch.
+        active = self.clients.union(*self.monitor_windows.values())
+        for xid in self.pixmaps.keys() - active:
+            self._release(xid)
+
+    def retain(self, requests):
+        from Xlib import error
+
+        clients = {key[0] for key in requests if isinstance(key, tuple)}
+        for xid in self.clients - clients:
+            window = self.display.create_resource_object('window', xid)
+            window.change_attributes(event_mask=0, onerror=error.CatchError())
+        self.clients &= clients
+        self.lost &= clients
+        for monitor in self.monitor_windows.keys() - requests.keys():
+            del self.monitor_windows[monitor]
+        self._prune()
+        self.display.flush()
 
     def _events(self):
         from Xlib import X
@@ -196,7 +217,7 @@ class XCapture:
         g = window.get_geometry()
         return self._read(self._pixmap(window, g), QRect(g.border_width, g.border_width, g.width, g.height))
 
-    def desktop(self, rect, excluded):
+    def desktop(self, rect, excluded, *, used=None):
         """Recompose the stack without the overlay. Never sample our own presented pixels."""
         from Xlib import X, Xatom, error
 
@@ -225,6 +246,8 @@ class XCapture:
             prop = window.get_property(self.opacity, Xatom.CARDINAL, 0, 1)
             opacity = int(prop.value[0]) / 0xffffffff if prop and len(prop.value) else 1
             crop = area.boundingRect()
+            if used is not None:
+                used.add(window.id)
             image = self._read(self._pixmap(window, g), crop.translated(-bounds.topLeft()))
             if g.depth == 24 and opacity == 1:
                 if not stack and area == QRegion(rect):
@@ -263,7 +286,11 @@ class XCapture:
         for key, rect in requests.items():
             for attempt in range(2):
                 try:
-                    result[key] = self.desktop(rect, excluded) if rect is not None else self.window(*key)
+                    if rect is None:
+                        result[key] = self.window(*key)
+                    else:
+                        self.monitor_windows[key] = set()
+                        result[key] = self.desktop(rect, excluded, used=self.monitor_windows[key])
                     break
                 except error.XError as exc:
                     if attempt:
@@ -271,4 +298,5 @@ class XCapture:
                 except Exception as exc:
                     result[key] = exc
                     break
+        self._prune()
         return result

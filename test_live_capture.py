@@ -64,6 +64,29 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(second.pixelColor(1, 1), QColor('red'))
         self.assertEqual(fallback.pixelColor(1, 1), QColor('blue'))
 
+    def test_redirection_ends_only_after_last_source_drops_window(self):
+        from Xlib import error
+
+        self.display.composite_query_version()
+        client = {(self.app.id, self.pid): None}
+        monitor = {0: QRect(20, 10, 4, 4)}
+        self.capture.grab(client, set())
+        self.capture.grab(monitor, {self.cover.id})
+        self.capture.retain(monitor)
+        self.capture.display.sync()
+        trap = error.CatchError()
+        pixmap = self.app.composite_name_window_pixmap(onerror=trap)
+        self.display.sync()
+        self.assertIsNone(trap.get_error())
+        pixmap.free()
+        self.capture.grab(monitor, set())
+        self.capture.display.sync()
+        trap = error.CatchError()
+        self.app.composite_name_window_pixmap(onerror=trap)
+        self.display.sync()
+        self.assertIsInstance(trap.get_error(), error.BadMatch)
+        self.assertEqual(self.capture.grab(monitor, set())[0].pixelColor(0, 0), QColor('blue'))
+
     def test_clean_crop_excludes_only_the_output_without_unmapping(self):
         crop = QRect(10, 6, 40, 30)
         image = self.capture.desktop(crop, set())
