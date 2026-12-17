@@ -1,5 +1,7 @@
 import unittest
 
+import numpy as np
+
 from desktop_control import ToolProfile
 from local_tasks import TaskManager
 
@@ -37,6 +39,33 @@ class TaskTests(unittest.TestCase):
         self.manager.advance()
         self.manager.advance()
         self.assertEqual(self.manager.events.take(self.now)["events"][0]["count"], 1)
+
+    def test_progress_restarts_and_keeps_stall_state_across_reload(self):
+        task = self.manager.start(dict(kind="progress_watcher", monitor=0, region=[0, 0, 100, 4],
+                                       stall_ms=1000, restore=True))
+
+        def sample(at, width):
+            self.now = at
+            frame = np.zeros((4, 100, 4), dtype=np.uint8)
+            frame[:, :, 3] = 255
+            frame[:, :width, 0] = 255
+            return task.detector.sample(task.seconds(at), frame)
+
+        self.assertIsNone(sample(0, 72))
+        self.assertIsNone(sample(.9, 5))
+        self.assertIsNone(sample(1.1, 10))
+        self.assertEqual(sample(2.1, 10), "stalled")
+        saved, = self.manager.snapshot()
+        self.now = 200
+        restored = TaskManager(ToolProfile.DESKTOP, clock=lambda: self.now)
+        restored.restore(saved)
+        task = restored.tasks[task.id]
+        self.assertIsNone(sample(200, 10))
+        self.assertIsNone(sample(202, 10))
+        self.assertEqual(sample(203, 100), "completed")
+        self.assertIsNone(sample(204, 5))
+        self.assertEqual(sample(205, 5), "stalled")
+        self.assertEqual(sample(206, 100), "completed")
 
     def test_batched_counts_duplicates_and_flushes_from_first_event(self):
         task = self.manager.start(dict(kind="clock", delivery="batched"))

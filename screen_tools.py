@@ -237,10 +237,41 @@ class TaskDetector:
         self.watch = RegionWatch({"min_pixels": 1, **spec})
         self.matched = False
         self.progress = 0
-        self.advanced_at = None
+        self.changed_at = 0.0
         self.stalled = False
         self.lost = False
         self.measurements = {}
+
+    def snapshot(self):
+        # Persist transition state, never the region watcher's previous pixels.
+        if self.spec["kind"] == "color_watcher":
+            return {"matched": self.matched}
+        if self.spec["kind"] == "progress_watcher":
+            return dict(progress=self.progress, changed_at=self.changed_at, stalled=self.stalled,
+                        lost=self.lost, color=self.rule["color"])
+        return {}
+
+    def restore(self, state, elapsed):
+        if state == {}:
+            return
+        if not isinstance(state, dict) or state.keys() != self.snapshot().keys():
+            raise ValueError("Invalid watcher state")
+        if self.spec["kind"] == "color_watcher":
+            if type(state["matched"]) is not bool:
+                raise ValueError("Invalid color watcher state")
+            self.matched = state["matched"]
+            return
+        _integer("progress", state["progress"], 0, self.spec["region"][2])
+        color = state["color"]
+        if color is not None:
+            _rgb(color)
+        if (type(state["changed_at"]) not in (int, float) or not 0 <= state["changed_at"] <= elapsed
+                or type(state["lost"]) is not bool or type(state["stalled"]) is not bool
+                or color != self.spec.get("color", color) or (state["progress"] and color is None)):
+            raise ValueError("Invalid progress watcher state")
+        self.rule["color"] = color
+        self.progress, self.changed_at = state["progress"], state["changed_at"]
+        self.stalled, self.lost = state["stalled"], state["lost"]
 
     def sample(self, elapsed, frame):
         kind = self.spec["kind"]
@@ -275,14 +306,15 @@ class TaskDetector:
             return self.tracking_lost()
         if self.lost:
             self.lost = False
-            self.advanced_at = elapsed
-        advanced = width > self.progress
-        if advanced:
-            self.progress, self.advanced_at, self.stalled = width, elapsed, False
-        unchanged = round((elapsed - self.advanced_at) * 1000)
+            self.changed_at = elapsed
+        # A shorter valid fill starts a new run, even after a completed bar.
+        changed = width != self.progress
+        if changed:
+            self.progress, self.changed_at, self.stalled = width, elapsed, False
+        unchanged = round((elapsed - self.changed_at) * 1000)
         self.measurements = dict(last_fill=round(width / len(filled), 5), unchanged_ms=unchanged)
         if self.progress == len(filled):
-            return "completed" if advanced else None
+            return "completed" if changed else None
         if not self.stalled and unchanged >= self.spec.get("stall_ms", 30000):
             self.stalled = True
             return "stalled"

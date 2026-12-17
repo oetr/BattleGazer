@@ -327,7 +327,8 @@ class TaskManager:
         # Live countdowns resume from elapsed time, excluding time while the app was closed.
         now = self.clock()
         return [dict(id=t.id, spec=t.spec, key=t.key, revision=t.revision, status=t.status,
-                     elapsed=t.seconds(now), visible=t.visible, sequence=t.sequence, state=t.state)
+                     elapsed=t.seconds(now), visible=t.visible, sequence=t.sequence,
+                     state=t.detector.snapshot() if t.detector else t.state)
                 for t in self.tasks.values() if t.spec.get("restore")]
 
     def restore(self, record):
@@ -354,6 +355,8 @@ class TaskManager:
             validate_state(record["state"])
             task.state = record["state"]
         self.prepare(task)
+        if task.detector:
+            task.detector.restore(record["state"], elapsed)
         if key is not None:
             self.keys[key] = (identifier, spec)
         self.changed(None, task)
