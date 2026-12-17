@@ -633,7 +633,7 @@ def codex_input_image_count(items: list[dict[str, object]]) -> int:
     return count
 
 
-def codex_usage_values(usage: dict[str, object] | None) -> dict[str, int | float | None]:
+def model_usage_values(usage: dict[str, object] | None) -> dict[str, int | float | None]:
     if not isinstance(usage, dict):
         usage = {}
 
@@ -655,6 +655,11 @@ def codex_usage_values(usage: dict[str, object] | None) -> dict[str, int | float
         "cached_input_tokens", "prompt_cache_hit_tokens", "cached_tokens",
     ))
     output_tokens = token_value(sources, ("output_tokens", "completion_tokens"))
+    reasoning_sources = [usage]
+    for key in ("output_tokens_details", "completion_tokens_details"):
+        details = usage.get(key)
+        if isinstance(details, dict):
+            reasoning_sources.append(details)
     cache_write_tokens = token_value(sources, (
         "cache_write_tokens", "cached_write_tokens", "cache_creation_tokens",
         "cache_creation_input_tokens",
@@ -668,6 +673,7 @@ def codex_usage_values(usage: dict[str, object] | None) -> dict[str, int | float
         "uncached": max(0, input_tokens - cached_tokens)
         if input_tokens is not None and cached_tokens is not None else None,
         "output": output_tokens,
+        "reasoning": token_value(reasoning_sources, ("reasoning_tokens",)),
         "cache_percent": 100 * cached_tokens / input_tokens
         if input_tokens and cached_tokens is not None
         else 0.0 if input_tokens == 0 and cached_tokens is not None else None,
@@ -677,7 +683,7 @@ def codex_usage_values(usage: dict[str, object] | None) -> dict[str, int | float
 
 
 def codex_usage_line(usage: dict[str, object] | None, request_number: int) -> str:
-    metrics = codex_usage_values(usage)
+    metrics = model_usage_values(usage)
     images = f" images={metrics['images']}" if metrics["images"] is not None else ""
 
     if all(metrics[key] is None for key in ("input", "cached", "output")):

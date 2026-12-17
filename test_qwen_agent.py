@@ -2001,7 +2001,7 @@ class QwenAgentTests(unittest.TestCase):
         ])
         self.assertEqual(new_input[:len(old_input)], old_input)
 
-        usage = qwen_agent.codex_usage_values({
+        usage = qwen_agent.model_usage_values({
             "input_tokens": 1800,
             "input_tokens_details": {"cached_tokens": 1300},
             "output_tokens": 12,
@@ -2017,6 +2017,18 @@ class QwenAgentTests(unittest.TestCase):
         ]), 2)
         self.assertEqual(qwen_agent.codex_usage_line({}, 4),
                          "[codex] request=4 usage=unavailable")
+
+    def test_usage_keeps_reported_reasoning_separate_from_output(self) -> None:
+        for details, expected in (
+            ({"completion_tokens_details": {"reasoning_tokens": 5}}, 5),
+            ({"output_tokens_details": {"reasoning_tokens": 0}}, 0),
+            ({"reasoning_tokens": 3}, 3),
+            ({"reasoning_tokens": True, "output_tokens_details": {"reasoning_tokens": -1}}, None),
+            ({"completion_tokens_details": None}, None),
+        ):
+            with self.subTest(details=details):
+                values = qwen_agent.model_usage_values({"completion_tokens": 12, **details})
+                self.assertEqual((values["output"], values["reasoning"]), (12, expected))
 
     def test_codex_requests_reuse_session_id_and_only_send_explicit_effort(self) -> None:
         events = [

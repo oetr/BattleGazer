@@ -60,7 +60,7 @@ def main() -> int:
                 session_id=session_id,
             )
             usage = usage_events[-1] if usage_events else {}
-            results.append((label, qwen_agent.codex_usage_values(usage)))
+            results.append((label, qwen_agent.model_usage_values(usage)))
     except (OSError, RuntimeError, ValueError, KeyError) as exc:
         print(f"Live Codex cache experiment could not complete: {exc}", file=sys.stderr)
         return 1
