@@ -26,7 +26,8 @@ from typing import Callable
 
 from agent_control import AgentControl, AgentStopped, ModelRequests
 from desktop_control import (INPUT_TOOLS, MAX_SCREENSHOT_CAPTURES, POINTER_TOOLS, ToolProfile, action_request,
-                             canonical_key_name, dispatch_action, input_delay, record_capture, send_command, socket_path)
+                             canonical_key_name, dispatch_action, input_delay, overlay_element_with_defaults,
+                             record_capture, send_command, socket_path)
 from python_sandbox import (DEFAULT_SECONDS, MAX_OUTPUT, MAX_PYTHON_KEYS, MAX_SECONDS, MAX_SOURCE,
                             OBSERVATION_TOOLS, validate_script)
 from conversation_window import ConversationHistory
@@ -888,6 +889,11 @@ def _retry_signature(name: str, arguments: dict) -> int:
         keys = request["keys"]
         if isinstance(keys, list) and all(isinstance(key, str) for key in keys):
             request["keys"] = list(dict.fromkeys(canonical_key_name(key) for key in keys))
+    elif name == "draw_overlay":
+        elements = request["elements"]
+        if isinstance(elements, list):
+            request["elements"] = [overlay_element_with_defaults(item) if isinstance(item, dict) else item
+                                   for item in elements]
     # Duration and pointer coordinates accept both integers and floats. Counts and IDs do not.
     numeric = ("x", "y", "dx", "dy") if name in ("move_pointer", "move_pointer_delta") else ("duration",)
     for key in numeric:

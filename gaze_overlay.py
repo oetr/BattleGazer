@@ -32,7 +32,7 @@ from pathlib import Path
 import tempfile
 from typing import Sequence
 
-from desktop_control import ToolProfile, canonical_key_name
+from desktop_control import ToolProfile, canonical_key_name, overlay_element_with_defaults
 from mouse_buttons import MouseHolds, button_number, check_released
 from python_sandbox import CAPTURE_TOOLS, DEFAULT_SECONDS, MAX_PYTHON_KEYS, SandboxJob
 from smooth_scroll import MouseOutput
@@ -187,9 +187,8 @@ def paint_annotation(canvas: QImage, desktop_bounds: Sequence[int], request: obj
             raise ValueError(f"{name} is outside the supported coordinate range")
         return result
 
-    def positive_integer(element: dict[str, object], name: str,
-                         default: int | None = None, maximum: int = 512) -> int:
-        value = element.get(name, default)
+    def positive_integer(element: dict[str, object], name: str, maximum: int = 512) -> int:
+        value = element.get(name)
         if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= maximum:
             raise ValueError(f"{name} must be an integer from 1 to {maximum}")
         return value
@@ -202,6 +201,7 @@ def paint_annotation(canvas: QImage, desktop_bounds: Sequence[int], request: obj
             kind = element.get("type")
             if kind not in ("text", "rect", "ellipse", "line", "erase"):
                 raise ValueError("type must be text, rect, ellipse, line, or erase")
+            element = overlay_element_with_defaults(element)
             item: dict[str, object] = {"type": kind}
             coordinate_names = ("x1", "y1", "x2", "y2") if kind == "line" else ("x", "y")
             item.update((name, coordinate(element, name)) for name in coordinate_names)
@@ -213,15 +213,15 @@ def paint_annotation(canvas: QImage, desktop_bounds: Sequence[int], request: obj
                 if not isinstance(text, str) or not text:
                     raise ValueError("text must be a non-empty string")
                 item["text"] = text
-                item["size"] = positive_integer(element, "size", 24)
+                item["size"] = positive_integer(element, "size")
             if kind != "erase":
-                color_value = element.get("color", "#ff0000")
+                color_value = element["color"]
                 color = QColor(color_value) if isinstance(color_value, str) else QColor()
                 if not color.isValid():
                     raise ValueError("color must be a valid Qt color string")
                 item["color"] = color
                 if kind != "text":
-                    item["stroke_width"] = positive_integer(element, "stroke_width", 3)
+                    item["stroke_width"] = positive_integer(element, "stroke_width")
             validated.append(item)
         except ValueError as exc:
             raise ValueError(f"element {index}: {exc}") from exc

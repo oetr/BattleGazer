@@ -874,6 +874,34 @@ class QwenAgentTests(unittest.TestCase):
         self.assertEqual(totals, dict(model_requests=2, tool_calls=5, python_runs=1,
                                       screenshot_pixels=800, failures=1, retries=1, cancelled=1))
 
+    def test_drawing_retries_match_nested_style_defaults(self) -> None:
+        text = {"type": "text", "x": 1, "y": 20, "text": "A"}
+        line = {"type": "line", "x1": 0, "y1": 0, "x2": 10, "y2": 20}
+        box = {"x": 2, "y": 3, "width": 10, "height": 12}
+        shapes = [line, {"type": "rect", **box}, {"type": "ellipse", **box}]
+        erase = {"type": "erase", **box}
+        args = {"monitor": 0, "elements": [text, *shapes, erase]}
+        original = json.loads(json.dumps(args))
+        metrics = qwen_agent.TurnMetrics()
+        metrics.record("draw_overlay", args, {"ok": False}, 0)
+        for change in (
+            {"monitor": 1},
+            {"elements": list(reversed(args["elements"]))},
+            {"elements": [{**text, "color": "blue"}, *shapes, erase]},
+            {"elements": [{**text, "size": 25}, *shapes, erase]},
+            {"elements": [text, {**line, "stroke_width": 4}, *shapes[1:], erase]},
+        ):
+            metrics.record("draw_overlay", {**args, **change}, {"ok": True}, 0)
+            self.assertEqual(metrics.retries, 0, change)
+
+        styled = [{**text, "color": "#ff0000", "size": 24}]
+        styled.extend({**shape, "color": "#ff0000", "stroke_width": 3} for shape in shapes)
+        metrics.record("draw_overlay", {"monitor": 0, "elements": [*styled, erase]}, {"ok": True}, 0)
+        self.assertEqual(metrics.retries, 1)
+        metrics.record("draw_overlay", args, {"ok": True}, 0)
+        self.assertEqual(metrics.retries, 1)
+        self.assertEqual(args, original)
+
     def test_retry_matches_effective_command_and_clears_after_success(self) -> None:
         for name, args, equivalent, different in (
             ("press_keys", {"keys": ["a"]}, {"duration": 0.0, "action": "press"}, {"keys": ["b"]}),

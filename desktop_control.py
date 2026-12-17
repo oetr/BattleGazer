@@ -38,6 +38,14 @@ def canonical_key_name(name: str) -> str:
     return KEY_ALIASES.get(lower, lower)
 
 
+def overlay_element_with_defaults(element: dict) -> dict:
+    kind = element.get("type")
+    if kind not in ("text", "rect", "ellipse", "line"):
+        return element
+    style = {"size": 24} if kind == "text" else {"stroke_width": 3}
+    return {"color": "#ff0000", **style, **element}
+
+
 def input_delay(name: str, arguments: dict) -> float:
     if name == "press_keys" and arguments.get("action") in ("hold", "release"):
         return 0
