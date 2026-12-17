@@ -290,20 +290,31 @@ class LayerTasks(TaskManager):
         key = monitor, x, y, w, h
         bridge = desktop.control_bridge
         stopped = bridge.cancelled
-        if stopped.is_set() or bridge.stopped:
-            return None
-        if key not in self.captures:
+
+        def cancelled():
+            return stopped.is_set() or bridge.stopped or self.tasks.get(task.id) is not task
+
+        def check_task():
+            if cancelled():
+                raise InterruptedError("Task capture stopped")
             if desktop.application.screens()[monitor].geometry() != self.screens[monitor]:
                 raise RuntimeError("Task monitor layout changed")
+
+        if cancelled():
+            return None
+        if key not in self.captures:
             request = dict(generation=bridge.generation, x=x, y=y, width=w, height=h)
-            result = desktop.capture_monitor(monitor, request=request, raw=True, background=True)
+            try:
+                result = desktop.capture_monitor(monitor, request=request, raw=True, check_task=check_task)
+            except InterruptedError:
+                if cancelled():
+                    return None
+                raise
             if (result["pixel_format"] != "RGBA" or (result["width"], result["height"]) != (w, h)
                     or (result["monitor"], result["region"]["x"], result["region"]["y"]) != (monitor, x, y)):
                 raise ValueError("Unexpected task frame format or region")
             self.captures[key] = result
-        if stopped.is_set() or self.tasks.get(task.id) is not task:
-            return None
-        return self.captures[key]
+        return None if cancelled() else self.captures[key]
 
     def schedule_callback(self, task, now):
         if task.id in self.inflight or len(self.inflight) >= 2:

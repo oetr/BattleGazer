@@ -155,8 +155,9 @@ class LayerTests(unittest.TestCase):
         bar = np.zeros((4, 100, 4), dtype=np.uint8)
         bar[:, :72, 0] = 255
 
-        def capture(monitor, *, request, raw, background):
-            self.assertTrue(raw and background)
+        def capture(monitor, *, request, raw, check_task):
+            check_task()
+            self.assertTrue(raw)
             self.assertEqual(request, dict(generation="current", x=8, y=12, width=100, height=4))
             return dict(monitor=monitor, region=request, width=100, height=4, pixel_format="RGBA",
                         pixels=bar.tobytes(), captured_at=self.now)

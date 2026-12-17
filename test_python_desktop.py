@@ -92,6 +92,58 @@ class PythonDesktopTests(unittest.TestCase):
         self.assertEqual(frame["captured_at"], 0.101)
         desktop.overlay.show.assert_called_once()
 
+    def test_nested_clean_grab_preserves_visibility_during_hide_and_restore(self):
+        desktop = self.frame_desktop()
+        overlay = desktop.overlay
+        overlay.has_annotations = True
+        overlay.isVisible.return_value = True
+        overlay.hide.side_effect = lambda: setattr(overlay.isVisible, "return_value", False)
+        overlay.show.side_effect = lambda: setattr(overlay.isVisible, "return_value", True)
+        request = dict(x=0, y=0, width=3, height=2)
+
+        def pump():
+            nonlocal inside
+            if inside:
+                return
+            inside = True
+            visible = overlay.isVisible()
+            desktop.capture_monitor(0, request=request, raw=True)
+            self.assertEqual(overlay.isVisible(), visible)
+            inside = False
+
+        inside = False
+        desktop.application.processEvents.side_effect = pump
+        desktop.capture_monitor(0, request=request, raw=True)
+        self.assertEqual(desktop._capture_region.call_count, 3)
+        self.assertTrue(overlay.isVisible())
+
+    def test_clean_watcher_checks_original_stop_token_and_revision_before_grab(self):
+        from task_layers import LayerTasks
+
+        desktop = self.frame_desktop()
+        desktop.overlay.has_annotations = True
+        desktop.overlay.task_layers = {}
+        tasks = desktop.tasks = self.bridge.tasks = LayerTasks(desktop, Mock())
+        self.addCleanup(tasks.close)
+
+        def pump():
+            if desktop.overlay.show.called:
+                return
+            if stop:
+                self.bridge.cancelled.set()
+                self.request("resume_tools")
+            else:
+                tasks.update(task.id, 1, {"action": "pause"})
+
+        desktop.application.processEvents.side_effect = pump
+        for stop in (False, True):
+            desktop.overlay.show.reset_mock()
+            task = tasks.start(dict(kind="color_watcher", monitor=0, region=[0, 0, 3, 2], color="red"))
+            tasks.frame(None)
+            desktop._capture_region.assert_not_called()
+            desktop.overlay.show.assert_called_once()
+            self.assertIsNone(tasks.tasks[task.id].last_event)
+
     def test_watch_waits_for_an_in_flight_frame_without_extending_sampling(self):
         from screen_tools import ScreenJob
 
