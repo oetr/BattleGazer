@@ -53,11 +53,12 @@ def record_capture(result: dict, captures: dict, capture_id: int) -> dict:
 
 
 def dispatch_action(name: str, arguments: dict, send: Callable[[dict], dict], captures: dict) -> dict:
-    if name == "run_python":
-        return send({"command": name, **{k: arguments[k] for k in ("code", "timeout") if k in arguments}})
+    request = action_request(name, arguments)
+    if request is None:
+        return {"ok": False, "error": f"Unknown tool: {name}"}
     if name == "click_in_screenshot":
-        capture_id = arguments.get("capture_id")
-        x, y = arguments.get("x"), arguments.get("y")
+        capture_id = request["capture_id"]
+        x, y = request["x"], request["y"]
         if type(capture_id) is not int:
             return {"ok": False, "error": "capture_id must identify a recent screenshot"}
         capture = captures.get(capture_id)
@@ -70,13 +71,21 @@ def dispatch_action(name: str, arguments: dict, send: Callable[[dict], dict], ca
         region = capture["region"]
         # Reject a conflicting click before the move itself drags the held button.
         movement = send({"command": "move", "monitor": capture["monitor"], "x": region["x"] + x,
-                         "y": region["y"] + y, "click_button": arguments.get("button")})
+                         "y": region["y"] + y, "click_button": request["button"]})
         if not movement.get("ok"):
             return {"ok": False, "error": "Pointer movement failed; click was not sent",
                     "move_result": movement}
-        return dispatch_action("click", {"button": arguments.get("button"), "count": 1,
-                                         "duration": arguments.get("duration", 0)}, send, captures)
+        return dispatch_action("click", {"button": request["button"], "duration": request["duration"]}, send, captures)
+    return send(request)
 
+
+def action_request(name: str, arguments: dict) -> dict | None:
+    """Select command fields and defaults before resolving any screenshot coordinates."""
+    if name == "run_python":
+        return {"command": name, **{k: arguments[k] for k in ("code", "timeout") if k in arguments}}
+    if name == "click_in_screenshot":
+        return {"command": name, **{k: arguments.get(k) for k in ("capture_id", "x", "y", "button")},
+                "duration": arguments.get("duration", 0)}
     commands = {
         "stop_all_tools": ("stop_all_tools", {}),
         "resume_tools": ("resume_tools", {}),
@@ -109,9 +118,9 @@ def dispatch_action(name: str, arguments: dict, send: Callable[[dict], dict], ca
         "set_status": ("status", {key: arguments.get(key, "") for key in ("user", "agent", "action")}),
     }
     if name not in commands:
-        return {"ok": False, "error": f"Unknown tool: {name}"}
+        return None
     command, fields = commands[name]
-    return send({"command": command, **fields})
+    return {"command": command, **fields}
 
 
 class ToolProfile(str, Enum):

@@ -874,6 +874,26 @@ class QwenAgentTests(unittest.TestCase):
         self.assertEqual(totals, dict(model_requests=2, tool_calls=5, python_runs=1,
                                       screenshot_pixels=800, failures=1, retries=1, cancelled=1))
 
+    def test_retry_matches_effective_command_and_clears_after_success(self) -> None:
+        for name, args, defaults, different in (
+            ("press_keys", {"keys": ["a"]}, {"duration": 0.0, "action": "press"}, {"keys": ["b"]}),
+            ("press_keys", {"keys": ["a"]}, {"duration": 0}, {"duration": False}),
+            ("scroll", {"dy": 50}, {"dx": 0, "duration": 0.35}, {"duration": 0}),
+            ("click", {"button": "left"}, {"_mouse_turn": 9, "count": 1, "duration": 0}, {"count": 2}),
+            ("screenshot_monitor", {"monitor": 0}, {"mode": "desktop"}, {"monitor": 1}),
+            ("run_python", {"code": "pass"}, {"purpose": "Checking", "timeout": qwen_agent.DEFAULT_SECONDS},
+             {"code": "print(2)"}),
+        ):
+            with self.subTest(name=name, different=different):
+                metrics = qwen_agent.TurnMetrics()
+                metrics.record(name, args, {"ok": False}, 0)
+                metrics.record(name, {**args, **different}, {"ok": True}, 0)
+                self.assertEqual(metrics.retries, 0)
+                metrics.record(name, {**args, **defaults}, {"ok": True}, 0)
+                self.assertEqual(metrics.retries, 1)
+                metrics.record(name, args, {"ok": True}, 0)
+                self.assertEqual(metrics.retries, 1)
+
     def test_invalid_batches_are_rejected_before_any_action_runs(self) -> None:
         valid = {"mode": "sequential", "calls": [{"name": "desktop_state", "arguments": {}}]}
         for changes in ({"delay_ms": -1}, {"delay_ms": 1001}, {"delay_ms": True}, {"mode": "invalid"},

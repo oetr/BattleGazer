@@ -25,8 +25,8 @@ from pathlib import Path
 from typing import Callable
 
 from agent_control import AgentControl, AgentStopped, ModelRequests
-from desktop_control import (INPUT_TOOLS, MAX_SCREENSHOT_CAPTURES, POINTER_TOOLS, ToolProfile, dispatch_action,
-                             input_delay, record_capture, send_command, socket_path)
+from desktop_control import (INPUT_TOOLS, MAX_SCREENSHOT_CAPTURES, POINTER_TOOLS, ToolProfile, action_request,
+                             dispatch_action, input_delay, record_capture, send_command, socket_path)
 from python_sandbox import (DEFAULT_SECONDS, MAX_OUTPUT, MAX_PYTHON_KEYS, MAX_SECONDS, MAX_SOURCE,
                             OBSERVATION_TOOLS, validate_script)
 from conversation_window import ConversationHistory
@@ -905,8 +905,17 @@ class TurnMetrics:
     def record(self, name: str, arguments: dict, result: dict, seconds: float) -> None:
         # A retry here means the same operation following an explicit tool failure,
         # not a judgment about whether the application made progress.
-        public = {key: value for key, value in arguments.items() if not key.startswith("_") and key != "purpose"}
-        signature = hash((name, json.dumps(public, sort_keys=True)))
+        request = action_request(name, arguments)
+        if request is None:
+            request = {key: value for key, value in arguments.items() if not key.startswith("_") and key != "purpose"}
+        if name == "run_python":
+            request.setdefault("timeout", DEFAULT_SECONDS)
+        # Duration and pointer coordinates accept both integers and floats. Counts and IDs do not.
+        for key in ("duration", "x", "y", "dx", "dy"):
+            value = request.get(key)
+            if (key == "duration" or name in ("move_pointer", "move_pointer_delta")) and type(value) is float and value.is_integer():
+                request[key] = int(value)
+        signature = hash((name, json.dumps(request, sort_keys=True)))
         with self._lock:
             self.tool_calls += 1
             self.tool_seconds += seconds  # Sum of worker times; parallel actions overlap.
