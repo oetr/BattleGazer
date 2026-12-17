@@ -50,6 +50,34 @@ class LayerTests(unittest.TestCase):
         self.manager.update(pic.id, 1, {"action": "remove"})
         self.assertEqual(list(self.manager.layers), [watch.id])
 
+    def test_equal_z_drawings_keep_creation_order_after_edits_and_reload(self):
+        path = str(Path(self.enterContext(TemporaryDirectory())) / "settings.ini")
+        self.manager.open_store(QSettings(path, QSettings.Format.IniFormat), ["display"])
+        line = dict(type="line", x1=0, y1=5, x2=20, y2=5, stroke_width=6)
+        red = self.manager.start(dict(kind="drawing", restore=True, z_index=30, elements=[dict(line, color="red")]))
+        blue = self.manager.start(dict(kind="drawing", restore=True, z_index=20, elements=[dict(line, color="blue")]))
+
+        def top_color():
+            image = screenshot_image(frozenset((f"task:{blue.id}", f"task:{red.id}")), None, canvas(500, 300),
+                                     (-195, 5, 1, 1), self.desktop.geometry, layers=self.desktop.overlay.task_layers)
+            return image.pixelColor(0, 0)
+
+        self.assertEqual(top_color(), QColor("red"))
+        self.manager.update(red.id, 1, {"z_index": 20})
+        self.assertEqual(top_color(), QColor("blue"))
+        self.manager.update(red.id, 2, {"action": "hide"})
+        self.manager.update(red.id, 3, {"action": "show"})
+        self.assertEqual(top_color(), QColor("blue"))
+        self.manager.settings.sync()
+        self.manager.close()
+        self.desktop.overlay.task_layers.clear()
+        restored = LayerTasks(self.desktop, paint_annotation)
+        self.addCleanup(restored.close)
+        restored.open_store(QSettings(path, QSettings.Format.IniFormat), ["display"])
+        self.assertEqual(top_color(), QColor("blue"))
+        restored.update(blue.id, restored.tasks[blue.id].revision, {"action": "hide"})
+        self.assertEqual(top_color(), QColor("red"))
+
     def test_delayed_trail_across_monitors_and_pause(self):
         trail = self.manager.start(dict(kind="pointer_trail"))
         self.manager.frame(QPoint(-10, 50))

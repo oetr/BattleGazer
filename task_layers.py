@@ -57,6 +57,13 @@ class Layer:
     parts: list[tuple[QImage, QPoint, QRect | None]]
 
 
+def _restore_order(items, identifiers):
+    # Equal z indices paint in task creation order, even for layers that appear late.
+    for identifier in identifiers:
+        if identifier in items:
+            items[identifier] = items.pop(identifier)
+
+
 def paint_layers(painter, annotations, temporary, layers, canvas_z, selected=DRAWINGS):
     stack = [Layer(canvas_z[name], [(image, QPoint(), None)])
              for name, image in (("annotations", annotations), ("temporary", temporary))
@@ -115,6 +122,8 @@ class LayerTasks(TaskManager):
                         self.restore(record)
                     except Exception as exc:
                         self.restore_errors.append(str(exc)[:160])
+                # Loading event sources first must not move callbacks above later drawings.
+                _restore_order(self.tasks, (r["id"] for r in records if isinstance(r.get("id"), str)))
         except Exception as exc:
             self.restore_errors.append(str(exc)[:160])
         self.settings = settings
@@ -260,7 +269,10 @@ class LayerTasks(TaskManager):
             self.layers.pop(task.id, None)
         else:
             parts = self.trail(task, self.clock()) if task.kind == "pointer_trail" else self.position(task)
+            inserted = task.id not in self.layers
             self.layers[task.id] = Layer(task.z_index, parts)
+            if inserted:
+                _restore_order(self.layers, self.tasks)
         self.desktop.overlay.update()
 
     def changed(self, old, new):

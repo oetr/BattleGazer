@@ -264,7 +264,8 @@ class TaskManager:
     def changed(self, old, new):
         if old is not None:
             self.events.cancel(old.id)
-            del self.tasks[old.id]
+            if new is None:
+                del self.tasks[old.id]
         if new is not None:
             self.tasks[new.id] = new
 
