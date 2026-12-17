@@ -1759,8 +1759,12 @@ class OverlayApplication:
         print(f"Microphone capture error: {error}", file=sys.stderr, flush=True)
 
     def _task_frame(self):
-        if (self.tasks.tasks or self.tasks.inflight) and not getattr(self, "capturing_clean", False):
-            self.tasks.frame(QCursor.pos())
+        if self.control_bridge.cancelled.is_set() or getattr(self, "capturing_clean", False):
+            return
+        if self.tasks.tasks or self.tasks.inflight:
+            follows = any(t.status == "running" and (t.kind == "pointer_trail" or t.spec.get("anchor") == "pointer")
+                          for t in self.tasks.tasks.values())
+            self.tasks.frame(QCursor.pos() if follows else None)
 
     def _voice_desktop_snapshot(self) -> dict[str, object]:
         return dict(self._voice_snapshot)

@@ -34,8 +34,11 @@ class LayerTests(unittest.TestCase):
         self.assertTrue(image.save(str(root / "icon.png")))
         pic = self.manager.start(dict(kind="picture", image="icon.png", offset=[190, 0]))
         watch = self.manager.start(dict(kind="stopwatch", monitor=1))
-        art = self.manager.start(dict(kind="drawing", elements=[dict(type="image", x=0, y=0, image="icon.png")]))
-        self.manager.update(art.id, 1, {"action": "hide"})
+        art = self.manager.start(dict(kind="drawing", elements=[dict(type="image", x=20, y=30, image="icon.png")]))
+        self.assertEqual(self.manager.layers[art.id][0][1], QPoint(20, 30))
+        self.manager.update(art.id, 1, {"anchor": "top_right"})
+        self.assertEqual(self.manager.layers[art.id][0][1], QPoint(180, 0))
+        self.manager.update(art.id, 2, {"action": "hide"})
         self.now = 2
         self.manager.frame(QPoint())
         self.assertEqual(watch.state["text"], "00:00:02")

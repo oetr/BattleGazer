@@ -7,7 +7,9 @@ import json
 import math
 from pathlib import Path
 import re
+import sys
 
+import cv2
 import numpy as np
 from PySide6.QtCore import QPoint, QRect, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QImage, QImageReader, QPainter
@@ -77,7 +79,7 @@ class LayerTasks(TaskManager):
         self.screens = [QRect(*rect) for rect in desktop.screen_geometries]
         self.origin = QPoint(*desktop.geometry[:2])
         self.positions = deque(maxlen=150)
-        self.pointer = QPoint()
+        self.pointer = None
         self.captures = None
         self.settings = None
         self.restore_errors = []
@@ -129,7 +131,14 @@ class LayerTasks(TaskManager):
         if any(isinstance(e, dict) and len(str(e.get("text", ""))) > 512 for e in elements):
             raise ValueError("Task labels must be at most 512 characters")
         self.paint(image, (0, 0), {"elements": elements})
-        return image
+        # Preserve the original coordinates for unanchored drawings, but align
+        # the ink rather than an entire monitor when anchoring or following.
+        pixels = np.frombuffer(image.constBits(), np.uint8).reshape(image.height(), image.width(), 4)
+        alpha = cv2.extractChannel(pixels, 3 if sys.byteorder == "little" else 0)
+        x, y, width, height = cv2.boundingRect(alpha)
+        compact = image.copy(x, y, max(1, width), max(1, height))
+        compact.setOffset(QPoint(x, y))
+        return compact
 
     def execute(self, name, args):
         result = super().execute(name, args)
@@ -186,9 +195,11 @@ class LayerTasks(TaskManager):
         bounds = QFontMetrics(font).boundingRect(text).adjusted(-3, -3, 3, 3)
         if not text or bounds.width() > 4096:
             raise ValueError("Empty or oversized clock display")
-        task.asset = canvas(bounds.width(), bounds.height())
-        self.paint(task.asset, (0, 0), {"elements": [dict(type="text", text=text, x=-bounds.x(), y=-bounds.y(),
+        image = canvas(bounds.width(), bounds.height())
+        self.check_budget(task, image)
+        self.paint(image, (0, 0), {"elements": [dict(type="text", text=text, x=-bounds.x(), y=-bounds.y(),
                    size=font.pixelSize(), color=task.spec.get("color", "white"))]})
+        task.asset = image
         task.state["text"] = text
         return True
 
@@ -197,6 +208,8 @@ class LayerTasks(TaskManager):
         anchor = spec.get("anchor", "top_left")
         screen = self.screens[spec.get("monitor", 0)]
         if anchor == "pointer":
+            if self.pointer is None:
+                return []
             screen = next((s for s in self.screens if s.contains(self.pointer)), None)
             if screen is None:
                 return []
@@ -207,6 +220,8 @@ class LayerTasks(TaskManager):
                                              dy if anchor.startswith("bottom") else 0)
             if anchor == "center":
                 point += QPoint(dx // 2, dy // 2)
+            elif "anchor" not in spec and task.kind in ("drawing", "custom_python"):
+                point += image.offset()
         return [(image, point + QPoint(*spec.get("offset", [0, 0])) - self.origin, screen.translated(-self.origin))]
 
     def trail(self, task, now):
@@ -253,6 +268,7 @@ class LayerTasks(TaskManager):
         if not self.tasks and not self.inflight:
             self.positions.clear()
             return
+        self.pointer_moved = point != self.pointer
         self.pointer = point
         if any(t.kind == "pointer_trail" and t.status == "running" for t in self.tasks.values()):
             self.positions.append((self.clock(), point))
@@ -388,9 +404,23 @@ class LayerTasks(TaskManager):
                     self.emit(task, event, monitor=task.spec["monitor"], region=task.spec["region"],
                               **task.detector.measurements, **action)
             return
-        if task.kind == "pointer_trail" or task.spec.get("anchor") == "pointer":
+        if task.kind == "pointer_trail":
             self.refresh(task)
+            return
+        follows = task.spec.get("anchor") == "pointer"
+        redraw = follows and self.pointer_moved
         if task.kind in ("clock", "countdown", "stopwatch"):
             if self.render_time(task, now):
-                self.refresh(task)
+                redraw = True
                 task.updated = self.wall()
+            if not follows:
+                if task.kind == "countdown":
+                    remaining = task.spec["duration_ms"] / 1000 - task.seconds(now)
+                    task.next_tick = now + (remaining % 1 or 1)
+                else:
+                    seconds = self.wall() if task.kind == "clock" else task.seconds(now)
+                    task.next_tick = now + (1 - seconds % 1)
+        elif not follows:
+            task.next_tick = math.inf
+        if redraw:
+            self.refresh(task)
