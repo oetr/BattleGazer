@@ -136,17 +136,28 @@ class LayerTests(unittest.TestCase):
         watcher = self.manager.start(spec)
 
         def match():
-            return self.manager.react(watcher, "matched", self.now)
+            return self.manager.react(watcher, "matched", dict(captured_at=self.now,
+                                                               tap_grant=(target, watcher.approved_at)))
 
         self.assertEqual(match(), {})
         self.desktop.task_tap.assert_not_called()
+        other = (321, 654, "Other")
+        self.desktop.task_target.return_value = other
+        self.now = 1
+        match()
         self.manager.approve(watcher.id, 1, target)
-        self.now = 30
+        self.assertIsNone(watcher.approved_at)
+        self.assertEqual(watcher.target, other)
+        self.desktop.task_target.return_value = target
+        self.now = 2
+        match()
+        self.manager.approve(watcher.id, 1, target)
+        self.now = 32
         self.assertEqual(match(), {})
         self.manager.approve(watcher.id, 1, target)
         self.assertEqual(match(), {"tap": "sent"})
         self.assertEqual(match(), {})
-        self.desktop.task_tap.assert_called_once_with(spec, target, 30.25)
+        self.desktop.task_tap.assert_called_once_with(spec, target, 32.25)
 
     def test_clock_trail_and_progress_share_desktop_without_losing_history(self):
         self.desktop.control_bridge = SimpleNamespace(stopped=False, generation="current", cancelled=Event())

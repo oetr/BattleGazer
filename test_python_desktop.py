@@ -170,6 +170,29 @@ class PythonDesktopTests(unittest.TestCase):
         self.assertEqual(desktop._capture_region.call_count, 3)
         self.assertTrue(overlay.isVisible())
 
+    def test_tap_requires_the_approved_window_at_capture_even_with_a_shared_crop(self):
+        from task_layers import LayerTasks
+
+        desktop = self.frame_desktop()
+        desktop.overlay.has_annotations = True
+        desktop.overlay.task_layers = {}
+        tasks = desktop.tasks = LayerTasks(desktop, Mock())
+        self.addCleanup(tasks.close)
+        crop = dict(monitor=0, region=[0, 0, 3, 2])
+        tasks.start(dict(kind="region_watcher", **crop))
+        watcher = tasks.start(dict(kind="color_watcher", color="red", press="x", **crop))
+        target = (123, 456, "Player")
+        desktop.task_target = Mock(return_value=target)
+        desktop.task_tap = Mock()
+        desktop.overlay.hide.side_effect = lambda: setattr(desktop.task_target, "return_value", (300, 10, "Other"))
+        desktop.overlay.show.side_effect = lambda: setattr(desktop.task_target, "return_value", target)
+        watcher.target = target
+        tasks.approve(watcher.id, 1, target)
+        tasks.frame(None)
+        self.assertEqual(watcher.last_event["tap"], "stopped")
+        self.assertIsNone(watcher.approved_at)
+        desktop.task_tap.assert_not_called()
+
     def test_clean_watcher_checks_original_stop_token_and_revision_before_grab(self):
         from task_layers import LayerTasks
 

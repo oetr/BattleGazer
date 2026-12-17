@@ -287,7 +287,9 @@ class LayerTasks(TaskManager):
         desktop = self.desktop
         monitor = task.spec["monitor"]
         x, y, w, h = task.spec["region"]
-        key = monitor, x, y, w, h
+        # A shared observation has no proof of focus at the instant of capture.
+        key = monitor, x, y, w, h, task.id if "press" in task.spec else None
+        grant = None
         bridge = desktop.control_bridge
         stopped = bridge.cancelled
 
@@ -295,10 +297,13 @@ class LayerTasks(TaskManager):
             return stopped.is_set() or bridge.stopped or self.tasks.get(task.id) is not task
 
         def check_task():
-            if cancelled():
-                raise InterruptedError("Task capture stopped")
+            nonlocal grant
             if desktop.application.screens()[monitor].geometry() != self.screens[monitor]:
                 raise RuntimeError("Task monitor layout changed")
+            if not cancelled() and task.approved_at is not None and self.eligible_target(task) == task.target:
+                grant = task.target, task.approved_at
+            if cancelled():
+                raise InterruptedError("Task capture stopped")
 
         if cancelled():
             return None
@@ -313,6 +318,8 @@ class LayerTasks(TaskManager):
             if (result["pixel_format"] != "RGBA" or (result["width"], result["height"]) != (w, h)
                     or (result["monitor"], result["region"]["x"], result["region"]["y"]) != (monitor, x, y)):
                 raise ValueError("Unexpected task frame format or region")
+            if grant is not None:
+                result["tap_grant"] = grant
             self.captures[key] = result
         return None if cancelled() else self.captures[key]
 
@@ -377,23 +384,29 @@ class LayerTasks(TaskManager):
             return
         task.approved_at = self.clock()
 
-    def react(self, task, event, captured_at):
+    def eligible_target(self, task):
+        try:
+            return self.desktop.task_target(task.spec)
+        except Exception:
+            return None  # Observation remains available without an eligible X11 window.
+
+    def react(self, task, event, frame):
         now = self.clock()
         if task.approved_at is not None and now >= task.approved_at + 30:
             task.approved_at = task.target = None
-        if task.target is None and now >= task.probe_at:
+        if task.approved_at is None and now >= task.probe_at:
             task.probe_at = now + 1
-            try:
-                task.target = self.desktop.task_target(task.spec)
-            except Exception:
-                return {}  # No eligible X11 window; observation remains available.
+            task.target = self.eligible_target(task)
+        captured_at = frame["captured_at"]
         if event != "matched" or task.approved_at is None or captured_at < task.approved_at:
             return {}
         # Consume the grant even on failure. Never retry a possibly delivered key.
-        target, deadline = task.target, min(task.approved_at + 30, captured_at + .25)
+        target, approved_at = task.target, task.approved_at
         task.approved_at = task.target = None
+        if frame.get("tap_grant") != (target, approved_at):
+            return {"tap": "stopped", "reason": "Approved target not verified at capture"}
         try:
-            self.desktop.task_tap(task.spec, target, deadline)
+            self.desktop.task_tap(task.spec, target, min(approved_at + 30, captured_at + .25))
             return {"tap": "sent"}
         except Exception as exc:
             return {"tap": "stopped", "reason": str(exc)[:120]}
@@ -410,7 +423,7 @@ class LayerTasks(TaskManager):
                 frame = np.frombuffer(result["pixels"], np.uint8).reshape(result["height"], result["width"], 4)
                 event = task.detector.sample(task.seconds(result["captured_at"]), frame)
                 task.updated = self.wall()
-                action = self.react(task, event, result["captured_at"]) if "press" in task.spec else {}
+                action = self.react(task, event, result) if "press" in task.spec else {}
                 if event:
                     self.emit(task, event, monitor=task.spec["monitor"], region=task.spec["region"],
                               **task.detector.measurements, **action)
