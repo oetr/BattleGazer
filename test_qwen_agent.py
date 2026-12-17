@@ -1549,28 +1549,40 @@ class QwenAgentTests(unittest.TestCase):
 
     def test_compaction_prioritizes_each_python_result_over_source_and_logs(self) -> None:
         source = "# unnecessary source\n" * 500
-        calls = [{"name": "run_python", "arguments": {"code": source}}] * 2
-        results = [{**call, "result": {"ok": True, "output": "trace " * 200 + value}}
-                   for call, value in zip(calls, ("speed=13", "offset=-27"))]
+        calls = [{"name": "run_python", "arguments": {"code": source, "purpose": f"Measure line {i}"}}
+                 for i in range(10)]
+        results = [{**call, "result": {"ok": True, "output": "trace " * 200 + f"value={i + 20}"}}
+                   for i, call in enumerate(calls)]
+        keypress = {"name": "press_keys", "arguments": {"keys": ["ctrl", "k"]}}
+        calls.insert(5, keypress)
+        results.insert(5, {**keypress, "result": {"ok": False, "error": "focus lost"}})
         messages = self._large_history()
         messages[3:3] = [
             {"role": "assistant", "tool_calls": [{"id": "measure", "function": {"name": "run_tools",
                 "arguments": json.dumps({"mode": "sequential", "calls": calls})}}]},
             {"role": "tool", "name": "run_tools", "tool_call_id": "measure",
-             "content": json.dumps({"ok": True, "results": results})},
+             "content": json.dumps({"ok": False, "results": results})},
         ]
         metrics = qwen_agent.TurnMetrics()
+        payloads = []
 
         def summarize(prompt, tools):
-            observations = prompt[-1]["content"]
-            self.assertNotIn("unnecessary source", observations)
-            self.assertIn("speed=13", observations)
-            self.assertIn("offset=-27", observations)
+            payloads.append(json.loads(prompt[-1]["content"]))
             return {"content": json.dumps(dict(durable_additions=[], durable_updates=[],
-                    durable_removals=[], working_summary="Measured speed=13 and offset=-27."))}
+                    durable_removals=[], working_summary="Line 4 measured 24."))}
 
         self.assertTrue(compact_history(messages, summarize, self._context_size, 1, metrics=metrics))
-        self.assertIn("offset=-27", self._memory(messages)["working"])
+        self.assertNotIn("unnecessary source", json.dumps(payloads))
+        steps = next(msg["content"] for msg in payloads[0]["older_messages"]
+                     if msg.get("tool_call_id") == "measure")
+        failed = steps.pop(5)
+        self.assertEqual(json.loads(failed["arguments"]), {"keys": ["ctrl", "k"]})
+        self.assertIn("focus lost", failed["result"])
+        self.assertEqual(len(steps), 10)
+        for i, step in enumerate(steps):
+            self.assertEqual(json.loads(step["arguments"])["purpose"], f"Measure line {i}")
+            self.assertIn(f"value={i + 20}", step["result"])
+        self.assertIn("Line 4 measured 24", self._memory(messages)["working"])
         self.assertEqual(metrics.model_requests, 1)
 
     def test_active_multimodal_failure_survives_outside_recent_window(self) -> None:

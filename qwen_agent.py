@@ -950,6 +950,16 @@ def _summary_result(result: dict) -> str:
     return text if _result_failed(result) else _summary_excerpt(text)
 
 
+def _summary_step(step: dict) -> dict:
+    # A long batch's call may be excerpted; keep each outcome tied to its own inputs.
+    arguments = step.get("arguments", {})
+    if step.get("name") == "run_python" and isinstance(arguments, dict):
+        arguments = {key: value for key, value in arguments.items() if key != "code"}
+    return {"name": step.get("name"),
+            "arguments": _summary_excerpt(json.dumps(arguments, ensure_ascii=False)),
+            "result": _summary_result(step["result"])}
+
+
 def _summary_call(call: dict) -> dict:
     function = call.get("function", {})
     arguments = function.get("arguments", "{}")
@@ -1099,10 +1109,9 @@ def compact_history(messages: list[dict[str, object]], ask: Callable[..., dict[s
         if message.get("role") == "tool":
             batch = results[id(message)].get("results")
             if isinstance(batch, list):
-                # Budget each observation separately; the call already describes its arguments.
                 summary["content"] = [
-                    {"name": step.get("name"), "result": _summary_result(step["result"])}
-                    for step in batch if isinstance(step, dict) and isinstance(step.get("result"), dict)
+                    _summary_step(step) for step in batch
+                    if isinstance(step, dict) and isinstance(step.get("result"), dict)
                 ]
             elif results[id(message)]:
                 summary["content"] = _summary_result(results[id(message)])
