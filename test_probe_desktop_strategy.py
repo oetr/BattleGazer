@@ -222,8 +222,10 @@ class StrategyProbeTests(unittest.TestCase):
             dispatch("press_keys", {"keys": ["space"]})
             for _ in range(8):
                 now += 0.25
-                lamp = dispatch("screenshot_monitor", dict(monitor=0, x=100, y=120, width=1, height=1))
-                key = "a" if lamp["pixels"][1] == 255 else "b"
+                # The antialiased edge of the A label still shows the underlying lamp color.
+                lamp = dispatch("screenshot_monitor", dict(monitor=0, x=46, y=136, width=1, height=1))
+                red, green = lamp["pixels"][:2]
+                key = "a" if green > red else "b"
                 dispatch("press_keys", {"keys": [key]})
             dispatch("press_keys", {"keys": ["enter"]})
             return {"ok": True, "output": ""}
@@ -235,7 +237,7 @@ class StrategyProbeTests(unittest.TestCase):
         self.assertEqual(row["strategy_seconds"], 0.5)  # First feedback after a correct tap.
 
     def test_relay_requires_a_fresh_timely_observation_for_each_correct_tap(self):
-        for fault in ("stale", "queued", "late", "wrong"):
+        for fault in ("stale", "queued", "gray", "late", "wrong"):
             with self.subTest(fault=fault):
                 now = 0
                 panel = Panel("relay", 1, lambda: now)
@@ -246,7 +248,9 @@ class StrategyProbeTests(unittest.TestCase):
                 tap("space")
                 for step in range(8):
                     problem = fault if step == 1 else None
-                    if problem != "stale":
+                    if problem == "gray":
+                        panel.send(dict(command="screenshot_monitor", x=0, y=0, width=480, height=80), raw=True)
+                    elif problem != "stale":
                         panel.send(dict(command="screenshot_monitor"), raw=problem != "queued")
                     if problem == "late":
                         now += 0.5

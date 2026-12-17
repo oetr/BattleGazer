@@ -126,8 +126,10 @@ class Panel:
         elif self.committed:
             text("Wrong route - locked", 20, 285)
         crop = frame[y:y+h, x:x+w]
-        if relay or (pulse and not self.selected):
-            # Only live lamps reach 255. Either red or green identifies the relay's next key.
+        if relay:
+            # Antialiased labels dim the lamps, but only a lamp has unequal red and green.
+            visible = live and np.any(crop[:, :, 2] != crop[:, :, 1])
+        elif pulse and not self.selected:
             visible = np.any(crop == 255)
         if visible:
             if raw:
