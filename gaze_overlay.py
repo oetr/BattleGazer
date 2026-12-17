@@ -498,6 +498,13 @@ class DesktopControlBridge(QObject):
     def input_job(self, command: str) -> bool:
         return command == "react_to_screen" or command == "run_python" and self.python_mode == "control"
 
+    def job_expired(self, job: DesktopJob) -> bool:
+        # The socket sets the original Stop event before Qt handles Stop. Resume replaces it.
+        envelope = self.job_envelope
+        return (job is not self.active_job or job.cancelled.is_set() or job.clock() >= job.deadline
+                or envelope["generation"] != self.generation or envelope["expired"].is_set()
+                or envelope["cancelled"].is_set())
+
     def start_job(self, envelope: dict) -> None:
         request = envelope["request"]
         name = request["command"]
@@ -536,7 +543,7 @@ class DesktopControlBridge(QObject):
         self.active_job, self.job_envelope = job, envelope
         try:
             if name == "react_to_screen":
-                self.controller.desktop.key_hold.pin_focus()
+                self.controller.desktop.key_hold.pin_focus(lambda: self.job_expired(job))
             Thread(target=run, name=name, daemon=False).start()
         except Exception:
             if name == "react_to_screen":
@@ -582,7 +589,8 @@ class DesktopControlBridge(QObject):
         reaction = job.label == "react_to_screen"
         if reaction:
             self.controller.desktop.key_hold.check_focus()
-            job.check()
+            if self.job_expired(job):
+                return {"ok": False, "cancelled": True}
         envelope["dispatching"] = True
         try:
             response = self.controller.dispatch(request, sandbox=True)
@@ -593,7 +601,7 @@ class DesktopControlBridge(QObject):
                         self.controller.desktop.key_hold.check_focus()
                 elif reaction and request["command"] == "keys":
                     envelope.setdefault("taps", []).extend(request["keys"])
-            if job.cancelled.is_set():
+            if job.cancelled.is_set() or reaction and self.job_expired(job):
                 return {"ok": False, "cancelled": True}
             return response
         finally:
@@ -715,8 +723,7 @@ class DesktopControlBridge(QObject):
             elif (self.stopped or envelope["generation"] != self.generation
                   or request.get("generation", self.generation) != self.generation
                   or envelope["expired"].is_set()
-                  or job is not None and (job is not self.active_job or time.monotonic() >= job.deadline
-                                          or self.job_envelope["expired"].is_set())
+                  or job is not None and self.job_expired(job)
                   or (job is not None or command in INPUT_COMMANDS or command in JOB_TOOLS)
                   and envelope["cancelled"].is_set()):
                 response = {"ok": False, "cancelled": True}
@@ -827,18 +834,18 @@ class KeyHolds:
         self.check_window = check_window
         self.deadlines: dict[object, float] = {}
         self.keyboard = self.display = self.window = None
-        self.pinned = False
+        self.reaction_expired: Callable[[], bool] | None = None
         self.timer = QTimer()
         self.timer.setSingleShot(True)
         self.timer.setTimerType(Qt.TimerType.PreciseTimer)
         self.timer.timeout.connect(self.tick)
 
-    def pin_focus(self) -> None:
+    def pin_focus(self, expired: Callable[[], bool]) -> None:
         """Keep the same permitted window across a reaction's zero-duration taps."""
         from Xlib.display import Display
 
         self.display = Display()
-        self.pinned = True
+        self.reaction_expired = expired
         self.check_focus()
 
     def check_focus(self) -> None:
@@ -867,14 +874,14 @@ class KeyHolds:
                     self.timer.start(delay)
             else:
                 self.timer.stop()
-                if self.pinned:
+                if self.reaction_expired is not None:
                     return
                 if self.display is not None:
                     cleanup.callback(self.display.close)
                 self.keyboard = self.display = self.window = None
 
     def stop(self) -> None:
-        self.pinned = False
+        self.reaction_expired = None
         try:
             self.release(list(self.deadlines))
         except Exception as exc:
@@ -902,6 +909,8 @@ class KeyHolds:
             if self.keyboard is None:
                 self.keyboard = Controller()
             self.check_focus()
+            if self.reaction_expired is not None and self.reaction_expired():
+                raise InterruptedError("Screen reaction stopped")
             for key in keys:
                 if key not in self.deadlines:
                     self.deadlines[key] = 0  # A backend can fail after injecting the press.
