@@ -1212,7 +1212,7 @@ def compact_history(messages: list[dict[str, object]], ask: Callable[..., dict[s
     # User messages and assistant tool-call batches are indivisible boundaries.
     segments: list[list[dict[str, object]]] = []
     current: list[dict[str, object]] = []
-    latest_request: int | None = None
+    latest_wake: int | None = None
     request_indices: list[int] = []
     for message in conversation:
         content = message.get("content")
@@ -1224,32 +1224,28 @@ def compact_history(messages: list[dict[str, object]], ask: Callable[..., dict[s
             segments.append(current)
             current = []
         # Speech delivered by listen belongs to the user but must stay paired with the call.
-        if (begins_turn and not task_event(message)) or heard_speech(message):
-            latest_request = len(segments)
+        if task_event(message):
+            latest_wake = len(segments)
+        elif begins_turn or heard_speech(message):
             request_indices.append(len(segments))
         current.append(message)
     if current:
         segments.append(current)
 
     retained = set(range(max(0, len(segments) - max(keep_recent, 1)), len(segments)))
-    task_start = min(request_indices, default=len(segments))
-    if latest_request is not None:
-        retained.add(latest_request)
-        completed_before = [
-            index for index, segment in enumerate(segments[:latest_request])
-            if (index + 1 in request_indices or task_event(segments[index + 1][0]))
-            and any(message.get("role") == "assistant" and message.get("content")
-                    and not message.get("tool_calls") for message in segment)
-        ]
-        task_start = max(completed_before) + 1 if completed_before else min(request_indices)
-        retained.update(index for index in request_indices if task_start <= index <= latest_request)
-        completion_segments = [
-            index for index, segment in enumerate(segments[:latest_request])
+    # Wakes arrive only while idle, including after silent turns. They start new work
+    # without superseding the user's instructions or corrections.
+    task_start = latest_wake if latest_wake is not None else min(request_indices, default=len(segments))
+    request_start = 0
+    if request_indices:
+        for index, segment in enumerate(segments[:request_indices[-1]]):
             if any(message.get("role") == "assistant" and message.get("content")
-                   and not message.get("tool_calls") for message in segment)
-        ]
-        if completion_segments:
-            task_start = max(task_start, completion_segments[-1] + 1)
+                   and not message.get("tool_calls") for message in segment):
+                task_start = max(task_start, index + 1)
+                if index + 1 in request_indices or task_event(segments[index + 1][0]):
+                    request_start = index + 1
+    if task_start == latest_wake:
+        retained.add(task_start)
 
     # Keep any unfinished tool batch and any tool result whose call is not in its segment.
     for index, segment in enumerate(segments):
@@ -1268,6 +1264,7 @@ def compact_history(messages: list[dict[str, object]], ask: Callable[..., dict[s
         elif failed and index >= task_start:
             retained.add(index)
 
+    retained.update(index for index in request_indices if index >= request_start)
     recent_messages = [message for index, segment in enumerate(segments) if index in retained
                        for message in segment]
     retained_ids = {id(message) for message in recent_messages}

@@ -1559,6 +1559,41 @@ class QwenAgentTests(unittest.TestCase):
         self.assertEqual(messages[-1], wakes[-1])
         self.assertNotIn(wakes[0], messages)
 
+    def test_wake_compaction_keeps_active_failures_but_summarizes_prior_turns(self):
+        typed = {"role": "user", "content": "Keep watching the preview."}
+        for requests in ([], [typed]):
+            with self.subTest(requests=requests):
+                messages = [{"role": "system", "content": "base prompt"}, *requests]
+                for i in range(40):
+                    wake = qwen_agent.task_event_message(dict(type="task_events", events=[dict(sequence=i)]))
+                    failure = [
+                        {"role": "assistant", "tool_calls": [{"id": str(i), "function": {
+                            "name": "inspect_screen", "arguments": "{}"}}]},
+                        {"role": "tool", "tool_call_id": str(i), "name": "inspect_screen",
+                         "content": json.dumps({"ok": False, "error": f"unavailable crop {i}"})},
+                    ]
+                    messages.extend([wake, *failure])
+                    if requests and i < 39:
+                        messages.append({"role": "assistant", "content": "No preview available."})
+                # The active error still matters after a subsequent successful batch.
+                messages.extend([
+                    {"role": "assistant", "tool_calls": [{"id": "check", "function": {
+                        "name": "desktop_state", "arguments": "{}"}}]},
+                    {"role": "tool", "tool_call_id": "check", "content": '{"ok":true}'},
+                ])
+                payload = {}
+
+                def summarize(prompt, tools):
+                    payload.update(json.loads(prompt[-1]["content"]))
+                    return {"content": json.dumps(dict(durable_additions=[], durable_updates=[],
+                            durable_removals=[], working_summary="Earlier crops unavailable."))}
+
+                self.assertTrue(compact_history(messages, summarize, self._context_size, 1, keep_recent=1))
+                self.assertEqual(payload["recent_user_context"], requests)
+                self.assertIn("unavailable crop 0", json.dumps(payload["older_messages"]))
+                self.assertEqual(messages[-5:-2], [wake, *failure])
+                self.assertEqual([m["tool_call_id"] for m in messages if m["role"] == "tool"], ["39", "check"])
+
     def test_context_compaction_keeps_recent_turns_and_summarized_memory(self) -> None:
         messages = [
             {"role": "system", "content": "base prompt"},
