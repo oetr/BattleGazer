@@ -14,6 +14,10 @@ class ScreenTests(unittest.TestCase):
         self.lit[1:3, 1:4, :3] = [240, 16, 0]
         self.lit[0, 5, :3] = [255, 0, 0]
         self.crop = dict(monitor=2, region=[35, 18, 6, 4])
+        self.taps = []
+        self.rules = [dict(region=[35, 18, 4, 4], color="red", press="x"),
+                      dict(region=[39, 18, 2, 4], color="blue", press="right")]
+        self.reaction = dict(monitor=2, rules=self.rules, fps=8, max_actions=4, stall_timeout_ms=500)
 
     def run_frames(self, name, args, frames):
         job = ScreenJob(name, args, clock=lambda: self.now)
@@ -23,6 +27,10 @@ class ScreenTests(unittest.TestCase):
             self.now += max(0, seconds)
 
         def send(request):
+            if request["command"] == "keys":
+                self.assertEqual(request, dict(command="keys", keys=[request["keys"][0]], duration=0, action="press"))
+                self.taps.extend(request["keys"])
+                return {"ok": True}
             self.assertEqual(request, dict(command="screenshot_monitor", monitor=2, x=35, y=18,
                                            width=6, height=4, mode="desktop"))
             return dict(ok=True, monitor=2, region=dict(x=35, y=18), width=6, height=4,
@@ -30,7 +38,9 @@ class ScreenTests(unittest.TestCase):
 
         job.cancelled.wait = wait
         result = job.run_desktop(send)
-        self.assertTrue(result["ok"], result)
+        self.assertNotIn("error", result, result)
+        if name != "react_to_screen":
+            self.assertTrue(result["ok"], result)
         return json.loads(json.dumps(result))
 
     def test_exact_colors_and_tolerant_components_in_monitor_coordinates(self):
@@ -62,6 +72,51 @@ class ScreenTests(unittest.TestCase):
         self.assertEqual(result["change_count"], 31)
         self.assertLessEqual(len(result["changes"]), 12)
         self.assertEqual(result["changes"][-1]["ms"], 969)
+
+    def test_repeated_cue_requires_progress_and_success_preempts_input(self):
+        progress = self.lit.copy()
+        progress[3, 5, :3] = 100
+        done = progress.copy()
+        done[3, 5, :3] = 255
+        args = dict(self.reaction, progress_region=[40, 21, 1, 1], max_actions=2,
+                    success=dict(color="white", region=[40, 21, 1, 1]))
+        result = self.run_frames("react_to_screen", args, [self.lit, self.lit, progress, progress, done])
+        self.assertEqual(self.taps, ["x", "x"])
+        self.assertEqual((result["ok"], result["stop_reason"], result["frames_examined"]), (True, "success", 5))
+        self.assertEqual((result["progress_changes"], result["actions"], result["elapsed_ms"]), (1, 2, 500))
+
+    def test_stale_cue_stalls_and_unrelated_changes_do_not_rearm(self):
+        other = self.blank.copy()
+        other[0:2, 5, 2] = 255
+        args = dict(self.reaction, progress_region=[35, 18, 1, 1])
+        result = self.run_frames("react_to_screen", args, [self.lit, other, self.lit, other])
+        self.assertEqual((self.taps, result["stop_reason"], result["elapsed_ms"]), (["x"], "stalled", 500))
+        self.assertFalse(result["ok"])
+
+    def test_ambiguous_match_never_sends_input(self):
+        both = self.lit.copy()
+        both[:, 4, 2] = 255
+        result = self.run_frames("react_to_screen", self.reaction, [both])
+        self.assertEqual((self.taps, result["stop_reason"]), ([], "ambiguous"))
+
+    def test_cue_edges_allow_taps_but_action_limit_is_not_success(self):
+        result = self.run_frames("react_to_screen", dict(self.reaction, max_actions=2),
+                                 [self.lit, self.lit, self.blank, self.lit, self.lit])
+        self.assertEqual((self.taps, result["stop_reason"], result["frames_examined"]),
+                         (["x", "x"], "action_limit", 5))
+
+    def test_fresh_feedback_cannot_extend_the_fixed_deadline(self):
+        args = dict(self.reaction, timeout_ms=625, stall_timeout_ms=300)
+        result = self.run_frames("react_to_screen", args, [self.lit, self.blank] * 3)
+        self.assertEqual((self.taps, result["stop_reason"], result["elapsed_ms"]), (["x"] * 3, "timeout", 625))
+
+    def test_reject_entire_reaction_before_any_input(self):
+        for extra in (dict(max_actions=True), dict(stall_timeout_ms=5000), dict(progress_pixels=2),
+                      dict(rules=self.rules + [dict(self.rules[0], press=["ctrl", "z"])]),
+                      dict(rules=[dict(self.rules[0], min_percent=0)]), dict(success=self.rules[0]),
+                      dict(success=dict(region=[8000, 9000, 10, 10], color="red"))):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                ScreenJob("react_to_screen", {**self.reaction, **extra})
 
     def test_invalid_visual_requests_are_rejected_before_sampling(self):
         for extra in (dict(monitor=False), dict(region=[0, 0, 1920, 3000]), dict(region=[1, 0, 0, 1]),

@@ -9,13 +9,15 @@ import time
 import cv2
 import numpy as np
 
-from desktop_control import DesktopJob
+from desktop_control import DesktopJob, key_identity
 
 
 MAX_PIXELS = 1920 * 1080
 MAX_MS = 10000
 MAX_FPS = 60
 MAX_CHANGES = 12
+MAX_RULES = 8
+MAX_ACTIONS = 32
 COLORS = {"red": "ff0000", "green": "00ff00", "blue": "0000ff", "yellow": "ffff00",
           "cyan": "00ffff", "magenta": "ff00ff", "black": "000000", "white": "ffffff"}
 
@@ -38,11 +40,55 @@ def _region(rect: list) -> list[int]:
     return rect
 
 
+def _condition(rule: dict, *, tap: bool) -> list[int]:
+    fields = {"region", "color", "tolerance", "min_percent"}
+    if tap:
+        fields.add("press")
+    if not isinstance(rule, dict) or set(rule) - fields:
+        raise ValueError("Invalid visual condition fields")
+    if tap:
+        key = rule.get("press")
+        if not isinstance(key, str) or not 1 <= len(key) <= 48 or key_identity(key) is None:
+            raise ValueError("press must be a single key name")
+    _rgb(rule.get("color"))
+    _integer("tolerance", rule.get("tolerance", 32), 0, 255)
+    _integer("min_percent", rule.get("min_percent", 10), 1, 100)
+    return _region(rule.get("region"))
+
+
+def _reaction_bounds(args: dict) -> list[int]:
+    if set(args) - {"monitor", "rules", "success", "progress_region", "progress_pixels", "max_actions",
+                    "timeout_ms", "stall_timeout_ms", "fps"}:
+        raise ValueError("Unknown react_to_screen arguments")
+    timeout = args.get("timeout_ms", 5000)
+    _integer("timeout_ms", timeout, 100, MAX_MS)
+    _integer("stall_timeout_ms", args.get("stall_timeout_ms", min(750, timeout // 2)), 50, timeout - 1)
+    _integer("fps", args.get("fps", 30), 1, MAX_FPS)
+    _integer("max_actions", args.get("max_actions"), 1, MAX_ACTIONS)
+    rules = args.get("rules")
+    if not isinstance(rules, list) or not 1 <= len(rules) <= MAX_RULES:
+        raise ValueError(f"Expected 1..{MAX_RULES} rules")
+    regions = [_condition(rule, tap=True) for rule in rules]
+    if "success" in args:
+        regions.append(_condition(args["success"], tap=False))
+    if "progress_region" in args or "progress_pixels" in args:
+        progress = _region(args.get("progress_region"))
+        _integer("progress_pixels", args.get("progress_pixels", 1), 1, progress[2] * progress[3])
+        regions.append(progress)
+    # All conditions must describe the same instant, even on a rapidly changing screen.
+    left = min(r[0] for r in regions)
+    top = min(r[1] for r in regions)
+    return _region([left, top, max(x + w for x, _, w, _ in regions) - left,
+                    max(y + h for _, y, _, h in regions) - top])
+
+
 def validate_screen(name: str, args: dict) -> list[int]:
     """Validate the entire plan before dispatch and return its capture bounds."""
     if not isinstance(args, dict):
         raise ValueError("Expected screen arguments")
     _integer("monitor", args.get("monitor"), 0, 65535)
+    if name == "react_to_screen":
+        return _reaction_bounds(args)
     region = _region(args.get("region"))
     if name == "inspect_region":
         if set(args) - {"monitor", "region", "color", "tolerance"}:
@@ -104,8 +150,20 @@ class ScreenJob(DesktopJob):
     def __init__(self, name: str, args: dict, clock=time.monotonic) -> None:
         self.region = validate_screen(name, args)
         self.args = args
-        super().__init__(name, args.get("duration_ms", 5000) / 1000, clock)
+        timeout = args.get("timeout_ms", args.get("duration_ms", 5000))
+        super().__init__(name, timeout / 1000, clock)
+        self.end = self.deadline
+        self.stall = args.get("stall_timeout_ms", min(750, timeout // 2)) / 1000
         self.report = {"frames_examined": 0}
+
+    def _request(self, send: Callable[[dict], dict], name: str, args: dict) -> dict:
+        result = self.call(name, args, send)
+        if result.get("cancelled"):
+            self.check()  # The bridge also rejects queued requests past their deadline.
+            raise InterruptedError
+        if not result.get("ok"):
+            raise RuntimeError(result.get("error", f"{name} failed"))
+        return result
 
     def _frames(self, send: Callable[[dict], dict]):
         x, y, w, h = self.region
@@ -113,11 +171,7 @@ class ScreenJob(DesktopJob):
         interval = 1 / self.args.get("fps", 30)
         while True:
             start = self.clock()
-            result = self.call("screenshot_monitor", crop, send)
-            if result.get("cancelled"):
-                raise InterruptedError
-            if not result.get("ok"):
-                raise RuntimeError(result.get("error", "Capture failed"))
+            result = self._request(send, "screenshot_monitor", crop)
             if (result.get("pixel_format") != "RGBA" or (result["width"], result["height"]) != (w, h)
                     or result["monitor"] != crop["monitor"] or (result["region"]["x"], result["region"]["y"]) != (x, y)):
                 raise RuntimeError("Unexpected frame format or region")
@@ -145,21 +199,90 @@ class ScreenJob(DesktopJob):
                            "to_mean": _mean_color(current, mask)})
             previous = current
 
+    def _crop(self, frame: np.ndarray, region: list[int]) -> np.ndarray:
+        x, y, w, h = region
+        left, top = x - self.region[0], y - self.region[1]
+        return frame[top:top+h, left:left+w]
+
+    def _coverage(self, frame: np.ndarray, rule: dict) -> float:
+        mask = _mask(self._crop(frame, rule["region"]), rule)
+        return 100 * cv2.countNonZero(mask) / mask.size
+
+    def _react(self, send: Callable[[dict], dict]) -> str:
+        rules = self.args["rules"]
+        success = self.args.get("success")
+        progress = self.args.get("progress_region")
+        if progress:
+            min_change = self.args.get("progress_pixels", max(1, progress[2] * progress[3] // 1000))
+        self.report.update(actions=0, keys=[], progress_changes=0)
+        self.deadline = self.started + self.stall
+        previous = baseline = None
+        for _, frame in self._frames(send):
+            self.check()
+            percentages = [self._coverage(frame, rule) for rule in rules]
+            self.report["rule_pct"] = [round(p, 3) for p in percentages]
+            if success:
+                coverage = self._coverage(frame, success)
+                self.report["success_pct"] = round(coverage, 3)
+                if coverage >= success.get("min_percent", 10):
+                    return "success"
+            matches = [i for i, p in enumerate(percentages) if p >= rules[i].get("min_percent", 10)]
+            at_limit = self.report["actions"] >= self.args["max_actions"]
+            if not at_limit and len(matches) > 1:
+                return "ambiguous"
+
+            # Consume one observation per tap. With a separate progress signal, even a
+            # different cue must wait for that signal, not just for a repaint of the cue.
+            if previous is not None:
+                if progress:
+                    changed = cv2.countNonZero(_changes(baseline, self._crop(frame, progress)))
+                    advanced = changed >= min_change
+                else:
+                    advanced = matches != [previous]
+                if advanced:
+                    self.check()
+                    self.report["progress_changes"] += 1
+                    previous = None
+                    self.deadline = min(self.end, self.clock() + self.stall)
+            if at_limit:
+                if not success:
+                    return "action_limit"
+                continue  # Allow a delayed success signal, but never send another tap.
+            if previous is not None or not matches:
+                continue
+            previous = matches[0]
+            if progress:
+                baseline = self._crop(frame, progress).copy()
+            key = rules[previous]["press"]
+            self._request(send, "press_keys", {"keys": [key]})
+            self.report["keys"].append(key)
+            self.report["actions"] += 1
+            self.check()
+            self.deadline = min(self.end, self.clock() + self.stall)
+
     def run_desktop(self, send: Callable[[dict], dict]) -> dict:
         try:
             if self.label == "inspect_region":
                 _, frame = next(self._frames(send))
                 self.report.update(_inspect(frame, self.args), ok=True)
+            elif self.label == "react_to_screen":
+                reason = self._react(send)
+                self.report.update(ok=reason != "ambiguous", stop_reason=reason)
             else:
                 self._watch(send)
         except InterruptedError:
-            self.report.update(ok=False, cancelled=True)
+            self.report.update(ok=False, cancelled=True, stop_reason="cancelled")
         except TimeoutError as exc:
-            if self.label == "watch_region" and self.report["frames_examined"]:
+            if self.label == "react_to_screen" and self.clock() >= self.deadline:
+                reason = "timeout" if self.deadline == self.end else "stalled"
+                if self.report["actions"] >= self.args["max_actions"]:
+                    reason = "action_limit"
+                self.report.update(ok=False, stop_reason=reason)
+            elif self.label == "watch_region" and self.report["frames_examined"] and self.clock() >= self.deadline:
                 self.report.update(ok=True, stop_reason="duration")
             else:
                 self.report.update(ok=False, error=str(exc))
         except Exception as exc:
-            self.report.update(ok=False, error=str(exc)[:512])
+            self.report.update(ok=False, stop_reason="error", error=str(exc)[:512])
         self.report["elapsed_ms"] = round((self.clock() - self.started) * 1000)
         return self.with_capture_cost(self.report)
