@@ -1028,6 +1028,7 @@ class QwenAgentTests(unittest.TestCase):
             ("press_keys", {"keys": ["Super", "Aacute"]}, {"keys": ["cmd", "Aacute"]}, {"keys": ["cmd", "aacute"]}),
             ("scroll", {"dy": 50}, {"dx": 0, "duration": 0.35}, {"duration": 0}),
             ("click", {"button": "left"}, {"_mouse_turn": 9, "count": 1, "duration": 0}, {"count": 2}),
+            ("draw_overlay", {"monitor": 0, "z_index": 1}, {}, {"elements": []}),
             ("screenshot_monitor", {"monitor": 0}, {"mode": "desktop"}, {"monitor": 1}),
             ("run_python", {"code": "pass"}, {"purpose": "Checking", "timeout": qwen_agent.DEFAULT_SECONDS},
              {"code": "print(2)"}),

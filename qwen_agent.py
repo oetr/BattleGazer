@@ -1012,7 +1012,7 @@ def _retry_signature(name: str, arguments: dict) -> int:
                 del request["keys"]
                 request["chord"] = list(dict.fromkeys(identities))
     elif name == "draw_overlay":
-        elements = request["elements"]
+        elements = request.get("elements")
         if isinstance(elements, list):
             request["elements"] = [overlay_element_with_defaults(item) if isinstance(item, dict) else item
                                    for item in elements]
