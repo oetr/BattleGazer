@@ -811,6 +811,7 @@ class QwenAgentTests(unittest.TestCase):
             for mode in (None, "observe", "control"):
                 enabled = profile is ToolProfile.DESKTOP and mode is not None
                 for script in ({"code": "print(2)"}, {"code": "pass", "timeout": False},
+                               {"code": "pass", "purpose": "  "},
                                {"code": "pass", "command": "resume_tools"}):
                     steps = [{"name": "desktop_state", "arguments": {}},
                              {"name": "run_python", "arguments": script}]
@@ -830,6 +831,29 @@ class QwenAgentTests(unittest.TestCase):
                     if expected and mode == "control":
                         expected.append("finish_mouse_turn")
                     self.assertEqual(dispatched, expected)
+
+    def test_python_activity_shows_purpose_not_code_or_output(self) -> None:
+        args = {"code": "print('source')", "purpose": "Verifying the selected route"}
+        plan = {"mode": "sequential", "calls": [{"name": "run_python", "arguments": args}]}
+        replies = iter([{"tool_calls": [{"id": "plan", "function": {"name": "run_tools",
+                         "arguments": json.dumps(plan)}}]}, {"content": "Done."}])
+        events, sent = [], []
+
+        def send(request):
+            sent.append(request)
+            return {"ok": True, "output": "private output"}
+
+        run_turn([], lambda *_: next(replies), lambda name, data: qwen_agent.call_desktop(name, data, send),
+                 python_mode="observe", on_conversation_event=events.append)
+        self.assertEqual(sent, [{"command": "run_python", "code": args["code"]}])
+        activity = [event for event in events if event.get("name") == "run_python"]
+        self.assertEqual([event["status"] for event in activity], ["proposed", "running", "completed"])
+        self.assertEqual(len({event["id"] for event in activity}), 1)
+        for event in activity:
+            self.assertIn(args["purpose"], event["description"])
+            self.assertIn("Python", event["description"])
+        self.assertNotIn("source", json.dumps(events))
+        self.assertNotIn("private output", json.dumps(events))
 
     def test_turn_metrics_count_dispatched_actions_and_only_failed_retries(self) -> None:
         metrics = qwen_agent.TurnMetrics()

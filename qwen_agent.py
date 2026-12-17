@@ -901,7 +901,7 @@ class TurnMetrics:
     def record(self, name: str, arguments: dict, result: dict, seconds: float) -> None:
         # A retry here means the same operation following an explicit tool failure,
         # not a judgment about whether the application made progress.
-        public = {key: value for key, value in arguments.items() if not key.startswith("_")}
+        public = {key: value for key, value in arguments.items() if not key.startswith("_") and key != "purpose"}
         signature = hash((name, json.dumps(public, sort_keys=True)))
         with self._lock:
             self.tool_calls += 1
@@ -1389,6 +1389,7 @@ MODEL_PROFILES = {
 }
 
 
+MAX_PURPOSE = 120
 PYTHON_STRATEGIES = {
     "observe": (
         "Observation-only Python cannot send input. Keep input in ordinary desktop actions; "
@@ -1410,7 +1411,8 @@ def select_profile(profile: ToolProfile, python_mode: str | None) -> ModelProfil
         "Use ordinary tools for stable interactions and visual judgment. Choose run_python for "
         "precise calculations, repetition, or information spread across frames. Use small crops, "
         "timestamped samples for timing and bg.frames for continuous observation. Return concise "
-        "measurements and remaining uncertainty. " + PYTHON_STRATEGIES[python_mode]
+        "measurements and remaining uncertainty. Give each script a brief user-facing purpose. "
+        + PYTHON_STRATEGIES[python_mode]
     )
     allowed = OBSERVATION_TOOLS | INPUT_TOOLS if python_mode == "control" else OBSERVATION_TOOLS
     input_help = (f"Hold at most {MAX_PYTHON_KEYS} keys at once; script exit releases all keys. "
@@ -1427,7 +1429,9 @@ def select_profile(profile: ToolProfile, python_mode: str | None) -> ModelProfil
         "The script shares the input lane; input, if enabled, is real. Stop terminates the script. "
         f"{input_help}"
         f"Finish before timeout ({DEFAULT_SECONDS}s default); print a concise result (output limit {MAX_OUTPUT} bytes)."
-    ), {"code": {"type": "string", "minLength": 1, "maxLength": MAX_SOURCE},
+    ), {"purpose": {"type": "string", "minLength": 1, "maxLength": MAX_PURPOSE,
+                    "description": "Short activity label, e.g. Measuring motion or Verifying the selection. No code."},
+        "code": {"type": "string", "minLength": 1, "maxLength": MAX_SOURCE},
         "timeout": {"type": "integer", "minimum": 1, "maximum": MAX_SECONDS}}, ["code"])
     actions = {**ACTION_FUNCTIONS, "run_python": python["function"]}
     return replace(base, prompt=base.prompt + "\n\n" + strategy, tools=desktop_tools(actions), actions=actions)
@@ -1442,8 +1446,12 @@ def batch_error(steps: list, actions: dict) -> str | None:
             return "Each action needs a known name and its required arguments"
         if step["name"] == "run_python":
             arguments = step["arguments"]
-            if set(arguments) - {"code", "timeout"}:
+            if set(arguments) - {"code", "timeout", "purpose"}:
                 return "Unknown run_python arguments"
+            if "purpose" in arguments:
+                purpose = arguments["purpose"]
+                if not isinstance(purpose, str) or not purpose.strip() or len(purpose) > MAX_PURPOSE:
+                    return f"purpose must be a non-empty label up to {MAX_PURPOSE} characters"
             try:
                 validate_script(arguments["code"], arguments.get("timeout", DEFAULT_SECONDS))
             except ValueError as exc:
@@ -2068,7 +2076,12 @@ def short_action(name: str, arguments: dict[str, object]) -> str:
     hold_suffix = f" for {duration}s" if duration else ""
 
     if name == "run_python":
-        return f"Python sandbox ({arguments.get('timeout', DEFAULT_SECONDS)}s limit)"
+        purpose = arguments.get("purpose")
+        label = " ".join(purpose.split()) if isinstance(purpose, str) else ""
+        limit = arguments.get("timeout", DEFAULT_SECONDS)
+        return f"Python · {label} ({limit}s limit)" if label else f"Python sandbox ({limit}s limit)"
+    if name == "thinking_about":
+        return str(arguments.get("message", ""))
     if name == "move_pointer":
         return f"move monitor {arguments.get('monitor')} {arguments.get('x')} {arguments.get('y')}"
     if name == "move_pointer_delta":

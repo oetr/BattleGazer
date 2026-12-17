@@ -702,6 +702,13 @@ class ConversationWindowTests(unittest.TestCase):
             "document.querySelector(`[data-id=\\\"${id}\\\"] svg`).innerHTML))",
             lambda value: isinstance(value, str) and len(set(json.loads(value))) == 3,
         )
+        label = "Python · Measuring <b>contrast</b>"
+        for status in ("running", "completed"):
+            window.publish({"type": "tool", "id": "analysis", "name": "run_python",
+                            "description": label, "status": status})
+            javascript("Array.from(document.querySelectorAll('[data-id=analysis]'), row => row.innerText).join('|')",
+                       lambda value: isinstance(value, str) and value.startswith(label)
+                       and value.endswith(status) and "|" not in value)
         for status, text in (("draft", "Open"), ("draft", "Open the"),
                              ("final", "Open the app"), ("sent", "Open the app")):
             window.publish({"type": "speech", "id": "speech-one", "status": status, "text": text})

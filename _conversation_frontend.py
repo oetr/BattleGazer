@@ -86,6 +86,11 @@ button { color: inherit; font: inherit; }
 .tool-row.completed { color: #9ca9b7; }
 .tool-row.failed { color: var(--error); background: #36272c; }
 .tool-row.cancelled { color: #717b87; opacity: .65; }
+.tool-row.activity { width: auto; max-width: 100%; height: auto; gap: 6px; padding: 3px 7px;
+  border: 1px solid var(--line); font-size: 11.5px; line-height: 1.35; animation: none; }
+.activity .purpose { overflow-wrap: anywhere; }
+.activity .state { flex: none; font-size: 10px; font-weight: 600; }
+.activity.running .tool-icon { animation: pulse 1.1s ease-in-out infinite; }
 .thinking-row { display: block; margin: 1px 0 8px; color: var(--muted); font-size: 11.5px; line-height: 1.35;
   overflow-wrap: anywhere; }
 .jump { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); padding: 9px 14px; border: 1px solid #41515a;
@@ -215,6 +220,7 @@ SCRIPT = r'''
   }
 
   const toolIconShapes = {
+    run_python: [["path", { d: "m7 6-5 6 5 6m10-12 5 6-5 6M14 4l-4 16" }]],
     screenshot_gaze: [["path", { d: "M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z" }],
       ["circle", { cx: "12", cy: "12", r: "3" }]],
     screenshot_pointer: [["path", { d: "M4 2 18 13l-6 1-3 7L4 2Z" }],
@@ -270,9 +276,21 @@ SCRIPT = r'''
       const icon = document.createElement("span");
       icon.className = "tool-icon";
       icon.appendChild(createToolIcon(name));
-      row.title = `${name} · ${status}`;
-      row.setAttribute("aria-label", `${name} · ${status}`);
       row.appendChild(icon);
+      if (name === "run_python") {
+        row.classList.add("activity");
+        const purpose = document.createElement("span");
+        purpose.className = "purpose";
+        setText(purpose, item.description || "Python");
+        const state = document.createElement("span");
+        state.className = "state";
+        setText(state, status);
+        row.append(purpose, state);
+        row.title = `${purpose.textContent} · ${status}`;
+      } else {
+        row.title = `${name} · ${status}`;
+      }
+      row.setAttribute("aria-label", row.title);
       return row;
     }
     const row = document.createElement("div");
