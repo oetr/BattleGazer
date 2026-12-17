@@ -4,6 +4,7 @@ import argparse
 import base64
 from contextlib import redirect_stdout
 from functools import partial
+from http.client import HTTPException
 import json
 import random
 from statistics import mean
@@ -158,6 +159,30 @@ class Panel:
             return {"ok": True}  # Delivery alone doesn't prove the route was committed.
 
 
+class BackendError(Exception):
+    """The trial could not obtain a usable model response."""
+
+
+def model_reply(ask, history, tools):
+    try:
+        reply = ask(history, tools)
+    except (HTTPException, OSError, RuntimeError, ValueError) as exc:
+        raise BackendError(str(exc)[:160] or type(exc).__name__) from exc
+
+    if not isinstance(reply, dict):
+        raise BackendError("Expected an assistant message")
+    calls = reply.get("tool_calls")
+    if calls is not None and not isinstance(calls, list):
+        raise BackendError("Expected a list of tool calls")
+    if not calls and not isinstance(reply.get("content"), str):
+        raise BackendError("Assistant message has neither text nor tool calls")
+    for call in calls or []:
+        function = call.get("function") if isinstance(call, dict) else None
+        if not isinstance(function, dict) or not isinstance(function.get("name"), str):
+            raise BackendError("Malformed tool call in assistant message")
+    return reply
+
+
 def trial(ask, scenario, condition, seed, mode=None, clock=time.monotonic):
     panel = Panel(scenario, seed, clock)
     goal, hint = {
@@ -189,7 +214,7 @@ def trial(ask, scenario, condition, seed, mode=None, clock=time.monotonic):
     def request(history, tools):
         nonlocal hints
         panel.present_frames()
-        response = ask(history, tools)
+        response = model_reply(ask, history, tools)
         if metrics.model_requests == 1 and condition in extra:
             pending.append({"id": condition, "text": extra[condition]})
             hints = int(condition == "hint")
@@ -214,8 +239,8 @@ def trial(ask, scenario, condition, seed, mode=None, clock=time.monotonic):
             )
         except agent.TurnBudgetExceeded:
             budget_exhausted = True
-        except (RuntimeError, OSError, ValueError, KeyError) as exc:
-            error = str(exc)[:160] or type(exc).__name__
+        except BackendError as exc:
+            error = str(exc)
     reached = panel.committed == panel.target
     verified = reached and panel.receipt_seen and answer == panel.receipt
     return {

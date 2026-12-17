@@ -1,4 +1,5 @@
 from contextlib import redirect_stderr, redirect_stdout
+from http.client import IncompleteRead
 from io import StringIO
 import json
 import unittest
@@ -61,6 +62,25 @@ class StrategyProbeTests(unittest.TestCase):
         self.assertEqual((mixed["unassisted_rate"], mixed["correction_retention_rate"]), (1, 1))
         self.assertEqual(mixed["hints_per_verified_task"], 0)
         self.assertEqual(mixed["solo_means"]["model_requests"], 2)
+
+    def test_probe_continues_after_truncated_or_malformed_chat_replies(self):
+        failures = [IncompleteRead(b"partial"), b'{"choices":[]}', b'{"choices":[{"message":null}]}',
+                    b'{"choices":[{"message":{"tool_calls":[null]}}]}']
+        valid = b'{"choices":[{"message":{"content":"Done"}}]}'
+        output, diagnostics = StringIO(), StringIO()
+        with patch("sys.argv", ["probe", "--model", "fake", "--label", "test", "--trials", "1"]), \
+                patch("probe_desktop_strategy.agent.model_requests.read", side_effect=[*failures] + [valid] * 20), \
+                redirect_stdout(output), redirect_stderr(diagnostics):
+            main()
+        rows = [json.loads(line) for line in output.getvalue().splitlines()]
+        for row in rows[:len(failures)]:
+            self.assertTrue(row["error"])
+            self.assertIsNone(row["verified"])
+            self.assertFalse(row["budget_exhausted"])
+        self.assertIsNone(rows[-1]["error"])
+        self.assertFalse(any(row["scenario"] == "route" and row["condition"] == "hint" for row in rows))
+        scores = json.loads(diagnostics.getvalue().splitlines()[-1])
+        self.assertEqual((scores["errors"], scores["trials"]), (len(failures), 2))
 
     def test_corrected_route_requires_receipt_not_just_successful_keypresses(self):
         layout = Panel("route", 1, lambda: 0)

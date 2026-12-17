@@ -549,9 +549,15 @@ def chat(messages: list[dict[str, object]], tools: list[dict[str, object]],
         server_url, data=json.dumps(request_body).encode(), headers=headers, method="POST"
     )
     payload = json.loads(model_requests.read(request, timeout=180))
+    choices = payload.get("choices") if isinstance(payload, dict) else None
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        raise ValueError("Chat response has no usable choice")
+    message = choices[0].get("message")
+    if not isinstance(message, dict):
+        raise ValueError("Chat choice has no assistant message")
     if on_usage is not None and isinstance(payload.get("usage"), dict):
         on_usage(payload["usage"])
-    return payload["choices"][0]["message"]
+    return message
 
 
 def codex_input(messages: list[dict[str, object]]) -> list[dict[str, object]]:
