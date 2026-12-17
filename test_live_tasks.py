@@ -1,0 +1,123 @@
+import os
+import time
+import unittest
+from pathlib import Path
+from threading import Event
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+from PySide6.QtCore import QPoint, QRect, Qt
+from PySide6.QtGui import QImage, QColor
+from PySide6.QtWidgets import QApplication
+
+from desktop_control import CANVAS_Z, ToolProfile
+from gaze_overlay import OverlayApplication, paint_annotation
+from task_layers import LayerTasks, canvas
+
+
+class LiveTests(unittest.TestCase):
+    def setUp(self):
+        self.app = QApplication.instance() or QApplication([])
+        desktop = self.desktop = object.__new__(OverlayApplication)
+        desktop.geometry = (-100, 0, 300, 100)
+        desktop.screen_geometries = [(-100, 0, 100, 100), (0, 0, 200, 100)]
+        desktop.application = Mock()
+        desktop.application.screens.return_value = [Mock(geometry=Mock(return_value=QRect(*rect)),
+            devicePixelRatio=Mock(return_value=1), refreshRate=Mock(return_value=120)) for rect in desktop.screen_geometries]
+        desktop.overlay = SimpleNamespace(winId=lambda: 99, task_layers={}, annotation_canvas=canvas(300, 100),
+                                          temporary_canvas=None, canvas_z=CANVAS_Z.copy(), update=Mock())
+        desktop.control_bridge = SimpleNamespace(profile=ToolProfile.DESKTOP, python_mode='observe',
+                                                 stopped=False, cancelled=Event())
+        self.manager = LayerTasks(desktop, paint_annotation)
+        self.backend = self.enterContext(patch('live_tasks.XCapture')).return_value
+        self.backend.grab.side_effect = self.grab
+        self.addCleanup(self.manager.close)
+        self.spec = dict(kind='live', monitor=1, sources=[dict(name='work', monitor=0)],
+                         views=[dict(source='work')], output=[20, 0, 100, 100], restore=True)
+
+    def grab(self, requests, excluded):
+        self.assertEqual(excluded, {99})
+        images = {}
+        for name, rect in requests.items():
+            image = QImage(rect.size(), QImage.Format.Format_RGB32)
+            image.fill(QColor('red'))
+            images[name] = image
+        return images
+
+    def wait(self, condition):
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline:
+            self.app.processEvents()
+            if condition():
+                return
+            for t in self.manager.tasks.values():
+                self.assertNotEqual(t.status, 'failed', t.error)
+            time.sleep(.002)
+        self.fail('Live task did not publish')
+
+    def test_share_capture_without_sharing_selected_layers_and_reload(self):
+        self.desktop.overlay.annotation_canvas.setPixelColor(2, 4, QColor('blue'))
+        one = self.manager.start(self.spec)
+        two = self.manager.start(dict(self.spec, sources=[dict(name='work', monitor=0, region=[2, 4, 1, 1],
+                                                              layers=['desktop', 'annotations'])], output=[0, 1, 1, 1]))
+        self.wait(lambda: one.asset and two.asset)
+        self.assertEqual(self.backend.grab.call_args.args[0], {0: QRect(-100, 0, 100, 100)})
+        self.assertEqual(one.asset.pixelColor(2, 4), QColor('red'))
+        self.assertEqual(two.asset.pixelColor(0, 0), QColor('blue'))
+        self.assertEqual(self.manager.layers[one.id].parts[0][1], QPoint(120, 0))
+        saved = self.manager.snapshot()[0]
+        self.manager.update(one.id, 1, {'action':'remove'})
+        self.manager.restore(saved)
+        self.wait(lambda: one.id in self.manager.layers)
+        self.assertEqual(self.manager.tasks[one.id].revision, 2)
+
+    def test_late_frame_after_edit_and_stop_is_discarded(self):
+        gate = Event()
+        self.addCleanup(gate.set)
+        def delayed(*args):
+            gate.wait(2)
+            return self.grab(*args)
+        self.backend.grab.side_effect = delayed
+        task = self.manager.start(self.spec)
+        self.wait(lambda: self.backend.grab.called)
+        info = self.manager.execute('task_update', dict(id=task.id, revision=1,
+                                    change=dict(action='configure', output=[5, 6, 40, 20])))
+        self.assertEqual(info['output'], [5, 6, 40, 20])
+        self.manager.suspend()
+        gate.set()
+        self.wait(lambda: self.manager.live.pending is None)
+        self.assertNotIn(task.id, self.manager.layers)
+        current = self.manager.update(task.id, 3, {'action':'resume'})
+        self.wait(lambda: current.asset)
+        self.assertEqual(current.asset.width(), 40)
+        paused = self.manager.update(task.id, 4, {'action':'pause'})
+        self.assertIsNotNone(paused.asset)
+        self.assertFalse(self.manager.live.streams)
+
+    @unittest.skipUnless(Path('/usr/bin/bwrap').exists(), 'requires Bubblewrap')
+    def test_processed_and_original_share_a_synchronized_capture_and_wake_agent(self):
+        def changing(*args):
+            frames = self.grab(*args)
+            frames[0].fill(QColor(self.backend.grab.call_count % 255, 0, 0))
+            return frames
+        self.backend.grab.side_effect = changing
+        task = self.manager.start(dict(self.spec, views=[dict(source='work', rect=[0,0,50,50])], delivery='immediate',
+            sync=True, code='''
+def on_frame(ctx):
+    ctx.canvas.draw_image(ctx.sources['work'].rgba(), rect=[50,0,50,50])
+    return 'processed'
+'''))
+        self.wait(lambda: task.last_event)
+        self.assertGreater(self.backend.grab.call_count, 1)
+        self.assertEqual(task.asset.pixelColor(5, 5), task.asset.pixelColor(55, 5))
+        self.assertEqual(self.manager.events.take(self.manager.clock())['events'][0]['event'], 'processed')
+
+    def test_invalid_layout_and_disabled_profile(self):
+        with self.assertRaises(ValueError):
+            self.manager.start(dict(self.spec, output=[150, 0, 100, 100]))
+        self.manager.profile = ToolProfile.COMPANION
+        with self.assertRaises(ValueError):
+            self.manager.start(self.spec)
+        with self.assertRaises(ValueError):
+            self.manager.execute('task_list', {'windows':True})

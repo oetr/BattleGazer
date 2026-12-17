@@ -2263,6 +2263,9 @@ class OverlayApplication:
             "height": pixmap.height(), "mode": mode,
         }
 
+    compose_capture = staticmethod(screenshot_image)
+    recolor_capture = staticmethod(clown_vision_image)
+
     def _capture_region(self, left: int, top: int, width: int, height: int) -> QPixmap:
         image = QPixmap(width, height)
         image.fill(Qt.GlobalColor.transparent)

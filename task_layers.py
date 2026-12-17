@@ -17,6 +17,8 @@ from PySide6.QtGui import QColor, QFont, QFontMetrics, QImage, QImageReader, QPa
 
 from desktop_control import CANVAS_Z, DRAWINGS
 from local_tasks import TaskManager, VISUAL
+from live_capture import list_windows
+from live_tasks import LiveEngine, validate_geometry
 from task_callbacks import TaskCallback
 
 
@@ -106,6 +108,7 @@ class LayerTasks(TaskManager):
         self.restore_errors = []
         self.pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="task-callback") if enabled else None
         self.inflight = {}
+        self.live = None
 
     def open_store(self, settings, layout):
         self.layout = layout
@@ -139,6 +142,8 @@ class LayerTasks(TaskManager):
         self.next_save = self.clock() + 10
 
     def close(self):
+        if self.live is not None:
+            self.live.close()
         for _, job, _, _, _ in self.inflight.values():
             job.cancelled.set()
         if self.pool:
@@ -167,6 +172,8 @@ class LayerTasks(TaskManager):
         result = super().execute(name, args)
         if name == "task_list":
             result["restore_errors"] = self.restore_errors
+            if args.get("windows"):
+                result["windows"] = list_windows()
             result["canvas_z"] = dict(getattr(self.desktop.overlay, "canvas_z", CANVAS_Z))
             result["pictures"] = sorted(p.name for p in PICTURES.glob("*.png")
                                         if not p.is_symlink() and p.is_file())[:100]
@@ -177,6 +184,10 @@ class LayerTasks(TaskManager):
         spec = task.spec
         if spec.get("monitor", 0) >= len(self.screens):
             raise ValueError("Unknown monitor")
+        if task.kind == "live":
+            validate_geometry(spec, self.screens)
+            task.next_tick = math.inf
+            return
         if "region" in spec:
             x, y, w, h = spec["region"]
             monitor = self.screens[spec["monitor"]]
@@ -206,7 +217,8 @@ class LayerTasks(TaskManager):
         self.check_budget(task, task.asset)
 
     def check_budget(self, task, image):
-        others = sum(t.asset.sizeInBytes() for t in self.tasks.values() if t.id != task.id and t.asset is not None)
+        others = sum(t.asset.sizeInBytes() for t in self.tasks.values()
+                     if t.id != task.id and t.asset is not None and t.kind != "live")
         if image is not None and others + image.sizeInBytes() > 128 * 1024**2:
             raise ValueError("Task image budget exhausted")
 
@@ -231,6 +243,9 @@ class LayerTasks(TaskManager):
         spec, image = task.spec, task.asset
         anchor = spec.get("anchor", "top_left")
         screen = self.screens[spec.get("monitor", 0)]
+        if task.kind == "live":
+            point = screen.topLeft() + QPoint(*spec.get("output", [0, 0])[:2])
+            return [(image, point - self.origin, screen.translated(-self.origin))]
         if anchor == "pointer":
             if self.pointer is None:
                 return []
@@ -282,6 +297,10 @@ class LayerTasks(TaskManager):
         if old is not None and old.id in self.inflight:
             self.inflight[old.id][1].cancelled.set()
         super().changed(old, new)
+        if (new or old).kind == "live":
+            if self.live is None:
+                self.live = LiveEngine(self)
+            self.live.changed(old, new)
         if new is not None:
             self.refresh(new)
         else:

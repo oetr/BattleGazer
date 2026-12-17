@@ -1,0 +1,306 @@
+"""Demand-driven live capture and composition. Only the GUI thread publishes task layers."""
+
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+import math
+import time
+
+from PySide6.QtCore import QObject, QRect, Qt, QTimer, Signal, Slot
+from PySide6.QtGui import QImage
+
+from desktop_control import capture_options
+from live_canvas import compose
+from live_capture import XCapture
+from live_spec import check_size, MAX_PIXELS
+from live_worker import LiveWorker
+
+
+def _bounds(spec, screens):
+    if 'output' in spec:
+        return tuple(spec['output'][2:])
+    screen = screens[spec['monitor']]
+    return screen.width(), screen.height()
+
+
+def _region(src, screens):
+    index = src['monitor']
+    if index >= len(screens):
+        raise ValueError('Unknown live monitor')
+    screen = screens[index]
+    if 'region' not in src:
+        return screen
+    region = QRect(*src['region']).translated(screen.topLeft())
+    if not screen.contains(region):
+        raise ValueError('Live region outside its monitor')
+    return region
+
+
+def validate_geometry(spec, screens):
+    _region(dict(monitor=spec['monitor'], **({'region': spec['output']} if 'output' in spec else {})), screens)
+    check_size(*_bounds(spec, screens))
+    for src in spec['sources']:
+        if 'monitor' in src:
+            region = _region(src, screens)
+            check_size(region.width(), region.height())
+
+
+def _snapshot(image):
+    return QImage(image) if image is not None else None
+
+
+@dataclass
+class Scene:
+    annotations: QImage | None
+    temporary: QImage | None
+    layers: dict
+    order: dict
+    clown: bool
+    excluded: set
+
+
+class Stream:
+    def __init__(self, task, screens):
+        self.task = task
+        self.size = _bounds(task.spec, screens)
+        self.worker = LiveWorker(task.spec['code']) if 'code' in task.spec else None
+        self.pending = None
+        self.sync_frames = None
+        self.drawings = []
+        self.due = 0
+        self.started = None
+        self.count = self.skipped = self.callbacks = 0
+
+    def render(self, frames, paint, elapsed, captured_at, gpu):
+        spec = self.task.spec
+        event = None
+        display = frames
+        if self.worker:
+            if self.pending and self.pending.done():
+                self.drawings, event = self.pending.result()
+                self.pending = None
+                self.callbacks += 1
+                if self.sync_frames is not None:
+                    display = self.sync_frames
+            if self.pending is None:
+                self.pending = self.worker.submit(frames, self.size, elapsed, captured_at)
+                if spec.get('sync'):
+                    self.sync_frames = frames
+            if spec.get('sync') and display is frames:
+                return None, None
+        views = spec.get('views', []) + self.drawings
+        if not views and not self.callbacks:
+            return None, None
+        return compose(self.size, display, views, paint, gpu), event
+
+
+class FrameBatch:
+    """One read per window or union of requested regions per monitor, before layer selection."""
+    def __init__(self, streams, screens, scene):
+        self.streams = streams
+        self.screens = screens
+        self.scene = scene
+        self.requests = {}
+        self.images = {}
+        self.cache = {}
+        for stream, _ in streams:
+            for src in stream.task.spec['sources']:
+                if 'window' in src:
+                    self.requests[src['window'], src['pid']] = None
+                elif 'desktop' in capture_options(src)[0]:
+                    monitor = src['monitor']
+                    region = _region(src, screens)
+                    self.requests[monitor] = self.requests.get(monitor, QRect()).united(region)
+
+    def source(self, src, desktop):
+        layers, color = capture_options(src, 'original')
+        scene = self.scene
+        clown = color == 'clown' or color == 'inherit' and scene.clown
+        window = 'window' in src
+        key = (src['window'], src['pid']) if window else src['monitor']
+        cache_key = key, tuple(src.get('region', ())), layers, clown
+        if cache_key in self.cache:
+            return self.cache[cache_key]
+        image = None
+        if 'desktop' in layers:
+            image = self.images[key]
+            if isinstance(image, Exception):
+                raise image
+            if window:
+                crop = QRect(*src['region']) if 'region' in src else image.rect()
+            else:
+                crop = _region(src, self.screens).translated(-self.requests[key].topLeft())
+            if not image.rect().contains(crop):
+                raise ValueError('Live source crop no longer fits')
+            if image.rect() != crop:
+                image = image.copy(crop)
+        if layers != {'desktop'}:
+            for layer in layers:
+                if layer.startswith('task:') and layer[5:] not in scene.layers:
+                    raise ValueError('Expected a non-live drawing task; live feedback is disabled')
+            rect = _region(src, self.screens).getRect()
+            image = desktop.compose_capture(layers, image, scene.annotations, rect, desktop.geometry,
+                                            scene.temporary, scene.layers, scene.order)
+        if clown:
+            image = desktop.recolor_capture(image)
+        self.cache[cache_key] = image
+        return image
+
+
+class LiveEngine(QObject):
+    ready = Signal()
+
+    def __init__(self, manager):
+        super().__init__()
+        self.manager = manager
+        self.desktop = manager.desktop
+        self.streams = {}
+        self.pool = ThreadPoolExecutor(1, thread_name_prefix='live-capture')
+        self.capture = self.gpu = None
+        self.pending = None
+        self.closed = False
+        self.timer = QTimer(self)
+        self.timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self.timer.setSingleShot(True)
+        self.timer.timeout.connect(self.advance)
+        self.ready.connect(self.collect, Qt.ConnectionType.QueuedConnection)
+
+    def changed(self, old, new):
+        if self.closed:
+            return
+        previous = self.streams.pop((old or new).id, None)
+        if previous and previous.worker:
+            previous.worker.close()
+        if new and new.visible and new.status == 'running':
+            self.streams[new.id] = Stream(new, self.manager.screens)
+        if not self.streams:
+            self.timer.stop()
+            self.pool.submit(self._release)
+        elif self.pending is None:
+            self.timer.start(0)
+
+    def _release(self):
+        if self.capture is not None:
+            self.capture.close()
+            self.capture = None
+
+    def close(self):
+        self.closed = True
+        self.timer.stop()
+        for stream in self.streams.values():
+            if stream.worker:
+                stream.worker.close(wait=True)
+        self.streams.clear()
+        self.pool.submit(self._release)
+        self.pool.shutdown(wait=True)
+
+    def _scene(self, streams):
+        overlay = self.desktop.overlay
+        # All live layers are excluded, including indirect cycles through other monitors.
+        layers = {k: self.manager.layers.get(k) for k, t in self.manager.tasks.items()
+                  if t.kind != 'live' and not t.detector}
+        layers = {k: v for k, v in layers.items() if v is not None}
+        inherit = any(src.get('color_mode') == 'inherit' for stream, _ in streams
+                      for src in stream.task.spec['sources'])
+        return Scene(_snapshot(overlay.annotation_canvas), _snapshot(overlay.temporary_canvas), layers,
+                     overlay.canvas_z.copy(), inherit and self.desktop.conversation_window.clown_vision_enabled(),
+                     {int(overlay.winId())})
+
+    def _produce(self, batch):
+        if batch.requests:
+            if self.capture is None:
+                self.capture = XCapture()
+            batch.images = self.capture.grab(batch.requests, batch.scene.excluded)
+        captured_at = time.monotonic()
+        results = []
+        for stream, elapsed in batch.streams:
+            try:
+                frames = {s['name']: batch.source(s, self.desktop) for s in stream.task.spec['sources']}
+                result = stream.render(frames, self.manager.paint, elapsed, captured_at, self.gpu)
+            except Exception as exc:
+                result = exc
+            results.append((stream, result))
+        return results
+
+    def _schedule(self):
+        if self.streams and not self.closed:
+            delay = min(s.due for s in self.streams.values()) - self.manager.clock()
+            self.timer.start(max(0, math.ceil(1000 * delay)))
+
+    def _failed(self, stream, exc):
+        task = stream.task
+        self.manager.fail(task, exc)
+        task.asset = None
+        self.manager.refresh(task)
+        self.changed(task, None)
+
+    def _layout(self):
+        screens = self.desktop.application.screens()
+        if ([s.geometry() for s in screens] != self.manager.screens or
+                any(s.devicePixelRatio() != 1 for s in screens)):
+            raise RuntimeError('Live capture requires unchanged monitor layout and 1:1 Qt scaling')
+        return screens
+
+    @Slot()
+    def advance(self):
+        bridge = self.desktop.control_bridge
+        if self.closed or self.pending is not None or bridge.stopped or bridge.cancelled.is_set():
+            return
+        now = self.manager.clock()
+        due = [(s, round(s.task.seconds(now)*1000)) for s in self.streams.values() if s.due <= now]
+        if not due:
+            self._schedule()
+            return
+        try:
+            screens = self._layout()
+            for stream, _ in due:
+                spec = stream.task.spec
+                rate = spec.get('fps', 'auto')
+                if rate == 'auto':
+                    rate = min(360, max(1, screens[spec['monitor']].refreshRate() or 60))
+                if stream.started is None:
+                    stream.started = stream.due = now
+                skipped = int((now - stream.due) * rate)
+                stream.skipped += skipped
+                stream.due += (skipped + 1) / rate
+            batch = FrameBatch(due, self.manager.screens, self._scene(due))
+            future = self.pool.submit(self._produce, batch)
+            self.pending = future, due, bridge.cancelled, now
+            future.add_done_callback(lambda _: self.ready.emit())
+        except Exception as exc:
+            for stream, _ in due:
+                self._failed(stream, exc)
+            self._schedule()
+
+    @Slot()
+    def collect(self):
+        if self.closed or self.pending is None:
+            return
+        future, due, token, start = self.pending
+        self.pending = None
+        try:
+            self._layout()
+            results = future.result()
+        except Exception as exc:
+            results = [(s, exc) for s, _ in due]
+        now = self.manager.clock()
+        for stream, result in results:
+            task = stream.task
+            if token.is_set() or self.streams.get(task.id) is not stream:
+                continue
+            if isinstance(result, Exception):
+                self._failed(stream, result)
+                continue
+            image, event = result
+            if image is None:
+                continue
+            stream.count += 1
+            elapsed = max(0.001, now - stream.started)
+            task.metrics = dict(frames=stream.count, fps=round((stream.count - 1)/elapsed, 1),
+                                skipped=stream.skipped, render_ms=round((now - start)*1000, 1),
+                                callbacks=stream.callbacks)
+            task.asset = image
+            task.updated = self.manager.wall()
+            self.manager.refresh(task)
+            if event:
+                self.manager.emit(task, event)
+        self._schedule()

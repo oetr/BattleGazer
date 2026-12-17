@@ -11,12 +11,14 @@ import uuid
 
 from desktop_control import CAPTURE_FIELDS, TASK_Z, ToolProfile, capture_options, validate_z_index
 from screen_tools import TaskDetector, WATCHERS, validate_watcher
+from live_spec import validate_live
 from python_sandbox import validate_script
 from task_callbacks import HOOKS, validate_state
 
 
 VISUAL = ("clock", "countdown", "stopwatch", "drawing", "picture")
 PLACEMENT = {"monitor", "anchor", "offset", "z_index"}
+LIVE_CHANGE = {"monitor", "output", "sources", "views", "code", "sync", "fps", "z_index"}
 ANCHORS = ("top_left", "top_right", "bottom_left", "bottom_right", "center", "pointer")
 DELIVERY = ("local", "immediate", "batched")
 MAX_TASKS = 16
@@ -39,7 +41,7 @@ def validate_spec(spec, profile, python_enabled=False):
         raise ValueError("Tasks require an enabled profile and a spec object")
     kind = spec.get("kind")
     custom = kind == "custom_python" and python_enabled
-    if kind not in VISUAL and not (profile is ToolProfile.DESKTOP and (kind in (*WATCHERS, "pointer_trail") or custom)):
+    if kind not in VISUAL and not (profile is ToolProfile.DESKTOP and (kind in (*WATCHERS, "pointer_trail", "live") or custom)):
         raise ValueError("Unknown or disabled task kind")
     allowed = {"name", "kind", "delivery", "restore"}
     if kind in WATCHERS:
@@ -47,6 +49,8 @@ def validate_spec(spec, profile, python_enabled=False):
     else:
         allowed.add("z_index")
         validate_z_index(spec.get("z_index", TASK_Z))
+    if kind == "live":
+        allowed.update(validate_live(spec, python_enabled))
     if custom:
         allowed.update(("monitor", "code", "hook", "fps"))
         validate_script(spec.get("code"), 1)
@@ -103,7 +107,8 @@ def validate_spec(spec, profile, python_enabled=False):
 def validate_command(name, args, profile, python_enabled=False):
     if not isinstance(args, dict) or not profile.allows_action(name):
         raise ValueError("Invalid or disabled task command")
-    if name == "task_list" and not args:
+    if name == "task_list" and (not args or (profile is ToolProfile.DESKTOP and set(args) == {"windows"}
+                                             and type(args["windows"]) is bool)):
         return
     if name == "task_start" and set(args) in ({"spec"}, {"spec", "key"}):
         if "key" in args:
@@ -115,6 +120,9 @@ def validate_command(name, args, profile, python_enabled=False):
         integer(args["revision"], "revision", 1, 2**53)
         change = args["change"]
         if isinstance(change, dict):
+            if (profile is ToolProfile.DESKTOP and change.get("action") == "configure"
+                    and set(change) - {"action"} and set(change) <= LIVE_CHANGE | {"action"}):
+                return
             if set(change) == {"restore"} and type(change["restore"]) is bool:
                 return
             if len(change) == 1 and change.get("action") in ("hide", "show", "pause", "resume", "remove"):
@@ -143,6 +151,7 @@ class Task:
     state: dict = field(default_factory=dict)
     next_tick: float = 0
     asset: object = None
+    metrics: dict = field(default_factory=dict)
     detector: TaskDetector | None = None
     source_sequence: int = 0
     target: tuple | None = None
@@ -167,6 +176,10 @@ class Task:
     def describe(self, now):
         spec = self.spec
         permissions = ["crop"] if self.detector else ["draw"]
+        if self.kind == "live":
+            permissions.append("capture")
+            if "code" in spec:
+                permissions.append("sandbox")
         if self.kind == "pointer_trail" or spec.get("anchor") == "pointer":
             permissions.append("pointer")
         delivery = spec.get("delivery", "local")
@@ -178,6 +191,9 @@ class Task:
         info.update({k: spec[k] for k in PLACEMENT if k in spec})
         if not self.detector:
             info["z_index"] = self.z_index
+        if self.kind == "live":
+            info.update(sources=spec["sources"], views=spec.get("views", []), output=spec.get("output"),
+                        fps=spec.get("fps", "auto"), sync=spec.get("sync", False), metrics=self.metrics.copy())
         if "region" in spec:
             layers, color = self.capture
             info.update(region=spec["region"], layers=sorted(layers), color_mode=color)
@@ -250,6 +266,8 @@ class TaskManager:
         validate_spec(task.spec, self.profile, self.python_enabled)
         if "press" in task.spec and any("press" in t.spec and t.id != task.id for t in self.tasks.values()):
             raise ValueError("Only one watcher may request input at a time")
+        if task.kind == "live" and sum(t.kind == "live" and t.id != task.id for t in self.tasks.values()) >= 4:
+            raise ValueError("Live task limit reached; combine views on one canvas")
         if task.kind == "custom_python":
             if sum(t.kind == task.kind and t.id != task.id for t in self.tasks.values()) >= 4:
                 raise ValueError("Custom task limit reached")
@@ -304,6 +322,12 @@ class TaskManager:
                        target=None, approved_at=None, probe_at=0)
         if set(change) == {"restore"} and type(change["restore"]) is bool:
             task.spec = {**old.spec, **change}
+        elif (old.kind == "live" and action in ("configure", "move")
+              and set(change) - {"action"} and set(change) <= LIVE_CHANGE | {"action"}):
+            task.spec = {**old.spec, **{k: v for k, v in change.items() if k != "action"}}
+            if set(change) - {"action", "z_index"}:
+                task.asset, task.metrics = None, {}
+            self.prepare(task)
         elif action == "move" and not old.detector and set(change) - {"action"} == {"z_index"}:
             validate_z_index(change["z_index"])
             task.spec = {**old.spec, "z_index": change["z_index"]}
