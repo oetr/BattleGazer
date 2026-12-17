@@ -1519,6 +1519,34 @@ class QwenAgentTests(unittest.TestCase):
                 ))
                 self.assertEqual(messages, original)
 
+    def test_listen_corrections_stay_intact_during_and_after_the_task(self) -> None:
+        voice = FakeVoice()
+        for text in ("First thought", "Correction: do not click Apply", "Look at the left", "Keep waiting"):
+            voice.add(text)
+        speech = {"status": "speech", "utterances": qwen_agent.speech_utterances(voice.events)}
+        pair = [
+            {"role": "assistant", "tool_calls": [{"id": "heard", "function": {
+                "name": "listen", "arguments": '{"silence_timeout_ms":800}'}}]},
+            {"role": "tool", "name": "listen", "tool_call_id": "heard", "content": json.dumps(speech)},
+        ]
+        messages = self._large_history() + pair + [{"role": "user", "content": "Check the preview."}]
+        payloads = []
+
+        def summarize(prompt, tools):
+            payloads.append(json.loads(prompt[-1]["content"]))
+            return {"content": json.dumps(dict(durable_additions=[], durable_updates=[],
+                    durable_removals=[], working_summary="Reviewed the preview."))}
+
+        self.assertTrue(compact_history(messages, summarize, self._context_size, 1, keep_recent=1))
+        self.assertEqual(messages[-3:-1], pair)
+        self.assertIn(pair[1], payloads[-1]["recent_user_context"])
+        messages.extend([{"role": "assistant", "content": "Completed. " + "details " * 400},
+                         {"role": "user", "content": "Start a new task."}])
+        self.assertTrue(compact_history(messages, summarize, self._context_size, 1, keep_recent=1))
+        self.assertIn(pair[1], payloads[-1]["older_messages"])
+        for message in pair:
+            self.assertNotIn(message, messages)
+
     def test_compaction_prioritizes_each_python_result_over_source_and_logs(self) -> None:
         source = "# unnecessary source\n" * 500
         calls = [{"name": "run_python", "arguments": {"code": source}}] * 2
