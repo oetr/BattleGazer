@@ -28,6 +28,8 @@ POINTER_TOOLS = {"move_pointer", "move_pointer_delta", "move_mouse_relative", "c
                  "click_in_screenshot", "mouse_down", "mouse_up"}
 INPUT_TOOLS = POINTER_TOOLS | {"scroll", "press_keys", "type_text"}
 CAPTURE_TOOLS = {"screenshot_gaze", "screenshot_pointer", "screenshot_monitor"}
+SCREEN_TOOLS = {"inspect_region", "watch_region", "react_to_screen"}
+JOB_TOOLS = SCREEN_TOOLS | {"run_python"}
 MAX_SCREENSHOT_CAPTURES = 10
 KEY_ALIASES = {"control": "ctrl", "super": "cmd", "escape": "esc",
                "alt_l": "alt", "cmd_l": "cmd", "ctrl_l": "ctrl", "shift_l": "shift"}
@@ -159,6 +161,8 @@ def dispatch_action(name: str, arguments: dict, send: Callable[[dict], dict], ca
 
 def action_request(name: str, arguments: dict) -> dict | None:
     """Select command fields and defaults before resolving any screenshot coordinates."""
+    if name in SCREEN_TOOLS:
+        return {"command": name, "arguments": {k: v for k, v in arguments.items() if k != "_mouse_turn"}}
     if name == "run_python":
         return {"command": name, **{k: arguments[k] for k in ("code", "timeout") if k in arguments}}
     if name == "click_in_screenshot":

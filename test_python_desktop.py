@@ -79,6 +79,68 @@ class PythonDesktopTests(unittest.TestCase):
         self.bridge.controller = DesktopController(desktop)
         return desktop
 
+    def test_native_inspection_uses_raw_socket_capture_without_python(self):
+        from desktop_control import dispatch_action
+
+        self.bridge.python_mode = None
+        desktop = self.frame_desktop()
+        args = dict(monitor=0, region=[2, 4, 3, 5], color="red")
+        result = self.socket_turn(lambda agent: dispatch_action("inspect_region", args, agent.send, {}))
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["largest"], [dict(bounds=[2, 4, 3, 5], center=[3, 6], pixels=15)])
+        self.assertEqual(result["screenshot_pixels"], 15)
+        desktop._capture_region.assert_called_once_with(-638, 204, 3, 5)
+        desktop.key_hold.stop.assert_not_called()
+        for profile in (ToolProfile.COMPANION, ToolProfile.CHAT):
+            self.bridge = DesktopControlBridge(DesktopController(desktop), profile)
+            self.assertFalse(self.request("inspect_region", arguments=args)["response"]["ok"])
+        self.assertEqual(desktop._capture_region.call_count, 1)
+
+    def test_native_job_stop_rejects_pending_tap_even_after_resume(self):
+        desktop = self.frame_desktop()
+        desktop.press_keys = Mock(return_value={})
+        pending = Event()
+
+        def posted(child):
+            if child["request"]["command"] == "keys":
+                pending.set()
+
+        self.bridge.request.connect(posted, Qt.ConnectionType.DirectConnection)
+        args = dict(monitor=0, rules=[dict(region=[0, 0, 3, 2], color="red", press="k")], max_actions=1)
+        run = self.request("react_to_screen", arguments=args)
+        self.assertFalse(self.request("keys", keys=["x"])["response"]["ok"])
+        self.assertFalse(self.script("print(1)")["response"]["ok"])
+        self.wait(lambda: desktop._capture_region.called)
+        self.assertTrue(pending.wait(1))
+        self.request("stop_all_tools")
+        self.request("resume_tools")
+        result = self.result(run)
+        self.assertEqual((result["stop_reason"], result["actions"], result["screenshot_pixels"]),
+                         ("cancelled", 0, 6))
+        desktop.press_keys.assert_not_called()
+
+    def test_takeover_stops_reaction_and_rejects_late_work_from_the_turn(self):
+        desktop = self.frame_desktop()
+        desktop.press_keys = Mock(return_value={})
+        self.bridge.python_mode = None
+        turn = time.monotonic_ns()
+        args = dict(monitor=0, rules=[dict(region=[0, 0, 3, 2], color="red", press="k")], max_actions=5)
+        run = self.request("react_to_screen", mouse_turn=turn, arguments=args)
+        self.wait(lambda: desktop.press_keys.called)
+        self.bridge.interrupt_drag()
+        self.assertTrue(self.result(run)["cancelled"])
+        self.assertEqual(run["response"]["actions"], 1)
+        self.assertTrue(self.request("react_to_screen", mouse_turn=turn, arguments=args)["response"]["cancelled"])
+        desktop.press_keys.assert_called_once_with(["k"], 0, "press", sandbox=True)
+
+    def test_native_jobs_check_generation_and_arguments_on_the_bridge(self):
+        args = dict(monitor=0, region=[2, 4, 3, 5], duration_ms=500)
+        for generation in (None, "old"):
+            self.assertFalse(self.request("watch_region", generation=generation, arguments=args)["response"]["ok"])
+        result = self.request("watch_region", arguments=dict(args, command="keys"))["response"]
+        self.assertFalse(result["ok"])
+        self.desktop.capture_monitor.assert_not_called()
+
     def test_scripts_cannot_obscure_stop_or_pull_the_pointer_off_it(self):
         from PySide6.QtCore import QPoint
         desktop = self.frame_desktop()
@@ -386,7 +448,8 @@ bg.call('press_keys', keys=['i'])
     def test_broker_gates_tools_and_uses_existing_typing_path(self):
         result = self.result(self.script("""
 for name in ['click', 'mouse_down', 'mouse_up', 'finish_mouse_turn', 'resume_tools',
-             'run_python', 'take_typed_messages', 'type_text', 'press_keys']:
+             'run_python', 'take_typed_messages', 'type_text', 'press_keys',
+             'watch_region', 'inspect_region', 'react_to_screen']:
     try:
         bg.call(name, text='blocked')
     except RuntimeError:

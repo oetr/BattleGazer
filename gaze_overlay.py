@@ -32,9 +32,11 @@ from pathlib import Path
 import tempfile
 from typing import Sequence
 
-from desktop_control import CAPTURE_TOOLS, ToolProfile, key_identity, overlay_element_with_defaults
+from desktop_control import (CAPTURE_TOOLS, JOB_TOOLS, DesktopJob, ToolProfile, key_identity,
+                             overlay_element_with_defaults)
 from mouse_buttons import MouseHolds, button_number, check_released
 from python_sandbox import DEFAULT_SECONDS, MAX_PYTHON_KEYS, SandboxJob
+from screen_tools import ScreenJob
 from smooth_scroll import MouseOutput
 
 import numpy as np
@@ -440,7 +442,7 @@ def check_clickable(button: str) -> None:
 
 class DesktopControlBridge(QObject):
     request = Signal(object)
-    python_done = Signal(object, object)
+    job_done = Signal(object, object)
 
     def __init__(self, controller: DesktopController, profile: ToolProfile = ToolProfile.DESKTOP,
                  python_mode: str | None = None) -> None:
@@ -448,9 +450,9 @@ class DesktopControlBridge(QObject):
         self.controller = controller
         self.profile = profile
         self.python_mode = python_mode if profile is ToolProfile.DESKTOP else None
-        self.python_job: SandboxJob | None = None
-        self.python_envelope: dict | None = None
-        self.python_done.connect(self.finish_python, Qt.ConnectionType.QueuedConnection)
+        self.active_job: DesktopJob | None = None
+        self.job_envelope: dict | None = None
+        self.job_done.connect(self.finish_job, Qt.ConnectionType.QueuedConnection)
         self.lock = Lock()
         self.stopped = False
         self.generation = uuid.uuid4().hex
@@ -471,8 +473,8 @@ class DesktopControlBridge(QObject):
     def stop_tools(self) -> bool:
         self.cancelled.set()
         released = self.buttons.stop()
-        if self.python_job is not None:
-            self.finish_python(self.python_job, {"ok": False, "cancelled": True})
+        if self.active_job is not None:
+            self.finish_job(self.active_job, {"ok": False, "cancelled": True})
         self.stop_inputs()
         return released
 
@@ -482,8 +484,8 @@ class DesktopControlBridge(QObject):
         self.mouse_cutoff = time.monotonic_ns()
         cancelled = {"ok": False, "cancelled": True, "error": "Mouse hold interrupted"}
         self.finish_motion(cancelled)
-        if self.python_mode == "control" and self.python_job is not None:
-            self.finish_python(self.python_job, cancelled)
+        if self.active_job is not None and self.input_job(self.job_envelope["request"]["command"]):
+            self.finish_job(self.active_job, cancelled)
             self.stop_inputs()
 
     def stop_inputs(self) -> None:
@@ -493,14 +495,24 @@ class DesktopControlBridge(QObject):
         self.controller.desktop.key_hold.stop()
         self.controller.desktop.mouse_hold.stop()
 
-    def start_python(self, envelope: dict) -> None:
+    def input_job(self, command: str) -> bool:
+        return command == "react_to_screen" or command == "run_python" and self.python_mode == "control"
+
+    def start_job(self, envelope: dict) -> None:
         request = envelope["request"]
-        if self.python_mode not in ("observe", "control") or request.get("generation") != self.generation:
-            raise ValueError("Python sandbox is not enabled for this agent")
-        if self.python_job is not None or self.typing is not None or self.motion is not None:
-            raise RuntimeError("Another Python or input action is active")
-        job = SandboxJob(request.get("code"), request.get("timeout", DEFAULT_SECONDS))
-        if self.python_mode == "control":
+        name = request["command"]
+        if request.get("generation") != self.generation:
+            raise ValueError("Desktop jobs require the current agent generation")
+        if self.active_job is not None or self.typing is not None or self.motion is not None:
+            raise RuntimeError("Another desktop job or input action is active")
+        if name == "run_python":
+            if self.python_mode not in ("observe", "control"):
+                raise ValueError("Python sandbox is not enabled for this agent")
+            job = SandboxJob(request.get("code"), request.get("timeout", DEFAULT_SECONDS))
+        else:
+            job = ScreenJob(name, request.get("arguments"))
+        allow_input = self.input_job(name)
+        if allow_input:
             self.controller.desktop.key_hold.stop()
 
         def send(command: dict) -> dict:
@@ -516,32 +528,37 @@ class DesktopControlBridge(QObject):
             return child["response"]
 
         def run() -> None:
-            result = job.run_desktop(send, self.python_mode == "control")
+            result = job.run_desktop(send, allow_input) if isinstance(job, SandboxJob) else job.run_desktop(send)
             if not job.cancelled.is_set():
                 job.cancelled.set()  # Expire any queued call before notifying the GUI.
-                self.python_done.emit(job, result)
+                self.job_done.emit(job, result)
 
-        self.python_job, self.python_envelope = job, envelope
+        self.active_job, self.job_envelope = job, envelope
         try:
-            Thread(target=run, name="python-supervisor", daemon=False).start()
+            Thread(target=run, name=name, daemon=False).start()
         except RuntimeError:
-            self.python_job = self.python_envelope = None
+            self.active_job = self.job_envelope = None
             raise
 
     @Slot(object, object)
-    def finish_python(self, job: SandboxJob, result: dict) -> None:
-        if job is not self.python_job:
+    def finish_job(self, job: DesktopJob, result: dict) -> None:
+        if job is not self.active_job:
             return
         job.cancelled.set()
-        envelope = self.python_envelope
-        self.python_job = self.python_envelope = None
-        if self.python_mode == "control" and not result.get("cancelled"):
-            if result.get("ok"):
-                self.controller.desktop.key_hold.stop()
-            else:
-                self.buttons.stop(envelope["request"].get("mouse_turn"))
-                self.stop_inputs()
-        self.controller.desktop.clear_overlays(temporary=True)
+        envelope = self.job_envelope
+        self.active_job = self.job_envelope = None
+        if isinstance(job, SandboxJob):
+            if self.python_mode == "control" and not result.get("cancelled"):
+                if result.get("ok"):
+                    self.controller.desktop.key_hold.stop()
+                else:
+                    self.buttons.stop(envelope["request"].get("mouse_turn"))
+                    self.stop_inputs()
+            self.controller.desktop.clear_overlays(temporary=True)
+        elif result.get("cancelled"):
+            result.update(stop_reason="cancelled", elapsed_ms=round((time.monotonic() - job.started) * 1000))
+            if job.label == "react_to_screen":
+                result["actions"] = envelope.get("taps", 0)
         self.finish(envelope, job.with_capture_cost(result))
 
     def set_enabled(self, enabled: bool) -> None:
@@ -658,8 +675,9 @@ class DesktopControlBridge(QObject):
             elif (self.stopped or envelope["generation"] != self.generation
                   or request.get("generation", self.generation) != self.generation
                   or envelope["expired"].is_set()
-                  or job is not None and (job is not self.python_job or time.monotonic() >= job.deadline)
-                  or (job is not None or command in INPUT_COMMANDS or command == "run_python")
+                  or job is not None and (job is not self.active_job or time.monotonic() >= job.deadline
+                                          or self.job_envelope["expired"].is_set())
+                  or (job is not None or command in INPUT_COMMANDS or command in JOB_TOOLS)
                   and envelope["cancelled"].is_set()):
                 response = {"ok": False, "cancelled": True}
             elif command == "stop_all_tools":
@@ -681,16 +699,15 @@ class DesktopControlBridge(QObject):
                 if not self.buttons.stop(turn):
                     raise RuntimeError("Mouse release pending")
                 response = {"ok": True}
-            elif (command in POINTER_COMMANDS or command == "run_python" and self.python_mode == "control") and (
-                    turn or posted) <= self.mouse_cutoff:
+            elif (command in POINTER_COMMANDS or self.input_job(command)) and (turn or posted) <= self.mouse_cutoff:
                 response = {"ok": False, "cancelled": True, "error": "Mouse control interrupted for this turn"}
             elif command in POINTER_COMMANDS and self.buttons.retrying:
                 response = {"ok": False, "error": "Mouse release pending"}
-            elif command == "run_python":
-                self.start_python(envelope)
+            elif command in JOB_TOOLS:
+                self.start_job(envelope)
                 return
-            elif command in INPUT_COMMANDS and self.python_job is not None and job is None:
-                response = {"ok": False, "error": "Python has the input lane"}
+            elif command in INPUT_COMMANDS and self.active_job is not None and job is None:
+                response = {"ok": False, "error": "Desktop job has the input lane"}
             elif command == "mouse_up":
                 button = request.get("button")
                 released = self.buttons.up(button, turn)
@@ -734,9 +751,12 @@ class DesktopControlBridge(QObject):
                 if command == "move" and "click_button" in request:
                     check_clickable(request["click_button"])
                 response = self.controller.dispatch(request, sandbox=job is not None)
-                # Stop can finish the job before the worker wakes to read this frame.
-                if job is not None and job is self.python_job and command in CAPTURE_TOOLS and response.get("ok"):
-                    response = job.register_frame(response)
+                # Stop can finish the job before the worker wakes to read this response.
+                if job is not None and job is self.active_job and response.get("ok"):
+                    if command in CAPTURE_TOOLS:
+                        response = job.register_frame(response)
+                    elif command == "keys" and job.label == "react_to_screen":
+                        self.job_envelope["taps"] = self.job_envelope.get("taps", 0) + 1
         except Exception as exc:
             response = {"ok": False, "error": str(exc)}
         self.finish(envelope, response)
@@ -2083,7 +2103,7 @@ class OverlayApplication:
         # Snapshot the toggle before clean capture pumps the Qt event loop.
         clown_vision = "generation" in request and self.conversation_window.clown_vision_enabled()
         if raw and rect[2] * rect[3] > 4096 * 2160:
-            raise ValueError("Python captures are limited to 4096*2160 pixels; request a smaller crop")
+            raise ValueError("Raw captures are limited to 4096*2160 pixels; request a smaller crop")
         image = None
         if mode != "overlays":
             if (raw and not self.overlay.has_annotations and self.overlay.temporary_canvas is None
@@ -2102,7 +2122,7 @@ class OverlayApplication:
                 image = image.toImage()
             rgba = image.convertToFormat(QImage.Format.Format_RGBA8888)
             if rgba.isNull() or (rgba.width(), rgba.height()) != rect[2:]:
-                raise RuntimeError("Invalid Python frame dimensions")
+                raise RuntimeError("Invalid raw frame dimensions")
             return {"pixels": bytes(rgba.constBits()), "pixel_format": "RGBA", "captured_at": captured_at,
                     "width": rgba.width(), "height": rgba.height(), "mode": mode}
         return self._encode_pixmap(image, rect, mode)
