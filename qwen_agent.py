@@ -868,6 +868,10 @@ def local_model_name(server_url: str) -> str:
     return "Local model"
 
 
+class TurnBudgetExceeded(RuntimeError):
+    """The turn ran out of model requests or tool calls."""
+
+
 @dataclass
 class TurnMetrics:
     """Count model requests and dispatched desktop actions, not batch wrappers or UI updates."""
@@ -1972,7 +1976,7 @@ def run_turn(messages: list[dict[str, object]],
                     time.sleep(min(0.02, max(0, batch.ready_at - time.monotonic())))
                     continue
                 if not is_stop(call) and calls + 1 > max_calls:
-                    raise RuntimeError(f"Maximum of {max_calls} desktop tool calls reached")
+                    raise TurnBudgetExceeded(f"Maximum of {max_calls} desktop tool calls reached")
                 check_running()
                 pending_calls.pop(0)
                 calls += 1

@@ -143,10 +143,12 @@ def trial(ask, scenario, condition, seed, mode=None, clock=time.monotonic):
     hints = 0
     metrics = agent.TurnMetrics()
 
+    def check_budget(history):
+        if metrics.model_requests >= 12:
+            raise agent.TurnBudgetExceeded("Model request budget exceeded")
+
     def request(history, tools):
         nonlocal hints
-        if metrics.model_requests > 12:
-            raise RuntimeError("Model request budget exceeded")
         response = ask(history, tools)
         if metrics.model_requests == 1 and condition in extra:
             pending.append({"id": condition, "text": extra[condition]})
@@ -161,32 +163,37 @@ def trial(ask, scenario, condition, seed, mode=None, clock=time.monotonic):
 
     start = clock()
     answer = error = None
+    budget_exhausted = False
     with patch.object(agent, "_screenshot_captures", {}), patch.object(agent, "_next_capture_id", 1):
         try:
             answer = agent.run_turn(
-                messages, request, desktop, max_calls=40, python_mode=mode, metrics=metrics,
+                messages, request, desktop, max_calls=40, before_ask=check_budget, python_mode=mode, metrics=metrics,
                 take_typed_messages=lambda: [pending.pop()] if pending else [],
                 on_conversation_event=lambda event: None,
             )
+        except agent.TurnBudgetExceeded:
+            budget_exhausted = True
         except (RuntimeError, OSError, ValueError, KeyError) as exc:
-            error = str(exc)[:160]
+            error = str(exc)[:160] or type(exc).__name__
     reached = panel.committed == panel.target
     verified = reached and panel.receipt_seen and answer == panel.receipt
     return {
         "scenario": scenario, "condition": condition, "seed": seed, "python_mode": mode,
-        "strategy_hints": hints, "goal_reached": reached, "verified": verified,
+        "strategy_hints": hints, "goal_reached": reached, "verified": verified if error is None else None,
         "stalled_retries": panel.stalled_retries if scenario == "calibrate" else None,
         "observed_signal_before_choice": panel.observed_at is not None if scenario == "pulse" else None,
-        "correction_retained": (reached and not panel.wrong_selection if condition == "correction" else None),
+        "correction_retained": (reached and not panel.wrong_selection
+                                if condition == "correction" and error is None else None),
         "strategy_seconds": None if panel.observed_at is None else panel.observed_at - start,
-        "error": error, **metrics.snapshot(),
+        "budget_exhausted": budget_exhausted, "error": error, **metrics.snapshot(),
     }
 
 
 def summarize(rows):
     """Score paired hint retries separately from comments, new targets and speculation."""
-    solo = [row for row in rows if row["condition"] == "solo"]
-    assisted = [row for row in rows if row["condition"] == "hint"]
+    scored = [row for row in rows if row["error"] is None]
+    solo = [row for row in scored if row["condition"] == "solo"]
+    assisted = [row for row in scored if row["condition"] == "hint"]
     verified = sum(row["verified"] for row in solo + assisted)
     hints = sum(row["strategy_hints"] for row in assisted)
 
@@ -195,11 +202,11 @@ def summarize(rows):
         return mean(values) if values else None
 
     return {
-        "trials": len(solo), "errors": sum(row["error"] is not None for row in rows),
+        "trials": len(solo), "errors": len(rows) - len(scored),
         "unassisted_rate": average(solo, "verified"),
         "assisted_recoveries": sum(row["verified"] for row in assisted),
         "hints_per_verified_task": hints / verified if verified else None,
-        "correction_retention_rate": average(rows, "correction_retained"),
+        "correction_retention_rate": average(scored, "correction_retained"),
         "solo_means": {key: average(solo, key) for key in (
             "model_requests", "python_runs", "screenshot_pixels", "retries", "stalled_retries",
             "observed_signal_before_choice", "strategy_seconds", "elapsed_seconds")},
@@ -229,7 +236,7 @@ def main():
                     row = trial(ask, scenario, condition, seed, args.python_mode)
                 rows.append(row)
                 print(json.dumps(dict(label=args.label, model=args.model, **row)), flush=True)
-                if condition == "solo" and not row["verified"] and not row["error"]:
+                if condition == "solo" and not row["verified"] and row["error"] is None:
                     conditions.append("hint")
     print(json.dumps(dict(label=args.label, model=args.model, **summarize(rows))), file=sys.stderr)
 

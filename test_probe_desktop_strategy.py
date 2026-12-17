@@ -1,7 +1,10 @@
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 import json
 import unittest
+from unittest.mock import Mock, patch
 
-from probe_desktop_strategy import Panel, summarize, trial
+from probe_desktop_strategy import Panel, main, summarize, trial
 
 
 def batch(*keys):
@@ -12,6 +15,48 @@ def batch(*keys):
 
 
 class StrategyProbeTests(unittest.TestCase):
+    def test_exhausted_model_budget_counts_actual_requests_and_still_pairs_hints(self):
+        model = Mock(return_value={"tool_calls": [{"id": "repeat", "function": {
+            "name": "desktop_state", "arguments": "{}"}}]})
+        output = StringIO()
+        with patch("sys.argv", ["probe", "--model", "fake", "--label", "test", "--trials", "1"]), \
+                patch("probe_desktop_strategy.agent.chat", model), redirect_stdout(output), redirect_stderr(StringIO()):
+            main()
+        rows = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertEqual(model.call_count, sum(row["model_requests"] for row in rows))
+        self.assertTrue(all(row["model_requests"] == 12 and row["budget_exhausted"] for row in rows))
+        self.assertEqual([row["scenario"] for row in rows if row["condition"] == "hint"],
+                         ["route", "pulse", "calibrate"])
+        self.assertEqual(summarize(rows)["unassisted_rate"], 0)
+        self.assertEqual(summarize(rows)["errors"], 0)
+
+    def test_tool_budget_exhaustion_is_a_scored_failure(self):
+        row = trial(lambda *_: batch(*(["a"] * 9)), "route", "solo", 1)
+        self.assertEqual(row["tool_calls"], 40)
+        self.assertTrue(row["budget_exhausted"])
+        self.assertIsNone(row["error"])
+        self.assertFalse(row["verified"])
+
+    def test_backend_failures_are_unavailable_not_failed_strategies(self):
+        errors = [trial(Mock(side_effect=ConnectionRefusedError()), "route", condition, 1)
+                  for condition in ("solo", "correction")]
+        errors.append(trial(Mock(side_effect=[batch(), OSError("offline")]), "route", "hint", 1))
+        self.assertTrue(all(row["error"] and row["verified"] is None for row in errors))
+        scores = summarize(errors)
+        self.assertEqual((scores["errors"], scores["trials"], scores["no_strategy_observed"]), (3, 0, 0))
+        self.assertIsNone(scores["unassisted_rate"])
+        self.assertIsNone(scores["correction_retention_rate"])
+        self.assertTrue(all(value is None for value in scores["solo_means"].values()))
+        layout = Panel("route", 1, lambda: 0)
+        answer = {"content": layout.receipt}
+        solution = batch(layout.target, "enter")
+        solo = trial(Mock(side_effect=[solution, answer]), "route", "solo", 1)
+        corrected = trial(Mock(side_effect=[batch(), solution, answer]), "route", "correction", 1)
+        mixed = summarize([solo, corrected, *errors])
+        self.assertEqual((mixed["unassisted_rate"], mixed["correction_retention_rate"]), (1, 1))
+        self.assertEqual(mixed["hints_per_verified_task"], 0)
+        self.assertEqual(mixed["solo_means"]["model_requests"], 2)
+
     def test_corrected_route_requires_receipt_not_just_successful_keypresses(self):
         layout = Panel("route", 1, lambda: 0)
         stale = "b" if layout.target == "a" else "a"
