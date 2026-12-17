@@ -284,11 +284,12 @@ def tool(name: str, description: str, properties: dict[str, object] | None = Non
 BUTTON_SCHEMA = {"type": "string", "enum": ["left", "right", "middle"]}
 MONITOR_SCHEMA = {"type": "integer", "minimum": 0}
 REGION_SCHEMA = {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 4, "maxItems": 4}
-FPS_SCHEMA = {"type": "integer", "minimum": 1, "maximum": screen_tools.MAX_FPS, "default": 30}
+FPS_SCHEMA = {"type": "integer", "minimum": 1, "maximum": screen_tools.MAX_FPS, "default": screen_tools.DEFAULT_FPS}
 COLOR_FIELDS = {"color": {"type": "string"}, "tolerance": {"type": "integer", "minimum": 0, "maximum": 255,
-                                                         "default": 32}}
+                                                         "default": screen_tools.DEFAULT_TOLERANCE}}
 CONDITION_FIELDS = {"region": REGION_SCHEMA, **COLOR_FIELDS,
-                    "min_percent": {"type": "integer", "minimum": 1, "maximum": 100, "default": 10}}
+                    "min_percent": {"type": "integer", "minimum": 1, "maximum": 100,
+                                    "default": screen_tools.DEFAULT_MIN_PERCENT}}
 ACTION_TOOLS = [
     tool("thinking_about", "Tell the user briefly what you are doing or what you will do next; share progress, not private reasoning.", {
         "message": {"type": "string", "minLength": 1}}, ["message"]),
@@ -362,7 +363,8 @@ ACTION_TOOLS = [
         "monitor": MONITOR_SCHEMA, "region": REGION_SCHEMA, "fps": FPS_SCHEMA,
         "duration_ms": {"type": "integer", "minimum": 50, "maximum": screen_tools.MAX_MS,
                         "description": "Must exceed 1000 / fps."},
-        "min_pixels": {"type": "integer", "minimum": 1, "default": 1}}, ["monitor", "region", "duration_ms"]),
+        "min_pixels": {"type": "integer", "minimum": 1, "default": screen_tools.DEFAULT_MIN_PIXELS}},
+        ["monitor", "region", "duration_ms"]),
     tool("inspect_region", "Measure colors and brightness; supply color for coverage, bounds and centers.", {
         "monitor": MONITOR_SCHEMA, "region": REGION_SCHEMA, **COLOR_FIELDS}, ["monitor", "region"]),
     tool("react_to_screen", "Tap a key on a unique color match. Re-arm on cue change or, if set, progress_region "
@@ -376,7 +378,8 @@ ACTION_TOOLS = [
         "progress_region": REGION_SCHEMA,
         "progress_pixels": {"type": "integer", "minimum": 1, "description": "Changed pixels required (default ~0.1%)."},
         "max_actions": {"type": "integer", "minimum": 1, "maximum": screen_tools.MAX_ACTIONS},
-        "timeout_ms": {"type": "integer", "minimum": 100, "maximum": screen_tools.MAX_MS, "default": 5000},
+        "timeout_ms": {"type": "integer", "minimum": 100, "maximum": screen_tools.MAX_MS,
+                       "default": screen_tools.DEFAULT_TIMEOUT_MS},
         "stall_timeout_ms": {"type": "integer", "minimum": 50, "description": "1000 / fps < stall_timeout_ms < timeout_ms."}},
         ["monitor", "rules", "max_actions"]),
     tool("draw_overlay", "Draw onto a persistent transparent layer on the specified monitor. Element coordinates, line endpoints, and erase rectangles are monitor-relative; drawing is clipped to that monitor. Use erase to repair a region or clear_overlays to remove everything.", {
@@ -922,6 +925,11 @@ def _retry_signature(name: str, arguments: dict) -> int:
         request = {key: value for key, value in arguments.items() if not key.startswith("_") and key != "purpose"}
     if name == "run_python":
         request.setdefault("timeout", DEFAULT_SECONDS)
+    elif name in SCREEN_TOOLS:
+        try:
+            request["arguments"], _ = screen_tools.validate_screen(name, request["arguments"])
+        except ValueError:
+            pass  # Invalid calls have no effective plan; compare them as submitted.
     elif name == "press_keys":
         keys = request["keys"]
         if isinstance(keys, list) and all(isinstance(key, str) for key in keys):

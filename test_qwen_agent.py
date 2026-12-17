@@ -956,7 +956,18 @@ class QwenAgentTests(unittest.TestCase):
         self.assertEqual(args, original)
 
     def test_retry_matches_effective_command_and_clears_after_success(self) -> None:
+        crop = dict(monitor=0, region=[2, 4, 20, 10])
+        rule = dict(region=crop["region"], color="red", press="x")
+        success = dict(region=[1, 1, 3, 3], color="green")
+        reaction = dict(monitor=0, rules=[rule], max_actions=2, success=success, progress_region=[0, 0, 100, 50])
         for name, args, equivalent, different in (
+            ("inspect_region", dict(crop, color="red"), {"tolerance": 32}, {"tolerance": 31}),
+            ("watch_region", dict(crop, duration_ms=500), {"fps": 30, "min_pixels": 1}, {"fps": 20}),
+            ("react_to_screen", reaction,
+             dict(fps=30, timeout_ms=5000, stall_timeout_ms=750, progress_pixels=5,
+                  rules=[dict(rule, tolerance=32, min_percent=10)], success=dict(success, tolerance=32, min_percent=10)),
+             dict(success=dict(success, min_percent=11))),
+            ("react_to_screen", dict(reaction, timeout_ms=501), {"stall_timeout_ms": 250}, {"progress_pixels": 1}),
             ("press_keys", {"keys": ["a"]}, {"duration": 0.0, "action": "press"}, {"keys": ["b"]}),
             ("press_keys", {"keys": ["a"]}, {"duration": 0}, {"duration": False}),
             ("press_keys", {"keys": ["Escape"]}, {"keys": ["esc"]}, {"keys": ["enter"]}),

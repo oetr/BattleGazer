@@ -18,6 +18,11 @@ MAX_FPS = 60
 MAX_CHANGES = 12
 MAX_RULES = 8
 MAX_ACTIONS = 32
+DEFAULT_FPS = 30
+DEFAULT_TIMEOUT_MS = 5000
+DEFAULT_TOLERANCE = 32
+DEFAULT_MIN_PERCENT = 10
+DEFAULT_MIN_PIXELS = 1
 COLORS = {"red": "ff0000", "green": "00ff00", "blue": "0000ff", "yellow": "ffff00",
           "cyan": "00ffff", "magenta": "ff00ff", "black": "000000", "white": "ffffff"}
 
@@ -40,7 +45,7 @@ def _region(rect: list) -> list[int]:
     return rect
 
 
-def _condition(rule: dict, *, tap: bool) -> list[int]:
+def _condition(rule: dict, *, tap: bool) -> dict:
     fields = {"region", "color", "tolerance", "min_percent"}
     if tap:
         fields.add("press")
@@ -51,9 +56,11 @@ def _condition(rule: dict, *, tap: bool) -> list[int]:
         if not isinstance(key, str) or not 1 <= len(key) <= 48 or key_identity(key) is None:
             raise ValueError("press must be a single key name")
     _rgb(rule.get("color"))
-    _integer("tolerance", rule.get("tolerance", 32), 0, 255)
-    _integer("min_percent", rule.get("min_percent", 10), 1, 100)
-    return _region(rule.get("region"))
+    rule = {"tolerance": DEFAULT_TOLERANCE, "min_percent": DEFAULT_MIN_PERCENT, **rule}
+    _integer("tolerance", rule["tolerance"], 0, 255)
+    _integer("min_percent", rule["min_percent"], 1, 100)
+    _region(rule.get("region"))
+    return rule
 
 
 def _sampling(fps: int, field: str, milliseconds: int) -> None:
@@ -63,61 +70,68 @@ def _sampling(fps: int, field: str, milliseconds: int) -> None:
         raise ValueError(f"{field} must exceed one frame interval (1000 / fps) to sample twice")
 
 
-def _reaction_bounds(args: dict) -> list[int]:
+def _validate_reaction(args: dict) -> tuple[dict, list[int]]:
     if set(args) - {"monitor", "rules", "success", "progress_region", "progress_pixels", "max_actions",
                     "timeout_ms", "stall_timeout_ms", "fps"}:
         raise ValueError("Unknown react_to_screen arguments")
-    timeout = args.get("timeout_ms", 5000)
+    args = {"timeout_ms": DEFAULT_TIMEOUT_MS, "fps": DEFAULT_FPS, **args}
+    timeout = args["timeout_ms"]
     _integer("timeout_ms", timeout, 100, MAX_MS)
-    stall = args.get("stall_timeout_ms", min(750, timeout // 2))
+    stall = args.setdefault("stall_timeout_ms", min(750, timeout // 2))
     _integer("stall_timeout_ms", stall, 50, timeout - 1)
-    _sampling(args.get("fps", 30), "stall_timeout_ms", stall)
+    _sampling(args["fps"], "stall_timeout_ms", stall)
     _integer("max_actions", args.get("max_actions"), 1, MAX_ACTIONS)
     rules = args.get("rules")
     if not isinstance(rules, list) or not 1 <= len(rules) <= MAX_RULES:
         raise ValueError(f"Expected 1..{MAX_RULES} rules")
-    regions = [_condition(rule, tap=True) for rule in rules]
+    args["rules"] = [_condition(rule, tap=True) for rule in rules]
+    regions = [rule["region"] for rule in args["rules"]]
     if "success" in args:
-        regions.append(_condition(args["success"], tap=False))
+        args["success"] = _condition(args["success"], tap=False)
+        regions.append(args["success"]["region"])
     if "progress_region" in args or "progress_pixels" in args:
         progress = _region(args.get("progress_region"))
-        _integer("progress_pixels", args.get("progress_pixels", 1), 1, progress[2] * progress[3])
+        area = progress[2] * progress[3]
+        _integer("progress_pixels", args.setdefault("progress_pixels", max(1, area // 1000)), 1, area)
         regions.append(progress)
     # All conditions must describe the same instant, even on a rapidly changing screen.
     left = min(r[0] for r in regions)
     top = min(r[1] for r in regions)
-    return _region([left, top, max(x + w for x, _, w, _ in regions) - left,
-                    max(y + h for _, y, _, h in regions) - top])
+    bounds = [left, top, max(x + w for x, _, w, _ in regions) - left,
+              max(y + h for _, y, _, h in regions) - top]
+    return args, _region(bounds)
 
 
-def validate_screen(name: str, args: dict) -> list[int]:
-    """Validate the entire plan before dispatch and return its capture bounds."""
+def validate_screen(name: str, args: dict) -> tuple[dict, list[int]]:
+    """Return effective arguments and capture bounds without modifying the submitted plan."""
     if not isinstance(args, dict):
         raise ValueError("Expected screen arguments")
     _integer("monitor", args.get("monitor"), 0, 65535)
     if name == "react_to_screen":
-        return _reaction_bounds(args)
+        return _validate_reaction(args)
     region = _region(args.get("region"))
     if name == "inspect_region":
         if set(args) - {"monitor", "region", "color", "tolerance"}:
             raise ValueError("Unknown inspect_region arguments")
         if "color" in args or "tolerance" in args:
             _rgb(args.get("color"))
-            _integer("tolerance", args.get("tolerance", 32), 0, 255)
+            args = {"tolerance": DEFAULT_TOLERANCE, **args}
+            _integer("tolerance", args["tolerance"], 0, 255)
     elif name == "watch_region":
         if set(args) - {"monitor", "region", "duration_ms", "fps", "min_pixels"}:
             raise ValueError("Unknown watch_region arguments")
+        args = {"fps": DEFAULT_FPS, "min_pixels": DEFAULT_MIN_PIXELS, **args}
         _integer("duration_ms", args.get("duration_ms"), 50, MAX_MS)
-        _sampling(args.get("fps", 30), "duration_ms", args["duration_ms"])
-        _integer("min_pixels", args.get("min_pixels", 1), 1, region[2] * region[3])
+        _sampling(args["fps"], "duration_ms", args["duration_ms"])
+        _integer("min_pixels", args["min_pixels"], 1, region[2] * region[3])
     else:
         raise ValueError("Unknown screen action")
-    return region
+    return args, region
 
 
 def _mask(frame: np.ndarray, condition: dict) -> np.ndarray:
     rgb = _rgb(condition["color"])
-    tolerance = condition.get("tolerance", 32)
+    tolerance = condition["tolerance"]
     return cv2.inRange(frame, (*[c - tolerance for c in rgb], 0), (*[c + tolerance for c in rgb], 255))
 
 
@@ -159,7 +173,7 @@ class RegionWatch:
 
     def __init__(self, args: dict) -> None:
         self.region = args["region"]
-        self.min_pixels = args.get("min_pixels", 1)
+        self.min_pixels = args["min_pixels"]
         self.previous = None
         self.report = {}
 
@@ -185,12 +199,12 @@ class RegionWatch:
 
 class ScreenJob(DesktopJob):
     def __init__(self, name: str, args: dict, clock=time.monotonic) -> None:
-        self.region = validate_screen(name, args)
-        self.args = args
-        timeout = args.get("timeout_ms", args.get("duration_ms", 5000))
+        self.args, self.region = validate_screen(name, args)
+        timeout = self.args.get("timeout_ms", self.args.get("duration_ms", DEFAULT_TIMEOUT_MS))
         super().__init__(name, timeout / 1000, clock)
         self.end = self.deadline
-        self.stall = args.get("stall_timeout_ms", min(750, timeout // 2)) / 1000
+        if name == "react_to_screen":
+            self.stall = self.args["stall_timeout_ms"] / 1000
         self.report = {"frames_examined": 0}
 
     def _request(self, send: Callable[[dict], dict], name: str, args: dict) -> dict:
@@ -205,7 +219,7 @@ class ScreenJob(DesktopJob):
     def _frames(self, send: Callable[[dict], dict]):
         x, y, w, h = self.region
         crop = dict(monitor=self.args["monitor"], x=x, y=y, width=w, height=h)
-        interval = 1 / self.args.get("fps", 30)
+        interval = 1 / self.args.get("fps", DEFAULT_FPS)
         while True:
             start = self.clock()
             result = self._request(send, "screenshot_monitor", crop)
@@ -240,17 +254,15 @@ class ScreenJob(DesktopJob):
         if success:
             coverage = self._coverage(frame, success)
             report["success_pct"] = round(coverage, 3)
-            if coverage >= success.get("min_percent", 10):
+            if coverage >= success["min_percent"]:
                 return report, [], True
-        matches = [i for i, p in enumerate(percentages) if p >= rules[i].get("min_percent", 10)]
+        matches = [i for i, p in enumerate(percentages) if p >= rules[i]["min_percent"]]
         return report, matches, False
 
     def _react(self, send: Callable[[dict], dict]) -> str:
         rules = self.args["rules"]
         success = self.args.get("success")
         progress = self.args.get("progress_region")
-        if progress:
-            min_change = self.args.get("progress_pixels", max(1, progress[2] * progress[3] // 1000))
         self.report.update(actions=0, keys=[], progress_changes=0)
         self.deadline = self.started + self.stall
         previous = baseline = None
@@ -269,7 +281,7 @@ class ScreenJob(DesktopJob):
             if previous is not None:
                 if progress:
                     changed = cv2.countNonZero(_changes(baseline, self._crop(frame, progress)))
-                    advanced = changed >= min_change
+                    advanced = changed >= self.args["progress_pixels"]
                 else:
                     advanced = matches != [previous]
                 if advanced:
