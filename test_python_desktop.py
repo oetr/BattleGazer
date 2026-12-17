@@ -175,6 +175,35 @@ class PythonDesktopTests(unittest.TestCase):
         self.assertEqual(result["frames_captured"], 1)
         desktop.press_keys.assert_not_called()
 
+    def test_stop_during_clean_capture_counts_the_frame_without_delivering_a_tap(self):
+        desktop = self.reaction_desktop()
+        del desktop._capture_clean_region  # Run both event pumps around the synthetic grab.
+        desktop.press_keys = Mock(return_value={})
+        args = dict(monitor=0, rules=[dict(region=[0, 0, 3, 2], color="red", press="k")], max_actions=1)
+
+        def pump():
+            if desktop._capture_region.called:
+                if takeover:
+                    self.bridge.interrupt_drag()
+                else:
+                    self.request("stop_all_tools")
+                    self.request("resume_tools")
+
+        desktop.application.processEvents.side_effect = pump
+        for takeover in (False, True):
+            with self.subTest(takeover=takeover):
+                desktop._capture_region.reset_mock()
+                desktop.overlay.has_annotations = True
+                self.display.reset_mock()
+                result = self.result(self.request("react_to_screen", arguments=args))
+                self.assertEqual((result["stop_reason"], result["actions"]), ("cancelled", 0))
+                self.assertEqual((result["frames_captured"], result["screenshot_pixels"]), (1, 6))
+                desktop.press_keys.assert_not_called()
+                self.display.close.assert_called_once()
+                desktop.overlay.has_annotations = False
+                check = self.request("inspect_region", arguments=dict(monitor=0, region=[0, 0, 1, 1]))
+                self.assertTrue(self.result(check)["ok"])
+
     def test_completed_tap_is_counted_even_if_the_worker_times_out_during_delivery(self):
         desktop = self.reaction_desktop()
 

@@ -550,6 +550,11 @@ class DesktopControlBridge(QObject):
             return
         job.cancelled.set()
         envelope = self.job_envelope
+        if envelope.get("dispatching"):
+            # A clean capture can pump Stop or worker completion before returning its frame.
+            if result.get("cancelled") or "pending_result" not in envelope:
+                envelope["pending_result"] = result
+            return
         self.active_job = self.job_envelope = None
         if isinstance(job, SandboxJob):
             if self.python_mode == "control" and not result.get("cancelled"):
@@ -571,6 +576,30 @@ class DesktopControlBridge(QObject):
                 keys = envelope.get("taps", [])
                 result.update(actions=len(keys), keys=keys)
         self.finish(envelope, job.with_capture_cost(result))
+
+    def dispatch_job(self, job: DesktopJob, request: dict) -> dict:
+        envelope = self.job_envelope
+        reaction = job.label == "react_to_screen"
+        if reaction:
+            self.controller.desktop.key_hold.check_focus()
+            job.check()
+        envelope["dispatching"] = True
+        try:
+            response = self.controller.dispatch(request, sandbox=True)
+            if response.get("ok"):
+                if request["command"] in CAPTURE_TOOLS:
+                    response = job.register_frame(response)
+                    if reaction and not job.cancelled.is_set():
+                        self.controller.desktop.key_hold.check_focus()
+                elif reaction and request["command"] == "keys":
+                    envelope.setdefault("taps", []).extend(request["keys"])
+            if job.cancelled.is_set():
+                return {"ok": False, "cancelled": True}
+            return response
+        finally:
+            del envelope["dispatching"]
+            if "pending_result" in envelope:
+                self.finish_job(job, envelope.pop("pending_result"))
 
     def set_enabled(self, enabled: bool) -> None:
         with self.lock:
@@ -761,19 +790,7 @@ class DesktopControlBridge(QObject):
             else:
                 if command == "move" and "click_button" in request:
                     check_clickable(request["click_button"])
-                reaction = job is not None and job.label == "react_to_screen"
-                if reaction:
-                    self.controller.desktop.key_hold.check_focus()
-                    job.check()
-                response = self.controller.dispatch(request, sandbox=job is not None)
-                # Stop can finish the job before the worker wakes to read this response.
-                if job is not None and job is self.active_job and response.get("ok"):
-                    if command in CAPTURE_TOOLS:
-                        response = job.register_frame(response)
-                        if reaction:  # Clean captures pump Qt events.
-                            self.controller.desktop.key_hold.check_focus()
-                    elif command == "keys" and reaction:
-                        self.job_envelope.setdefault("taps", []).extend(request["keys"])
+                response = self.dispatch_job(job, request) if job is not None else self.controller.dispatch(request)
         except Exception as exc:
             response = {"ok": False, "error": str(exc)}
         self.finish(envelope, response)
