@@ -307,6 +307,28 @@ class StrategyProbeTests(unittest.TestCase):
             self.assertEqual(result["actions"], 1)
             self.assertEqual(panel.remaining, 8)
 
+    def test_presented_progress_alone_can_distinguish_repeat_from_switch(self):
+        tap = dict(command="keys", keys=["space"], action="press", duration=0)
+        lamp = [20, 100, 1, 1]
+        for seed, region, present, informed in ((0, lamp, True, True), (3, lamp, True, True),
+                                                (0, lamp, False, False), (0, [0, 0, 1, 1], True, False)):
+            with self.subTest(seed=seed, region=region, present=present):
+                panel = Panel("relay", seed, lambda: 0)
+                panel.send(tap)
+                panel.send(dict(command="screenshot_monitor"))
+                panel.present_frames()
+                self.assertEqual(panel.target, "b")
+                # The symmetric rule always taps the already known B; only progress can reveal cue two.
+                rule = dict(region=[20, 100, 435, 10], color="green", press="b")
+                args = dict(monitor=0, rules=[rule], max_actions=1, progress_region=region)
+                result = panel.send(dict(command="react_to_screen", arguments=args))
+                self.assertEqual(result["keys"], ["b"])
+                self.assertEqual(result["progress_changes"], int(seed == 0 and region == lamp))
+                if present:
+                    panel.present_frames()
+                panel.send(dict(tap, keys=[panel.target]))
+                self.assertEqual(panel.remaining, 6 if informed else 7)
+
     def test_success_measurement_can_inform_a_later_model_tap(self):
         tap = dict(command="keys", keys=["space"], action="press", duration=0)
         panel = Panel("relay", 0, lambda: 0)

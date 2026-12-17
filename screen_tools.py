@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 import re
 import time
 
@@ -197,6 +198,13 @@ class RegionWatch:
         return self.report
 
 
+@dataclass(frozen=True)
+class ReactionProgress:
+    changes: int = 0
+    pending_rule: int | None = None
+    baseline: np.ndarray | None = None
+
+
 class ScreenJob(DesktopJob):
     def __init__(self, name: str, args: dict, clock=time.monotonic) -> None:
         self.args, self.region = validate_screen(name, args)
@@ -205,6 +213,7 @@ class ScreenJob(DesktopJob):
         self.end = self.deadline
         if name == "react_to_screen":
             self.stall = self.args["stall_timeout_ms"] / 1000
+            self.progress = ReactionProgress()
         self.report = {"frames_examined": 0}
 
     def with_capture_cost(self, result: dict) -> dict:
@@ -284,13 +293,23 @@ class ScreenJob(DesktopJob):
         matches = [i for i, p in enumerate(percentages) if p >= rules[i]["min_percent"]]
         return report, matches, False
 
+    def advance_progress(self, progress: ReactionProgress, frame: np.ndarray, matches: list[int]) -> ReactionProgress:
+        """Consume at most one change per tap, using the separate signal when configured."""
+        if progress.pending_rule is None:
+            return progress
+        if progress.baseline is not None:
+            current = self._crop(frame, self.args["progress_region"])
+            advanced = cv2.countNonZero(_changes(progress.baseline, current)) >= self.args["progress_pixels"]
+        else:
+            advanced = matches != [progress.pending_rule]
+        return ReactionProgress(progress.changes + 1) if advanced else progress
+
     def _react(self, send: Callable[[dict], dict]) -> str:
         rules = self.args["rules"]
         success = self.args.get("success")
-        progress = self.args.get("progress_region")
+        region = self.args.get("progress_region")
         self.report.update(actions=0, keys=[], progress_changes=0)
         self.deadline = self.started + self.stall
-        previous = baseline = None
         for _, frame in self._frames(send):
             self.check()
             measurements, matches, done = self.reaction_sample(frame)
@@ -301,29 +320,20 @@ class ScreenJob(DesktopJob):
             if not at_limit and len(matches) > 1:
                 return "ambiguous"
 
-            # Consume one observation per tap. With a separate progress signal, even a
-            # different cue must wait for that signal, not just for a repaint of the cue.
-            if previous is not None:
-                if progress:
-                    changed = cv2.countNonZero(_changes(baseline, self._crop(frame, progress)))
-                    advanced = changed >= self.args["progress_pixels"]
-                else:
-                    advanced = matches != [previous]
-                if advanced:
-                    self.check()
-                    self.report["progress_changes"] += 1
-                    previous = None
-                    self.deadline = min(self.end, self.clock() + self.stall)
+            self.progress = self.advance_progress(self.progress, frame, matches)
+            if self.progress.changes != self.report["progress_changes"]:
+                self.check()
+                self.report["progress_changes"] = self.progress.changes
+                self.deadline = min(self.end, self.clock() + self.stall)
             if at_limit:
                 if not success:
                     return "action_limit"
                 continue  # Allow a delayed success signal, but never send another tap.
-            if previous is not None or not matches:
+            if self.progress.pending_rule is not None or not matches:
                 continue
-            previous = matches[0]
-            if progress:
-                baseline = self._crop(frame, progress).copy()
-            key = rules[previous]["press"]
+            baseline = self._crop(frame, region).copy() if region else None
+            self.progress = ReactionProgress(self.progress.changes, matches[0], baseline)
+            key = rules[matches[0]]["press"]
             self._request(send, "press_keys", {"keys": [key]})
             self.report["keys"].append(key)
             self.report["actions"] += 1

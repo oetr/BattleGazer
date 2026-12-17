@@ -41,6 +41,8 @@ class AlternateCue:
         self.key = None
         if job.label == "watch_region":
             self.watch = RegionWatch(job.args)
+        elif job.label == "react_to_screen":
+            self.progress = job.progress
 
     def sample(self, crop, at):
         frame = cv2.cvtColor(crop, cv2.COLOR_BGR2RGBA)
@@ -49,7 +51,10 @@ class AlternateCue:
         elif self.job.label == "watch_region":
             self.report = self.watch.sample(at, frame)
         else:
-            self.report, matches, _ = self.job.reaction_sample(frame)
+            self.report, matches, done = self.job.reaction_sample(frame)
+            if not done:
+                self.progress = self.job.advance_progress(self.progress, frame, matches)
+            self.report["progress_changes"] = self.progress.changes
             rules = self.job.args["rules"]
             self.key = rules[matches[0]]["press"].lower() if len(matches) == 1 else None
 
@@ -271,6 +276,9 @@ class Panel:
                     or request.get("action") != "press" or request.get("duration") != 0):
                 return {"ok": False, "error": "Keyboard-only panel; use single key taps"}
             key = str(keys[0]).lower()
+            if raw and self.alternate is not None:
+                # Both possible next cues follow the same actual tap and pre-tap pixels.
+                self.alternate.progress = self.active_job.progress
             if not self.committed:
                 local = raw and self.local_frame is not None
                 if local and self.alternate is not None:
