@@ -32,7 +32,7 @@ from pathlib import Path
 import tempfile
 from typing import Sequence
 
-from desktop_control import (CAPTURE_TOOLS, JOB_TOOLS, DesktopJob, ToolProfile, key_identity,
+from desktop_control import (CAPTURE_TOOLS, JOB_TOOLS, TASK_TOOLS, DesktopJob, ToolProfile, key_identity,
                              overlay_element_with_defaults)
 from mouse_buttons import MouseHolds, button_number, check_released
 from python_sandbox import DEFAULT_SECONDS, MAX_PYTHON_KEYS, SandboxJob
@@ -467,6 +467,7 @@ class DesktopControlBridge(QObject):
         self.profile = profile
         self.python_mode = python_mode if profile is ToolProfile.DESKTOP else None
         self.active_job: DesktopJob | None = None
+        self.tasks = None
         self.job_envelope: dict | None = None
         self.job_done.connect(self.finish_job, Qt.ConnectionType.QueuedConnection)
         self.lock = Lock()
@@ -488,6 +489,8 @@ class DesktopControlBridge(QObject):
 
     def stop_tools(self) -> bool:
         self.cancelled.set()
+        if self.tasks is not None:
+            self.tasks.suspend()
         released = self.buttons.stop()
         if self.active_job is not None:
             self.finish_job(self.active_job, {"ok": False, "cancelled": True})
@@ -751,7 +754,8 @@ class DesktopControlBridge(QObject):
                   or request.get("generation", self.generation) != self.generation
                   or envelope["expired"].is_set()
                   or job is not None and self.job_expired(job)
-                  or (job is not None or command in INPUT_COMMANDS or command in JOB_TOOLS)
+                  or (job is not None or command in INPUT_COMMANDS or command in JOB_TOOLS
+                      or command in TASK_TOOLS or command == "take_task_events")
                   and envelope["cancelled"].is_set()):
                 response = {"ok": False, "cancelled": True}
             elif command == "stop_all_tools":
@@ -766,6 +770,13 @@ class DesktopControlBridge(QObject):
                 response = {"ok": True}
             elif not self.profile.allows_command(command):
                 response = {"ok": False, "error": f"{command} is disabled in the {self.profile.value} profile"}
+            elif command in TASK_TOOLS or command == "take_task_events":
+                if self.tasks is None or request.get("generation") != self.generation or job is not None:
+                    raise ValueError("Task commands require the current agent generation")
+                if command == "take_task_events":
+                    response = {"ok": True, **self.tasks.events.take(time.monotonic())}
+                else:
+                    response = {"ok": True, **self.tasks.execute(command, request.get("arguments"))}
             elif command == "finish_mouse_turn":
                 if turn is None:
                     raise ValueError("Missing mouse turn")
@@ -1644,6 +1655,7 @@ class OverlayApplication:
         self.snapshot_timer.timeout.connect(self._refresh_voice_snapshot)
         self.snapshot_timer.start(30)
         self.tasks = LayerTasks(self, paint_annotation)
+        self.control_bridge.tasks = self.tasks
         self.task_timer = QTimer()
         self.task_timer.timeout.connect(self._task_frame)
         self.task_timer.start(34)

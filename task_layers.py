@@ -84,6 +84,13 @@ class LayerTasks(TaskManager):
         self.paint(image, (0, 0), {"elements": elements})
         return image
 
+    def execute(self, name, args):
+        result = super().execute(name, args)
+        if name == "task_list":
+            result["pictures"] = sorted(p.name for p in PICTURES.glob("*.png")
+                                        if not p.is_symlink() and p.is_file())[:100]
+        return result
+
     def prepare(self, task):
         super().prepare(task)
         spec = task.spec

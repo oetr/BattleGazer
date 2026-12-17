@@ -80,6 +80,30 @@ def validate_spec(spec, profile):
         raise ValueError("Task definition is too large")
 
 
+def validate_command(name, args, profile):
+    if not isinstance(args, dict) or not profile.allows_action(name):
+        raise ValueError("Invalid or disabled task command")
+    if name == "task_list" and not args:
+        return
+    if name == "task_start" and set(args) in ({"spec"}, {"spec", "key"}):
+        if "key" in args:
+            label(args["key"], "key")
+        validate_spec(args["spec"], profile)
+        return
+    if name == "task_update" and set(args) == {"id", "revision", "change"}:
+        label(args["id"], "id")
+        integer(args["revision"], "revision", 1, 2**53)
+        change = args["change"]
+        if isinstance(change, dict):
+            if len(change) == 1 and change.get("action") in ("hide", "show", "pause", "resume", "remove"):
+                return
+            if (change.get("action", "move") == "move" and set(change) & PLACEMENT
+                    and not set(change) - PLACEMENT - {"action"}):
+                validate_spec({"kind": "clock", **{k: change[k] for k in PLACEMENT if k in change}}, profile)
+                return
+    raise ValueError("Invalid task command or arguments")
+
+
 @dataclass
 class Task:
     id: str
@@ -232,18 +256,15 @@ class TaskManager:
         return task
 
     def execute(self, name, args):
-        if not isinstance(args, dict):
-            raise ValueError("Expected task arguments")
-        if name == "task_list" and not args:
+        validate_command(name, args, self.profile)
+        if name == "task_list":
             return dict(tasks=[t.describe(self.clock()) for t in self.tasks.values()], dropped=self.events.dropped)
-        if name == "task_start" and set(args) in ({"spec"}, {"spec", "key"}):
+        if name == "task_start":
             task = self.start(**args)
-        elif name == "task_update" and set(args) == {"id", "revision", "change"}:
+        else:
             task = self.update(args["id"], args["revision"], args["change"])
             if task is None:
                 return dict(id=args["id"], removed=True)
-        else:
-            raise ValueError("Invalid task command or arguments")
         return task.describe(self.clock())
 
     def suspend(self):

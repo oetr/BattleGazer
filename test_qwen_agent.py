@@ -45,7 +45,7 @@ class QwenAgentTests(unittest.TestCase):
 
         for profile, expected in (
             (ToolProfile.COMPANION, {"listen", "thinking_about", "mute_microphone", "draw_overlay",
-                                     "clear_overlays", "set_status"}),
+                                     "clear_overlays", "set_status", "task_start", "task_list", "task_update"}),
             (ToolProfile.CHAT, {"listen"}),
         ):
             voice, requests, dispatched = FakeVoice(), [], []
@@ -79,6 +79,51 @@ class QwenAgentTests(unittest.TestCase):
                 self.assertEqual(dispatched, ["draw_overlay"] if profile is ToolProfile.COMPANION else [])
                 for result in (msg for msg in requests[-1] if msg["role"] == "tool"):
                     self.assertEqual(json.loads(result["content"])["ok"], result["name"] in dispatched)
+
+    def test_tasks_use_desktop_batch_or_limited_companion_tools(self):
+        for profile in qwen_agent.ToolProfile:
+            calls = []
+            for kind in ("clock", "region_watcher"):
+                spec = {"kind": kind} if kind == "clock" else dict(kind=kind, monitor=0, region=[1, 2, 3, 4])
+                step = dict(name="task_start", arguments=dict(spec=spec))
+                for name, args in (("task_start", step["arguments"]), ("run_tools", dict(mode="sequential", calls=[step]))):
+                    calls.append(dict(id=str(len(calls)), function=dict(name=name, arguments=json.dumps(args))))
+            replies = iter([*({"tool_calls": [call]} for call in calls), {"content": ""}])
+            sent = []
+            run_turn([], lambda *_: next(replies), lambda name, args: qwen_agent.call_desktop(
+                name, args, lambda request: sent.append(request) or {"ok": True}), profile=profile)
+            expected = {"desktop": ["clock", "region_watcher"], "companion": ["clock"], "chat": []}
+            self.assertEqual([r["arguments"]["spec"]["kind"] for r in sent], expected[profile.value])
+
+    def test_idle_task_event_wakes_one_normal_turn_without_faking_typed_input(self):
+        seen, published = [], []
+
+        def send(request, *args, **kwargs):
+            if request["command"] == "agent_state":
+                return dict(ok=True, stopped=False, generation="current", profile="desktop")
+            if request["command"] == "speech_events":
+                return dict(ok=True, instance_id="mic", revision=0, events=[], muted=True)
+            if request["command"] == "take_task_events":
+                return dict(ok=True, events=[{"event": "stalled", "task": "build"}], dropped=0)
+            if request["command"] == "conversation_event":
+                published.append(request["event"])
+            return {"ok": True}
+
+        def chat(messages, tools, *args):
+            seen.append(json.loads(messages[-1]["content"]))
+            return {"content": "Build stalled."}
+
+        with (patch("agent_control.send_command", side_effect=send),
+              patch.object(qwen_agent, "send_command", side_effect=send),
+              patch.object(qwen_agent.model_requests, "check", None),
+              patch.object(qwen_agent, "estimate_tokens", return_value=100),
+              patch.object(qwen_agent, "chat", side_effect=chat),
+              patch.object(qwen_agent.sys, "argv", ["qwen_agent.py", "--model", "test"]),
+              patch.object(qwen_agent.sys, "stdin", StringIO()),
+              patch.object(qwen_agent.select, "select", side_effect=[([], [], []), ([1], [], [])])):
+            qwen_agent.main()
+        self.assertEqual(seen, [dict(type="task_events", events=[{"event": "stalled", "task": "build"}], dropped=0)])
+        self.assertFalse(any(item.get("role") == "user" for item in published))
 
     def test_drawing_arguments_cannot_replace_the_socket_command(self) -> None:
         sent = []

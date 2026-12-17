@@ -20,7 +20,8 @@ _CONVERSATION_COMMANDS = frozenset({
     "status", "conversation_event", "conversation_metadata", "take_typed_messages",
     "microphone_state", "speech_events", "acknowledge_speech",
 })
-_COMPANION_GUI_ACTIONS = frozenset({"mute_microphone", "draw_overlay", "clear_overlays"})
+TASK_TOOLS = frozenset({"task_start", "task_list", "task_update"})
+_COMPANION_GUI_ACTIONS = TASK_TOOLS | {"mute_microphone", "draw_overlay", "clear_overlays"}
 _COMPANION_ACTIONS = _COMPANION_GUI_ACTIONS | {"thinking_about", "set_status"}
 
 
@@ -161,6 +162,8 @@ def dispatch_action(name: str, arguments: dict, send: Callable[[dict], dict], ca
 
 def action_request(name: str, arguments: dict) -> dict | None:
     """Select command fields and defaults before resolving any screenshot coordinates."""
+    if name in TASK_TOOLS:
+        return {"command": name, "arguments": arguments}
     if name in SCREEN_TOOLS:
         return {"command": name, "arguments": {k: v for k, v in arguments.items() if k != "_mouse_turn"}}
     if name == "run_python":
@@ -217,7 +220,7 @@ class ToolProfile(str, Enum):
     def allows_command(self, name: str) -> bool:
         # Chat transport and agent status are needed even when the model has no action tools.
         return (self is ToolProfile.DESKTOP or name in _CONVERSATION_COMMANDS
-                or self is ToolProfile.COMPANION and name in _COMPANION_GUI_ACTIONS)
+                or self is ToolProfile.COMPANION and name in _COMPANION_GUI_ACTIONS | {"take_task_events"})
 
 
 def socket_path() -> Path:

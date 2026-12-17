@@ -11,7 +11,7 @@ from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QApplication
 
 from desktop_control import ToolProfile
-from gaze_overlay import paint_annotation, screenshot_image
+from gaze_overlay import DesktopControlBridge, paint_annotation, screenshot_image
 from task_layers import LayerTasks, canvas
 
 
@@ -64,6 +64,30 @@ class LayerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.manager.start(dict(kind="picture", image="../secret.png"))
         self.assertEqual(list(self.manager.layers), [clock.id])
+
+    def test_stop_suspends_even_after_internal_resume_and_rejects_late_commands(self):
+        bridge = DesktopControlBridge(Mock())
+        bridge.tasks = self.manager
+
+        def send(command, args=None, token=None):
+            request = dict(command=command, generation=bridge.generation, arguments=args)
+            envelope = dict(request=request, done=Event(), expired=Event(), generation=bridge.generation,
+                            cancelled=token or bridge.cancelled)
+            bridge.execute(envelope)
+            return envelope["response"]
+
+        token = bridge.cancelled
+        task = send("task_start", dict(spec=dict(kind="clock", delivery="immediate")))
+        self.assertTrue(task["ok"])
+        self.assertIsNone(bridge.active_job)
+        self.manager.emit(self.manager.tasks[task["id"]], "pending")
+        self.assertTrue(send("stop_all_tools")["ok"])
+        self.assertTrue(send("resume_tools")["ok"])
+        self.assertFalse(send("take_task_events")["events"])
+        self.assertEqual(send("task_list", {})["tasks"][0]["status"], "suspended")
+        self.assertTrue(send("task_start", dict(spec=dict(kind="clock")), token)["cancelled"])
+        bridge.set_enabled(False)
+        self.assertTrue(send("task_list", {})["cancelled"])
 
     def test_clock_trail_and_progress_share_desktop_without_losing_history(self):
         self.desktop.control_bridge = SimpleNamespace(stopped=False, generation="current", cancelled=Event())
