@@ -44,7 +44,7 @@ import numpy as np
 from gaze_filter import OneEuroGazeFilter
 import torch
 from torch import nn
-from PySide6.QtCore import Qt, QThread, QTimer, Signal, QObject, Slot, QBuffer, QIODevice, QPoint, QRect
+from PySide6.QtCore import Qt, QThread, QTimer, Signal, QObject, Slot, QBuffer, QEvent, QIODevice, QPoint, QRect
 from PySide6.QtGui import QColor, QCursor, QImage, QPainter, QPen, QPixmap, QRegion
 from PySide6.QtWidgets import QApplication, QWidget
 
@@ -1402,7 +1402,7 @@ class GazeOverlay(QWidget):
         self.task_layers = {}
         self.painted_overlays = QRegion()
         self.canvas_z = CANVAS_Z.copy()
-        self.protected_window: QWidget | None = None
+        self._protected_window: QWidget | None = None
         self.has_annotations = False
         self.flash_rect: tuple[int, int, int, int] | None = None
         self.flash_until = 0.0
@@ -1412,6 +1412,25 @@ class GazeOverlay(QWidget):
         self.winId()
         self.windowHandle().setScreen(screen)
         self.setGeometry(*screen_bounds)
+
+    @property
+    def protected_window(self) -> QWidget | None:
+        return self._protected_window
+
+    @protected_window.setter
+    def protected_window(self, window: QWidget | None) -> None:
+        if self._protected_window is not None:
+            self._protected_window.removeEventFilter(self)
+        self._protected_window = window
+        if window is not None:
+            window.installEventFilter(self)
+        self.update()
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if watched is self.protected_window and event.type() in (
+                QEvent.Type.Move, QEvent.Type.Resize, QEvent.Type.Show, QEvent.Type.Hide):
+            self.update()
+        return super().eventFilter(watched, event)
 
     def set_gaze(self, point: tuple[float, float] | None) -> None:
         self.gaze_point = point

@@ -15,7 +15,7 @@ from unittest.mock import Mock, call, patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QRect, Qt
 from PySide6.QtGui import QColor, QImage
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QWidget
 
 from desktop_control import CANVAS_Z, ToolProfile
 from gaze_overlay import (DesktopController, DesktopControlBridge, DesktopSocketServer, GazeOverlay,
@@ -611,6 +611,34 @@ class PythonDesktopTests(unittest.TestCase):
         result = self.request("watch_region", arguments=dict(args, command="keys"))["response"]
         self.assertFalse(result["ok"])
         self.desktop.capture_monitor.assert_not_called()
+
+    def test_static_drawing_tracks_protected_window_geometry_and_visibility(self):
+        screen = self.app.primaryScreen()
+        window = QWidget(None, Qt.WindowType.FramelessWindowHint)
+        self.addCleanup(window.close)
+        window.setGeometry(5, 5, 20, 20)
+        overlay = GazeOverlay(screen, (0, 0, 100, 50))
+        self.addCleanup(overlay.close)
+        overlay.protected_window = window
+        overlay.annotation_canvas.fill(QColor("red"))
+        overlay.has_annotations = True
+        window.show()
+        overlay.show()
+
+        def alphas():
+            # QWidget.grab() would repaint instead of checking the displayed pixels.
+            image = screen.grabWindow(overlay.winId()).toImage()
+            return tuple(image.pixelColor(x, 10).alpha() for x in (10, 50, 80))
+
+        self.wait(lambda: alphas() == (0, 255, 255))
+        window.move(45, 5)
+        self.wait(lambda: alphas() == (255, 0, 255))
+        window.resize(50, 20)
+        self.wait(lambda: alphas() == (255, 0, 0))
+        window.hide()
+        self.wait(lambda: alphas() == (255, 255, 255))
+        window.show()
+        self.wait(lambda: alphas() == (255, 0, 0))
 
     def test_scripts_cannot_obscure_stop_or_pull_the_pointer_off_it(self):
         from PySide6.QtCore import QPoint
