@@ -32,7 +32,7 @@ from pathlib import Path
 import tempfile
 from typing import Sequence
 
-from desktop_control import ToolProfile, canonical_key_name, overlay_element_with_defaults
+from desktop_control import ToolProfile, key_identity, overlay_element_with_defaults
 from mouse_buttons import MouseHolds, button_number, check_released
 from python_sandbox import CAPTURE_TOOLS, DEFAULT_SECONDS, MAX_PYTHON_KEYS, SandboxJob
 from smooth_scroll import MouseOutput
@@ -758,19 +758,12 @@ class VoiceUpdateBridge(QObject):
 def resolve_key(name: str) -> object:
     from pynput.keyboard import Key, KeyCode
 
-    canonical = canonical_key_name(name)
-    key = Key.__members__.get(canonical)
-    if key is not None:
-        return key
-    if len(canonical) == 1:
-        return canonical
-    from Xlib import XK
-
-    XK.load_keysym_group("xkb")
-    keysym = XK.string_to_keysym(name)
-    if not keysym:
+    key = key_identity(name, Key.__members__)
+    if key is None:
         raise ValueError(f"Unknown key: {name}")
-    return KeyCode.from_vk(keysym)
+    if isinstance(key, int):
+        return KeyCode.from_vk(key)
+    return Key.__members__.get(key, key)
 
 
 class KeyHolds:

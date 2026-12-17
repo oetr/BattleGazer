@@ -26,7 +26,7 @@ from typing import Callable
 
 from agent_control import AgentControl, AgentStopped, ModelRequests
 from desktop_control import (INPUT_TOOLS, MAX_SCREENSHOT_CAPTURES, POINTER_TOOLS, ToolProfile, action_request,
-                             canonical_key_name, dispatch_action, input_delay, overlay_element_with_defaults,
+                             dispatch_action, input_delay, key_identity, overlay_element_with_defaults,
                              record_capture, send_command, socket_path)
 from python_sandbox import (DEFAULT_SECONDS, MAX_OUTPUT, MAX_PYTHON_KEYS, MAX_SECONDS, MAX_SOURCE,
                             OBSERVATION_TOOLS, validate_script)
@@ -888,7 +888,10 @@ def _retry_signature(name: str, arguments: dict) -> int:
     elif name == "press_keys":
         keys = request["keys"]
         if isinstance(keys, list) and all(isinstance(key, str) for key in keys):
-            request["keys"] = list(dict.fromkeys(canonical_key_name(key) for key in keys))
+            identities = [key_identity(key) for key in keys]
+            if None not in identities:
+                del request["keys"]
+                request["chord"] = list(dict.fromkeys(identities))
     elif name == "draw_overlay":
         elements = request["elements"]
         if isinstance(elements, list):

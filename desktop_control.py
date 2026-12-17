@@ -4,8 +4,9 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable
+from collections.abc import Callable, Container
 from enum import Enum
+from functools import cache
 import json
 import os
 import socket
@@ -25,17 +26,34 @@ POINTER_TOOLS = {"move_pointer", "move_pointer_delta", "move_mouse_relative", "c
                  "click_in_screenshot", "mouse_down", "mouse_up"}
 INPUT_TOOLS = POINTER_TOOLS | {"scroll", "press_keys", "type_text"}
 MAX_SCREENSHOT_CAPTURES = 10
-KEY_ALIASES = {"control": "ctrl", "super": "cmd", "escape": "esc"}
+KEY_ALIASES = {"control": "ctrl", "super": "cmd", "escape": "esc",
+               "alt_l": "alt", "cmd_l": "cmd", "ctrl_l": "ctrl", "shift_l": "shift"}
+# Importing pynput's Xorg backend opens a display. The agent only needs its named keys.
+_XORG_KEYS = frozenset({
+    "alt", "alt_r", "alt_gr", "backspace", "caps_lock", "cmd", "cmd_r", "ctrl", "ctrl_r",
+    "delete", "down", "end", "enter", "esc", "home", "insert", "left", "menu", "num_lock",
+    "page_down", "page_up", "pause", "print_screen", "right", "scroll_lock", "shift", "shift_r",
+    "space", "tab", "up", "media_play_pause", "media_volume_mute", "media_volume_down",
+    "media_volume_up", "media_previous", "media_next", *(f"f{i}" for i in range(1, 21)),
+})
 
 
-def canonical_key_name(name: str) -> str:
+@cache
+def _x11_keysyms():
+    from Xlib import XK, keysymdef
+
+    for group in keysymdef.__all__:
+        XK.load_keysym_group(group)
+    return XK
+
+
+def key_identity(name: str, named_keys: Container[str] = _XORG_KEYS) -> str | int | None:
+    """Resolve named keys and characters first, then exact-case X11 keysyms."""
     lower = name.lower()
-    if lower != name and len(lower) > 1:
-        # Named X11 symbols such as Aacute and aacute can be distinct keys.
-        from Xlib import XK
-        if XK.string_to_keysym(name) and XK.string_to_keysym(lower):
-            return name
-    return KEY_ALIASES.get(lower, lower)
+    key = KEY_ALIASES.get(lower, lower)
+    if len(key) == 1 or key in named_keys:
+        return key
+    return _x11_keysyms().string_to_keysym(name) or None
 
 
 def overlay_element_with_defaults(element: dict) -> dict:
