@@ -122,6 +122,29 @@ class LayerTests(unittest.TestCase):
         self.assertTrue(changed.restore_errors)
         header.close()
 
+    def test_only_local_approval_can_arm_one_fresh_match(self):
+        target = (123, 456, "Player")
+        self.desktop.control_bridge.cancelled = Event()
+        self.desktop.task_target = Mock(return_value=target)
+        self.desktop.task_tap = Mock()
+        spec = dict(kind="color_watcher", monitor=0, region=[2, 4, 20, 10], color="red", press="x")
+        with self.assertRaises(ValueError):
+            self.manager.execute("task_start", {"spec": dict(spec, approved=True)})
+        watcher = self.manager.start(spec)
+
+        def match():
+            return self.manager.react(watcher, "matched", self.now)
+
+        self.assertEqual(match(), {})
+        self.desktop.task_tap.assert_not_called()
+        self.manager.approve(watcher.id, 1, target)
+        self.now = 30
+        self.assertEqual(match(), {})
+        self.manager.approve(watcher.id, 1, target)
+        self.assertEqual(match(), {"tap": "sent"})
+        self.assertEqual(match(), {})
+        self.desktop.task_tap.assert_called_once_with(spec, target, 30.25)
+
     def test_clock_trail_and_progress_share_desktop_without_losing_history(self):
         self.desktop.control_bridge = SimpleNamespace(stopped=False, generation="current", cancelled=Event())
         self.desktop.application = Mock()

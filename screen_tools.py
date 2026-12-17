@@ -216,8 +216,12 @@ def validate_watcher(spec):
         fields.add("min_pixels")
         _integer("min_pixels", spec.get("min_pixels", 1), 1, width * height)
     elif kind == "color_watcher":
-        fields.add("min_percent")
+        fields.update(("min_percent", "press"))
         _integer("min_percent", spec.get("min_percent", DEFAULT_MIN_PERCENT), 1, 100)
+        if "press" in spec:
+            key = spec["press"]
+            if not isinstance(key, str) or not re.fullmatch("[a-z0-9]|up|down|left|right|space", key):
+                raise ValueError("A watcher may request one letter, digit, arrow or space")
     elif kind == "progress_watcher":
         fields.add("stall_ms")
         _integer("stall_ms", spec.get("stall_ms", 30000), 1000, 86400000)

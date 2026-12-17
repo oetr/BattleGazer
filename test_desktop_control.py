@@ -60,6 +60,27 @@ class KeyboardHoldTests(unittest.TestCase):
         self.assertEqual(self.keyboard.method_calls[-1], call.release(self.key.up))
         self.display.close.assert_called_once()
 
+    def test_task_tap_checks_lane_target_and_pinned_focus_again_before_delivery(self):
+        desktop = self.desktop
+        desktop.control_bridge = self.bridge
+        desktop.mouse_hold.timer.isActive.return_value = False
+        desktop.timed_scroller.timer.isActive.return_value = False
+        target = (0x200, 30, "Player")
+        desktop.task_target = Mock(return_value=target)
+        self.bridge.typing = {}
+        with self.assertRaisesRegex(ValueError, "busy"):
+            desktop.task_tap({"press": "up"}, target, 101)
+        self.bridge.typing = None
+        with self.assertRaisesRegex(ValueError, "target changed"):
+            desktop.task_tap({"press": "up"}, (0x300, 30, "Player"), 101)
+        self.focus.side_effect = [0x200, 0x300]
+        with self.assertRaisesRegex(ValueError, "window changed"):
+            desktop.task_tap({"press": "up"}, target, 101)
+        self.keyboard.press.assert_not_called()
+        self.focus.side_effect = None
+        desktop.task_tap({"press": "up"}, target, 101)
+        self.assertEqual(self.keyboard.method_calls, [call.press(self.key.up), call.release(self.key.up)])
+
     def test_stop_focus_loss_and_typing_end_holds(self):
         from PySide6.QtTest import QTest
 

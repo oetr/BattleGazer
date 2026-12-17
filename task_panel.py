@@ -39,6 +39,11 @@ class TaskPanel(QWidget):
         for control in (self.pause, self.visibility, self.remove, self.restore, self.pictures):
             bar.addWidget(control)
         layout.addLayout(bar)
+        self.approve = QPushButton()
+        self.approve.hide()
+        self.approve.clicked.connect(self.allow_once)
+        self.offer = None
+        layout.addWidget(self.approve)
         self.selection = None
         self.pause.clicked.connect(lambda: self.change(action=self.pause.text().lower()))
         self.visibility.clicked.connect(lambda: self.change(action=self.visibility.text().lower()))
@@ -52,6 +57,11 @@ class TaskPanel(QWidget):
         self.timer.timeout.connect(self.refresh)
         self.timer.start(500)
         self.refresh()
+
+    def allow_once(self):
+        if self.offer:
+            self.tasks.approve(*self.offer)
+            self.refresh()
 
     def open_pictures(self):
         try:
@@ -105,12 +115,29 @@ class TaskPanel(QWidget):
         self.pause.setEnabled(enabled and t["status"] != "finished")
         self.pause.setText("Pause" if not t or t["status"] == "running" else "Resume")
         description = "No background tasks"
+        self.offer = None
+        self.approve.hide()
         if t:
             description = f"{t['kind']} · {t['delivery']}"
             if "region" in t:
                 description += f" · monitor {t['monitor']} {t['region']}"
             if t["error"]:
                 description += f" · {t['error']}"
+            if "requested_key" in t and enabled and t["status"] == "running":
+                task = tasks.tasks[t["id"]]
+                key = t["requested_key"]
+                if task.approved_at is not None:
+                    description += f" · Armed: one {key} tap. Pause to revoke."
+                elif task.target:
+                    window, pid, app = task.target
+                    self.offer = (*self.selection, task.target)
+                    app = "".join(c for c in app if c.isalnum())[:24]
+                    self.approve.setText(f"Allow one {key} tap on next match within 30s · {app} {pid} / {window:#x}")
+                    self.approve.show()
+                else:
+                    description += f" · To request {key}, focus the X11 window containing the crop."
+                if t["last_event"] and "tap" in t["last_event"]:
+                    description += f" · Last tap: {t['last_event']['tap']}"
         if tasks.restore_errors:
             description += f" · {tasks.restore_errors[0]}"
         self.details.setText(description)

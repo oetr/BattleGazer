@@ -1410,6 +1410,7 @@ class GazeOverlay(QWidget):
         self.annotation_canvas.fill(Qt.GlobalColor.transparent)
         self.temporary_canvas: QImage | None = None
         self.task_layers = {}
+        self.protect_controls = False
         self.protected_window: QWidget | None = None
         self.has_annotations = False
         self.flash_rect: tuple[int, int, int, int] | None = None
@@ -1437,13 +1438,16 @@ class GazeOverlay(QWidget):
 
     def paintEvent(self, event: object) -> None:
         painter = QPainter(self)
-        painter.drawImage(0, 0, self.annotation_canvas)
-        if self.temporary_canvas is not None or self.task_layers:
+        if not self.protect_controls:
+            painter.drawImage(0, 0, self.annotation_canvas)
+        if self.temporary_canvas is not None or self.task_layers or self.protect_controls:
             painter.save()
             window = self.protected_window
             if window is not None and window.isVisible():
                 protected = window.frameGeometry().translated(-self.screen_bounds[0], -self.screen_bounds[1])
                 painter.setClipRegion(QRegion(self.rect()).subtracted(QRegion(protected)))
+            if self.protect_controls:
+                painter.drawImage(0, 0, self.annotation_canvas)
             if self.temporary_canvas is not None:
                 painter.drawImage(0, 0, self.temporary_canvas)
             paint_layers(painter, self.task_layers)
@@ -1987,6 +1991,48 @@ class OverlayApplication:
         self.timed_scroller.start(dx, dy, duration)
         return {"dx": dx, "dy": dy, "duration": duration, "units": "nominal_pixels",
                 "high_resolution": self.mouse_output.high_resolution}
+
+    def task_target(self, spec):
+        from Xlib import Xatom
+        from Xlib.display import Display
+
+        with closing(Display()) as display:
+            window_id = active_x11_window_id(display)
+            self.assert_focused_window_allowed(window_id)
+            window = display.create_resource_object("window", window_id)
+            pid = window.get_full_property(display.intern_atom("_NET_WM_PID"), Xatom.CARDINAL)
+            if pid is None or not len(pid.value) or int(pid.value[0]) in (0, os.getpid()):
+                raise ValueError("Cannot identify external task target")
+            geometry = window.get_geometry()
+            at = display.screen().root.translate_coords(window, 0, 0)
+            bounds = QRect(at.x, at.y, geometry.width, geometry.height)
+            sx, sy, _, _ = self.screen_geometries[spec["monitor"]]
+            crop = QRect(*spec["region"]).translated(sx, sy)
+            if not bounds.contains(crop) or (self.conversation_window.isVisible()
+                                             and self.conversation_window.frameGeometry().intersects(crop)):
+                raise ValueError("Target must contain the unobstructed task crop")
+            return window_id, int(pid.value[0]), (window.get_wm_class() or ["X11"])[-1]
+
+    def task_tap(self, spec, target, deadline):
+        bridge = self.control_bridge
+        token = bridge.cancelled
+
+        def expired():
+            return token.is_set() or bridge.stopped or time.monotonic() >= deadline
+
+        if (expired() or bridge.profile is not ToolProfile.DESKTOP or bridge.active_job is not None
+                or bridge.typing is not None or bridge.motion is not None or bridge.buttons.held
+                or self.key_hold.deadlines or self.mouse_hold.timer.isActive() or self.timed_scroller.timer.isActive()):
+            raise ValueError("Input busy, expired or stopped")
+        if self.task_target(spec) != target:
+            raise ValueError("Approved target changed")
+        try:
+            self.key_hold.pin_focus(expired)
+            if self.key_hold.window != target[0] or expired():
+                raise ValueError("Approved focus changed or expired")
+            self.press_keys([spec["press"]], 0, "press", sandbox=True)
+        finally:
+            self.key_hold.stop()
 
     def press_keys(self, keys: object, duration: object = 0, action: object = "press", *,
                    sandbox: bool = False) -> dict[str, object]:

@@ -142,6 +142,9 @@ class Task:
     asset: object = None
     detector: TaskDetector | None = None
     source_sequence: int = 0
+    target: tuple | None = None
+    approved_at: float | None = None
+    probe_at: float = 0
 
     @property
     def kind(self):
@@ -166,6 +169,10 @@ class Task:
             info.update(region=spec["region"])
         if self.detector:
             info.update(measurements=self.detector.measurements)
+        if "press" in spec:
+            info["requested_key"] = spec["press"]
+            if self.approved_at is not None and now < self.approved_at + 30:
+                permissions.append(f"one {spec['press']} tap")
         if self.kind == "custom_python":
             permissions.append("sandbox")
             if "region" in spec:
@@ -227,6 +234,8 @@ class TaskManager:
 
     def prepare(self, task):
         validate_spec(task.spec, self.profile, self.python_enabled)
+        if "press" in task.spec and any("press" in t.spec and t.id != task.id for t in self.tasks.values()):
+            raise ValueError("Only one watcher may request input at a time")
         if task.kind == "custom_python":
             if sum(t.kind == task.kind and t.id != task.id for t in self.tasks.values()) >= 4:
                 raise ValueError("Custom task limit reached")
@@ -276,7 +285,8 @@ class TaskManager:
             self.changed(old, None)
             return None
         now = self.clock()
-        task = replace(old, revision=revision + 1, updated=self.wall(), next_tick=0)
+        task = replace(old, revision=revision + 1, updated=self.wall(), next_tick=0,
+                       target=None, approved_at=None, probe_at=0)
         if set(change) == {"restore"} and type(change["restore"]) is bool:
             task.spec = {**old.spec, **change}
         elif action == "move" and old.kind in VISUAL and set(change) & PLACEMENT and not set(change) - PLACEMENT - {"action"}:

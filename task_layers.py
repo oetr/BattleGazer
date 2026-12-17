@@ -238,6 +238,7 @@ class LayerTasks(TaskManager):
         if old is not None and old.id in self.inflight:
             self.inflight[old.id][1].cancelled.set()
         super().changed(old, new)
+        self.desktop.overlay.protect_controls = any("press" in t.spec for t in self.tasks.values())
         if new is not None:
             self.refresh(new)
         else:
@@ -342,6 +343,34 @@ class LayerTasks(TaskManager):
             except Exception as exc:
                 self.fail(task, exc)
 
+    def approve(self, identifier, revision, target):
+        task = self.tasks.get(identifier)
+        if (task is None or task.revision != revision or task.target != target or not target
+                or task.status != "running" or self.desktop.control_bridge.cancelled.is_set()):
+            return
+        task.approved_at = self.clock()
+
+    def react(self, task, event, captured_at):
+        now = self.clock()
+        if task.approved_at is not None and now >= task.approved_at + 30:
+            task.approved_at = task.target = None
+        if task.target is None and now >= task.probe_at:
+            task.probe_at = now + 1
+            try:
+                task.target = self.desktop.task_target(task.spec)
+            except Exception:
+                return {}  # No eligible X11 window; observation remains available.
+        if event != "matched" or task.approved_at is None or captured_at < task.approved_at:
+            return {}
+        # Consume the grant even on failure. Never retry a possibly delivered key.
+        target, deadline = task.target, min(task.approved_at + 30, captured_at + .25)
+        task.approved_at = task.target = None
+        try:
+            self.desktop.task_tap(task.spec, target, deadline)
+            return {"tap": "sent"}
+        except Exception as exc:
+            return {"tap": "stopped", "reason": str(exc)[:120]}
+
     def tick(self, task, now):
         super().tick(task, now)
         if task.kind == "custom_python":
@@ -354,9 +383,10 @@ class LayerTasks(TaskManager):
                 frame = np.frombuffer(result["pixels"], np.uint8).reshape(result["height"], result["width"], 4)
                 event = task.detector.sample(task.seconds(result["captured_at"]), frame)
                 task.updated = self.wall()
+                action = self.react(task, event, result["captured_at"]) if "press" in task.spec else {}
                 if event:
                     self.emit(task, event, monitor=task.spec["monitor"], region=task.spec["region"],
-                              **task.detector.measurements)
+                              **task.detector.measurements, **action)
             return
         if task.kind == "pointer_trail" or task.spec.get("anchor") == "pointer":
             self.refresh(task)

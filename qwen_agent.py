@@ -448,7 +448,8 @@ def task_tools(profile, python_enabled=False):
                    "transition, batched after 10 events or 5 seconds. Restore is opt-in.")
     if desktop:
         kinds.extend(["pointer_trail", *screen_tools.WATCHERS])
-        fields.update(CONDITION_FIELDS, fps={"type": "integer", "minimum": 1, "maximum": 5},
+        fields.update(CONDITION_FIELDS, press={"type": "string", "description": "Color watcher only: request one letter, digit, arrow or space on next match. Requires local approval in Tasks for one tap within 30s; never assume approval."},
+                      fps={"type": "integer", "minimum": 1, "maximum": 5},
                       delay_ms={"type": "integer", "minimum": 0, "maximum": 3000},
                       stall_ms={"type": "integer", "minimum": 1000}, min_pixels={"type": "integer", "minimum": 1})
         description += (" Trail delay_ms defaults to 340. Watchers require monitor and region [x,y,w,h], "
