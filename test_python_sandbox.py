@@ -19,6 +19,16 @@ class SandboxTests(unittest.TestCase):
 
 @unittest.skipUnless(Path("/usr/bin/bwrap").exists(), "needs Bubblewrap")
 class RuntimeTests(unittest.TestCase):
+    def test_preloaded_bg_and_both_imports_share_the_desktop_api(self):
+        result = SandboxJob("""
+preloaded = bg
+import bg, battlegazer
+assert preloaded is bg is battlegazer
+print(bg.call('desktop_state')['name'])
+""").run(lambda name, args: {"ok": True, "name": name})
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["output"], "desktop_state\n")
+
     def test_numerical_worker_has_no_host_or_process_access(self):
         with patch.dict(os.environ, {"BG_TEST_SECRET": "secret"}):
             result = SandboxJob(f"""

@@ -75,8 +75,9 @@ def frames(monitor, region=None, fps=30):
 if __name__ == "__main__":
     _restrict(int(sys.argv[1]))
     sys.path.append("/packages")
-    sys.modules["battlegazer"] = sys.modules[__name__]
+    api = sys.modules[__name__]
+    sys.modules["battlegazer"] = sys.modules["bg"] = api
     transport = io.FileIO(0, "r+", closefd=False)
     _channel = io.BufferedRWPair(transport, transport)
     source = json.loads(_channel.readline())
-    exec(compile(source, "<script>", "exec"), {"__name__": "__main__"})
+    exec(compile(source, "<script>", "exec"), {"__name__": "__main__", "bg": api})
