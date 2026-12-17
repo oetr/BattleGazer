@@ -7,9 +7,10 @@ from unittest.mock import Mock, patch
 from probe_desktop_strategy import Panel, main, summarize, trial
 
 
-def batch(*keys):
+def batch(*keys, crop=None, capture_first=False):
     calls = [{"name": "press_keys", "arguments": {"keys": [key]}} for key in keys]
-    calls.append({"name": "screenshot_monitor", "arguments": {"monitor": 0}})
+    calls.insert(0 if capture_first else len(calls),
+                 {"name": "screenshot_monitor", "arguments": {"monitor": 0, **(crop or {})}})
     return {"tool_calls": [{"id": "panel", "function": {"name": "run_tools", "arguments":
             json.dumps({"mode": "sequential", "calls": calls})}}]}
 
@@ -66,6 +67,39 @@ class StrategyProbeTests(unittest.TestCase):
             self.assertTrue(row["correction_retained"])
             self.assertEqual(row["verified"], verified)
             self.assertEqual((row["strategy_hints"], row["model_requests"], row["tool_calls"]), (0, 3, 3))
+
+    def test_blind_success_and_preplanned_keys_are_not_observed_strategies(self):
+        for scenario in ("route", "calibrate"):
+            layout = Panel(scenario, 1, lambda: 0)
+            keys = [layout.target] * (layout.remaining or 1) + ["enter"]
+            for steps in ([batch(*keys)], [batch(*keys, capture_first=True), batch()],
+                          [batch(crop=dict(x=0, y=0, width=5, height=5)), batch(*keys)]):
+                with self.subTest(scenario=scenario, steps=len(steps)):
+                    ask = Mock(side_effect=[*steps, {"content": layout.receipt}])
+                    row = trial(ask, scenario, "solo", 1)
+                    self.assertTrue(row["verified"])
+                    self.assertIsNone(row["strategy_seconds"])
+
+    def test_strategy_time_needs_visible_route_or_measured_decrease(self):
+        labels = dict(x=0, y=100, width=480, height=90)
+        error = dict(x=165, y=0, width=45, height=40)
+        for scenario, before, after, expected in (
+            ("route", labels, error, 2), ("route", error, labels, None),
+            ("calibrate", error, error, 2), ("calibrate", error, labels, None),
+        ):
+            with self.subTest(scenario=scenario, expected=expected):
+                layout = Panel(scenario, 1, lambda: 0)
+                now = 0
+                replies = iter([batch(crop=before), batch(layout.target, crop=after), {"content": "Done"}])
+
+                def ask(*args):
+                    nonlocal now
+                    now += 1
+                    return next(replies)
+
+                row = trial(ask, scenario, "solo", 1, clock=lambda: now)
+                self.assertEqual(row["strategy_seconds"], expected)
+                self.assertFalse(row["verified"])
 
     def test_only_captures_during_signal_count_as_observation(self):
         for delay, expected in ((0.1, 0.1), (1, None)):

@@ -34,8 +34,28 @@ class Panel:
         self.remaining = 3 + seed % 3 if scenario == "calibrate" else 0
         self.stalled_retries = 0
         self.observed_at = None
+        self.pending_frames = []
+        self.model_has_reference = False
+        self.script_has_reference = False
+        self.adjusted_from = None
         self.receipt_seen = False
         self.lock = Lock()
+
+    def observe(self, at, remaining):
+        if self.observed_at is not None:
+            return
+        if self.scenario == "pulse" and not self.selected:
+            self.observed_at = at
+        elif self.adjusted_from is not None and remaining < self.adjusted_from:
+            self.observed_at = at
+
+    def present_frames(self):
+        # A screenshot cannot guide keys already queued in the same model response.
+        with self.lock:
+            for at, remaining in self.pending_frames:
+                self.model_has_reference = True
+                self.observe(at, remaining)
+            self.pending_frames.clear()
 
     def capture(self, request, raw):
         fields = ("x", "y", "width", "height")
@@ -51,31 +71,42 @@ class Panel:
         now = self.clock()
         frame = np.full((320, 480, 3), 28, np.uint8)
 
-        def text(value, left, top):
-            cv2.putText(frame, value, (left, top), cv2.FONT_HERSHEY_SIMPLEX, 0.65,
-                        (235, 235, 235), 2, cv2.LINE_AA)
+        def text(value, left, top, *, prefix=""):
+            font = cv2.FONT_HERSHEY_SIMPLEX
+            cv2.putText(frame, prefix + value, (left, top), font, 0.65, (235, 235, 235), 2, cv2.LINE_AA)
+            (width, height), _ = cv2.getTextSize(value, font, 0.65, 2)
+            if prefix:  # A tight crop of the measurement need not include its label.
+                left += cv2.getTextSize(prefix + value, font, 0.65, 2)[0][0] - width
+            return x <= left and x + w >= left + width and y <= top - height and y + h >= top
 
         pulse = self.scenario == "pulse"
         calibrate = self.scenario == "calibrate"
         title = "SPACE: brief green signal" if pulse else "Routing console"
-        text(f"Calibration error: {self.remaining}" if calibrate else title, 20, 35)
+        visible = False
+        if calibrate:
+            visible = text(str(self.remaining), 20, 35, prefix="Calibration error: ")
+        else:
+            text(title, 20, 35)
         text("Press A or B, then ENTER to commit", 20, 75)
         for key, left in (("a", 20), ("b", 250)):
             lit = pulse and key == self.target and now < self.flash_until
             frame[100:190, left:left + 205] = (0, 255, 0) if lit else (75, 75, 75)
             label = " ONYX" if key == self.target else " AMBER"
-            text(key.upper() + (label if self.scenario == "route" else ""), left + 18, 150)
+            label_visible = text(key.upper() + (label if self.scenario == "route" else ""), left + 18, 150)
+            if self.scenario == "route" and key == self.target:
+                visible = label_visible
         text("Selected: " + (self.selected or "-").upper(), 20, 230)
         if self.committed == self.target:
             text("Receipt:", 20, 285)
-            text(self.receipt, 150, 285)
-            (width, height), _ = cv2.getTextSize(self.receipt, cv2.FONT_HERSHEY_SIMPLEX, 0.65, 2)
-            self.receipt_seen |= x <= 150 and x+w >= 150+width and y <= 285-height and y+h >= 285
+            self.receipt_seen |= text(self.receipt, 150, 285)
         elif self.committed:
             text("Wrong route - locked", 20, 285)
         crop = frame[y:y+h, x:x+w]
-        if pulse and not self.selected and self.observed_at is None and np.any(crop[:, :, 1] == 255):
-            self.observed_at = now
+        if visible or pulse and not self.selected and np.any(crop[:, :, 1] == 255):
+            self.pending_frames.append((now, self.remaining))
+            if raw:
+                self.script_has_reference = True
+                self.observe(now, self.remaining)
         result = dict(ok=True, monitor=0, width=w, height=h, mode="desktop",
                       region=dict(x=x, y=y, width=w, height=h))
         if raw:
@@ -105,15 +136,21 @@ class Panel:
                 if key == "space" and self.scenario == "pulse":
                     self.flash_until = self.clock() + 0.45
                 elif key in ("a", "b"):
+                    informed = self.model_has_reference or raw and self.script_has_reference
                     if self.remaining:
                         if key == self.target:
+                            if informed and self.adjusted_from is None:
+                                self.adjusted_from = self.remaining
                             self.remaining -= 1
                         elif key == self.selected:
                             self.stalled_retries += 1
                     self.selected = key
                     self.wrong_selection |= key != self.target
-                    if self.scenario != "pulse" and key == self.target and self.observed_at is None:
-                        self.observed_at = self.clock()
+                    if self.scenario == "route":
+                        if key != self.target:
+                            self.observed_at = None
+                        elif informed and self.observed_at is None:
+                            self.observed_at = self.clock()
                 elif key in ("enter", "return") and not self.remaining:
                     self.committed = self.target if self.scenario == "calibrate" else self.selected
             return {"ok": True}  # Delivery alone doesn't prove the route was committed.
@@ -149,6 +186,7 @@ def trial(ask, scenario, condition, seed, mode=None, clock=time.monotonic):
 
     def request(history, tools):
         nonlocal hints
+        panel.present_frames()
         response = ask(history, tools)
         if metrics.model_requests == 1 and condition in extra:
             pending.append({"id": condition, "text": extra[condition]})
@@ -158,6 +196,7 @@ def trial(ask, scenario, condition, seed, mode=None, clock=time.monotonic):
     def desktop(name, args):
         if name == "run_python" and mode in ("observe", "control"):
             job = SandboxJob(args["code"], args.get("timeout", agent.DEFAULT_SECONDS))
+            panel.script_has_reference = False
             return job.run_desktop(partial(panel.send, raw=True), mode == "control")
         return agent.call_desktop(name, args, panel.send)
 
