@@ -52,6 +52,7 @@ def _snapshot(image):
 class Scene:
     annotations: QImage | None
     temporary: QImage | None
+    drawing_ids: set
     layers: dict
     order: dict
     clown: bool
@@ -143,7 +144,7 @@ class FrameBatch:
                 image = image.copy(crop)
         if layers != {'desktop'}:
             for layer in layers:
-                if layer.startswith('task:') and layer[5:] not in scene.layers:
+                if layer.startswith('task:') and layer[5:] not in scene.drawing_ids:
                     raise ValueError('Expected a non-live drawing task; live feedback is disabled')
             rect = _region(src, self.screens).getRect()
             image = desktop.compose_capture(layers, image, scene.annotations, rect, desktop.geometry,
@@ -209,12 +210,11 @@ class LiveEngine(QObject):
     def _scene(self, streams):
         overlay = self.desktop.overlay
         # All live layers are excluded, including indirect cycles through other monitors.
-        layers = {k: self.manager.layers.get(k) for k, t in self.manager.tasks.items()
-                  if t.kind != 'live' and not t.detector}
-        layers = {k: v for k, v in layers.items() if v is not None}
+        drawing_ids = {k for k, t in self.manager.tasks.items() if t.kind != 'live' and not t.detector}
+        layers = {k: v for k, v in self.manager.layers.items() if k in drawing_ids}
         inherit = any(src.get('color_mode') == 'inherit' for stream, _ in streams
                       for src in stream.task.spec['sources'])
-        return Scene(_snapshot(overlay.annotation_canvas), _snapshot(overlay.temporary_canvas), layers,
+        return Scene(_snapshot(overlay.annotation_canvas), _snapshot(overlay.temporary_canvas), drawing_ids, layers,
                      overlay.canvas_z.copy(), inherit and self.desktop.conversation_window.clown_vision_enabled(),
                      {int(overlay.winId())})
 

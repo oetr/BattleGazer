@@ -73,6 +73,21 @@ class LiveTests(unittest.TestCase):
         self.wait(lambda: one.id in self.manager.layers)
         self.assertEqual(self.manager.tasks[one.id].revision, 2)
 
+    def test_hidden_drawing_contributes_no_pixels_until_shown(self):
+        ink = self.manager.start(dict(kind='drawing', monitor=0, elements=[
+            dict(type='line', x1=0, x2=20, y1=5, y2=5, stroke_width=6, color='blue')]))
+        source = dict(name='work', monitor=0, layers=[f'task:{ink.id}'])
+        task = self.manager.start(dict(self.spec, sources=[source]))
+        self.wait(lambda: task.asset and task.asset.pixelColor(5, 5) == QColor('blue'))
+        self.manager.update(ink.id, 1, dict(action='hide'))
+        self.wait(lambda: task.asset and task.asset.pixelColor(5, 5).alpha() == 0)
+        self.manager.update(ink.id, 2, dict(action='show'))
+        self.wait(lambda: task.asset and task.asset.pixelColor(5, 5) == QColor('blue'))
+        self.assertFalse(self.backend.grab.called)
+        self.manager.update(ink.id, 3, dict(action='remove'))
+        self.wait(lambda: task.status == 'failed')
+        self.assertIsNone(task.asset)
+
     def test_late_frame_after_edit_and_stop_is_discarded(self):
         gate = Event()
         self.addCleanup(gate.set)
