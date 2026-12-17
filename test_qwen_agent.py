@@ -1539,6 +1539,25 @@ class QwenAgentTests(unittest.TestCase):
                     run_turn([], ask, desktop, max_calls=2)
                 self.assertEqual(len(calls), expected)
 
+    def test_silent_wakes_compact_as_evidence_not_typed_requests(self):
+        wakes = [qwen_agent.task_event_message(dict(type="task_events", events=[dict(event="changed", sequence=i)]))
+                 for i in range(40)]
+        typed = {"role": "user", "content": wakes[0]["content"]}
+        messages = [{"role": "system", "content": "base prompt"}, typed, *wakes]
+        payloads = []
+
+        def summarize(prompt, tools):
+            payloads.append(json.loads(prompt[-1]["content"]))
+            return {"content": json.dumps(dict(durable_additions=[], durable_updates=[],
+                    durable_removals=[], working_summary="Region changed repeatedly."))}
+
+        self.assertTrue(compact_history(messages, summarize, self._context_size, 1))
+        self.assertEqual(payloads[0]["recent_user_context"], [typed])
+        self.assertTrue(all(m["role"] != "user" for m in payloads[0]["older_messages"]))
+        self.assertIn(typed, messages)
+        self.assertEqual(messages[-1], wakes[-1])
+        self.assertNotIn(wakes[0], messages)
+
     def test_context_compaction_keeps_recent_turns_and_summarized_memory(self) -> None:
         messages = [
             {"role": "system", "content": "base prompt"},
