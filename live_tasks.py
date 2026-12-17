@@ -9,7 +9,7 @@ from PySide6.QtCore import QObject, QRect, Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QImage
 
 from desktop_control import capture_options
-from live_canvas import compose
+from live_canvas import GLCanvas, compose
 from live_capture import XCapture
 from live_spec import check_size, MAX_PIXELS
 from live_worker import LiveWorker
@@ -155,7 +155,9 @@ class LiveEngine(QObject):
         self.desktop = manager.desktop
         self.streams = {}
         self.pool = ThreadPoolExecutor(1, thread_name_prefix='live-capture')
-        self.capture = self.gpu = None
+        self.capture = None
+        self.surface = GLCanvas.surface()
+        self.gpu = GLCanvas(self.surface)
         self.pending = None
         self.closed = False
         self.timer = QTimer(self)
@@ -179,6 +181,7 @@ class LiveEngine(QObject):
             self.timer.start(0)
 
     def _release(self):
+        self.gpu.close()
         if self.capture is not None:
             self.capture.close()
             self.capture = None
@@ -192,6 +195,8 @@ class LiveEngine(QObject):
         self.streams.clear()
         self.pool.submit(self._release)
         self.pool.shutdown(wait=True)
+        if self.surface is not None:
+            self.surface.destroy()
 
     def _scene(self, streams):
         overlay = self.desktop.overlay
@@ -216,6 +221,9 @@ class LiveEngine(QObject):
             try:
                 frames = {s['name']: batch.source(s, self.desktop) for s in stream.task.spec['sources']}
                 result = stream.render(frames, self.manager.paint, elapsed, captured_at, self.gpu)
+                stream.renderer = self.gpu.backend
+                stream.transport = ('layers' if not batch.requests else
+                                    'shm' if self.capture.shm is not None else 'x11')
             except Exception as exc:
                 result = exc
             results.append((stream, result))
@@ -297,7 +305,7 @@ class LiveEngine(QObject):
             elapsed = max(0.001, now - stream.started)
             task.metrics = dict(frames=stream.count, fps=round((stream.count - 1)/elapsed, 1),
                                 skipped=stream.skipped, render_ms=round((now - start)*1000, 1),
-                                callbacks=stream.callbacks)
+                                callbacks=stream.callbacks, renderer=stream.renderer, capture=stream.transport)
             task.asset = image
             task.updated = self.manager.wall()
             self.manager.refresh(task)

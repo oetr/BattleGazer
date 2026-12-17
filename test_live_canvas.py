@@ -6,7 +6,7 @@ from PySide6.QtGui import QColor, QImage
 from PySide6.QtWidgets import QApplication
 
 from gaze_overlay import paint_annotation
-from live_canvas import compose
+from live_canvas import GLCanvas, compose
 from live_spec import validate_live, validate_views
 
 
@@ -29,6 +29,16 @@ class CanvasTests(unittest.TestCase):
         self.assertEqual(out.pixelColor(0, 1).alpha(), 0)
         self.assertEqual(out.pixelColor(5, 1).alpha(), 0)
         self.assertAlmostEqual(out.pixelColor(1, 0).blue(), 128, delta=1)
+
+    def test_gl_failure_falls_back_to_the_same_operations(self):
+        from unittest.mock import patch
+        gpu = GLCanvas(None)
+        gpu.enabled = True
+        with patch.object(gpu, '_bind', return_value=False):
+            out = compose((600, 600), {'a': self.frame}, [dict(source='a', rotate=90)], paint_annotation, gpu)
+        self.assertFalse(gpu.enabled)
+        self.assertEqual(out.pixelColor(300, 450), QColor('red'))
+        self.assertEqual(out.pixelColor(10, 300).alpha(), 0)
 
     def test_declarations_and_worker_results_cannot_grant_new_sources(self):
         spec = dict(monitor=0, sources=[dict(name='a', window=42, pid=80)], views=[dict(source='a')])

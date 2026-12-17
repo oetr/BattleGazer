@@ -91,6 +91,7 @@ class LiveTests(unittest.TestCase):
         current = self.manager.update(task.id, 3, {'action':'resume'})
         self.wait(lambda: current.asset)
         self.assertEqual(current.asset.width(), 40)
+        self.desktop.overlay.update.assert_called_with(QRect(105, 6, 40, 20))
         paused = self.manager.update(task.id, 4, {'action':'pause'})
         self.assertIsNotNone(paused.asset)
         self.assertFalse(self.manager.live.streams)

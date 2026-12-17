@@ -280,6 +280,7 @@ class LayerTasks(TaskManager):
         return parts
 
     def refresh(self, task):
+        old = self.layers.get(task.id)
         if task.asset is None or not task.visible or task.status == "suspended":
             self.layers.pop(task.id, None)
         elif task.kind == "pointer_trail" and task.status == "paused" and task.id in self.layers:
@@ -291,7 +292,16 @@ class LayerTasks(TaskManager):
             self.layers[task.id] = Layer(task.z_index, parts)
             if inserted:
                 _restore_order(self.layers, self.tasks)
-        self.desktop.overlay.update()
+        if task.kind == 'live':
+            dirty = QRect()
+            for layer in (old, self.layers.get(task.id)):
+                if layer:
+                    for image, point, clip in layer.parts:
+                        dirty = dirty.united(QRect(point, image.size()).intersected(clip))
+            if not dirty.isEmpty():
+                self.desktop.overlay.update(dirty)
+        else:
+            self.desktop.overlay.update()
 
     def changed(self, old, new):
         if old is not None and old.id in self.inflight:
