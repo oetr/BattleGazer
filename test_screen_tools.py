@@ -19,7 +19,8 @@ class ScreenTests(unittest.TestCase):
                       dict(region=[39, 18, 2, 4], color="blue", press="right")]
         self.reaction = dict(monitor=2, rules=self.rules, fps=8, max_actions=4, stall_timeout_ms=500)
 
-    def run_frames(self, name, args, frames):
+    def run_frames(self, name, args, frames, **capture):
+        args = {**args, **capture}
         job = ScreenJob(name, args, clock=lambda: self.now)
         frames = iter(frames)
 
@@ -32,7 +33,7 @@ class ScreenTests(unittest.TestCase):
                 self.taps.extend(request["keys"])
                 return {"ok": True}
             self.assertEqual(request, dict(command="screenshot_monitor", monitor=2, x=35, y=18,
-                                           width=6, height=4, mode="desktop"))
+                                           width=6, height=4, **(capture or {"mode": "desktop"})))
             return dict(ok=True, monitor=2, region=dict(x=35, y=18), width=6, height=4,
                         captured_at=self.now, pixel_format="RGBA", pixels=next(frames).tobytes())
 
@@ -53,6 +54,18 @@ class ScreenTests(unittest.TestCase):
         self.assertEqual(result["component_count"], 2)
         self.assertEqual(result["largest"][0], dict(bounds=[36, 19, 3, 2], center=[37, 19.5], pixels=6))
         self.assertEqual(result["screenshot_pixels"], 24)
+
+    def test_transparent_pixels_are_not_black_but_black_ink_is_a_change(self):
+        empty = np.zeros_like(self.blank)
+        ink = empty.copy()
+        ink[1, 2, 3] = 255
+        options = dict(layers=["annotations"], color_mode="original")
+        inspected = self.run_frames("inspect_region", dict(self.crop, color="black"), [ink], **options)
+        self.assertEqual(inspected["matched_pixels"], 1)
+        self.assertEqual(inspected["dominant"], [dict(color="#000000", pixels=1)])
+        watched = self.run_frames("watch_region", dict(self.crop, duration_ms=200, fps=10), [empty, ink], **options)
+        self.assertEqual(watched["changes"], [dict(ms=100, pixels=1, bounds=[37, 19, 1, 1],
+                                                    from_mean=None, to_mean="#000000")])
 
     def test_watch_locates_flash_and_return_without_reporting_noise(self):
         noise = self.blank.copy()
@@ -160,6 +173,7 @@ class ScreenTests(unittest.TestCase):
 
     def test_reject_entire_reaction_before_any_input(self):
         for extra in (dict(max_actions=True), dict(stall_timeout_ms=5000), dict(progress_pixels=2),
+                      dict(layers=["invalid"]), dict(mode="combined", layers=["desktop"]), dict(color_mode="blue"),
                       dict(rules=self.rules + [dict(self.rules[0], press=["ctrl", "z"])]),
                       dict(rules=[dict(self.rules[0], min_percent=0)]), dict(success=self.rules[0]),
                       dict(success=dict(region=[8000, 9000, 10, 10], color="red"))):

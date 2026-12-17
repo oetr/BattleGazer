@@ -10,7 +10,7 @@ import time
 import cv2
 import numpy as np
 
-from desktop_control import DesktopJob, key_identity
+from desktop_control import CAPTURE_FIELDS, DesktopJob, capture_options, key_identity
 
 
 MAX_PIXELS = 1920 * 1080
@@ -73,7 +73,7 @@ def _sampling(fps: int, field: str, milliseconds: int) -> None:
 
 
 def _validate_reaction(args: dict) -> tuple[dict, list[int]]:
-    if set(args) - {"monitor", "rules", "success", "progress_region", "progress_pixels", "max_actions",
+    if set(args) - {*CAPTURE_FIELDS, "monitor", "rules", "success", "progress_region", "progress_pixels", "max_actions",
                     "timeout_ms", "stall_timeout_ms", "fps"}:
         raise ValueError("Unknown react_to_screen arguments")
     args = {"timeout_ms": DEFAULT_TIMEOUT_MS, "fps": DEFAULT_FPS, **args}
@@ -108,19 +108,20 @@ def validate_screen(name: str, args: dict) -> tuple[dict, list[int]]:
     """Return effective arguments and capture bounds without modifying the submitted plan."""
     if not isinstance(args, dict):
         raise ValueError("Expected screen arguments")
+    capture_options(args)
     _integer("monitor", args.get("monitor"), 0, 65535)
     if name == "react_to_screen":
         return _validate_reaction(args)
     region = _region(args.get("region"))
     if name == "inspect_region":
-        if set(args) - {"monitor", "region", "color", "tolerance"}:
+        if set(args) - {*CAPTURE_FIELDS, "monitor", "region", "color", "tolerance"}:
             raise ValueError("Unknown inspect_region arguments")
         if "color" in args or "tolerance" in args:
             _rgb(args.get("color"))
             args = {"tolerance": DEFAULT_TOLERANCE, **args}
             _integer("tolerance", args["tolerance"], 0, 255)
     elif name == "watch_region":
-        if set(args) - {"monitor", "region", "duration_ms", "fps", "min_pixels"}:
+        if set(args) - {*CAPTURE_FIELDS, "monitor", "region", "duration_ms", "fps", "min_pixels"}:
             raise ValueError("Unknown watch_region arguments")
         args = {"fps": DEFAULT_FPS, "min_pixels": DEFAULT_MIN_PIXELS, **args}
         _integer("duration_ms", args.get("duration_ms"), 50, MAX_MS)
@@ -134,25 +135,34 @@ def validate_screen(name: str, args: dict) -> tuple[dict, list[int]]:
 def _mask(frame: np.ndarray, condition: dict) -> np.ndarray:
     rgb = _rgb(condition["color"])
     tolerance = condition["tolerance"]
-    return cv2.inRange(frame, (*[c - tolerance for c in rgb], 0), (*[c + tolerance for c in rgb], 255))
+    return cv2.inRange(frame, (*[c - tolerance for c in rgb], 1), (*[c + tolerance for c in rgb], 255))
 
 
 def _changes(before: np.ndarray, after: np.ndarray) -> np.ndarray:
-    # Ignore alpha and small rendering noise; compare to the last significant state.
-    return cv2.bitwise_not(cv2.inRange(cv2.absdiff(before, after), (0, 0, 0, 0), (15, 15, 15, 255)))
+    # Black ink can appear on transparent black. RGB changes under zero alpha are invisible.
+    visible = cv2.bitwise_or(cv2.extractChannel(before, 3), cv2.extractChannel(after, 3))
+    noise = cv2.inRange(cv2.absdiff(before, after), (0, 0, 0, 0), (15, 15, 15, 15))
+    return cv2.bitwise_not(noise, mask=visible)
 
 
-def _mean_color(frame: np.ndarray, mask=None) -> str:
-    return "#" + bytes(round(v) for v in cv2.mean(frame, mask=mask)[:3]).hex()
+def _mean_color(frame: np.ndarray, mask=None) -> str | None:
+    visible = cv2.extractChannel(frame, 3)
+    if mask is not None:
+        visible = cv2.bitwise_and(visible, mask)
+    if not cv2.countNonZero(visible):
+        return None
+    return "#" + bytes(round(v) for v in cv2.mean(frame, mask=visible)[:3]).hex()
 
 
 def inspect_frame(frame: np.ndarray, args: dict) -> dict:
     # Pack the RGB bytes for exact counts without sorting three-column rows.
-    colors, counts = np.unique(frame.view("<u4") & 0xffffff, return_counts=True)
+    packed = frame.view("<u4")
+    colors, counts = np.unique(packed[packed > 0xffffff] & 0xffffff, return_counts=True)
     dominant = [{"color": "#" + int(colors[i]).to_bytes(3, "little").hex(), "pixels": int(counts[i])}
                 for i in counts.argsort()[:-4:-1]]
+    gray = cv2.cvtColor(frame, cv2.COLOR_RGBA2GRAY)
     result = {"dominant": dominant, "mean_color": _mean_color(frame),
-              "brightness": round(cv2.mean(cv2.cvtColor(frame, cv2.COLOR_RGBA2GRAY))[0], 2)}
+              "brightness": round(cv2.mean(gray, mask=cv2.extractChannel(frame, 3))[0], 2) if dominant else None}
     if "color" in args:
         x, y = args["region"][:2]
         mask = _mask(frame, args)
@@ -285,6 +295,8 @@ class TaskDetector:
         if self.rule["color"] is None:
             # Auto-calibration needs a tightly cropped, partially filled, left-to-right bar.
             self.rule["color"] = _mean_color(frame[:, :1])
+            if self.rule["color"] is None:
+                return self.tracking_lost()
             if cv2.countNonZero(_mask(frame[:, -1:], self.rule)) >= frame.shape[0] / 2:
                 self.rule["color"] = None
                 return self.tracking_lost()
@@ -369,6 +381,7 @@ class ScreenJob(DesktopJob):
     def _frames(self, send: Callable[[dict], dict]):
         x, y, w, h = self.region
         crop = dict(monitor=self.args["monitor"], x=x, y=y, width=w, height=h)
+        crop.update({k: self.args[k] for k in CAPTURE_FIELDS if k in self.args})
         interval = 1 / self.args.get("fps", DEFAULT_FPS)
         while True:
             start = self.clock()

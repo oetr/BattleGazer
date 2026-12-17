@@ -380,16 +380,16 @@ ACTION_TOOLS = [
         "width": {"type": "integer", "minimum": 1}, "height": {"type": "integer", "minimum": 1},
         **CAPTURE_SCHEMA}, ["monitor"]),
     tool("watch_region", "Report when and where pixels change, with before/after colors.", {
-        "monitor": MONITOR_SCHEMA, "region": REGION_SCHEMA, "fps": FPS_SCHEMA,
+        **CAPTURE_SCHEMA, "monitor": MONITOR_SCHEMA, "region": REGION_SCHEMA, "fps": FPS_SCHEMA,
         "duration_ms": {"type": "integer", "minimum": 50, "maximum": screen_tools.MAX_MS,
                         "description": "Must exceed 1000 / fps."},
         "min_pixels": {"type": "integer", "minimum": 1, "default": screen_tools.DEFAULT_MIN_PIXELS}},
         ["monitor", "region", "duration_ms"]),
-    tool("inspect_region", "Measure colors and brightness; supply color for coverage, bounds and centers.", {
-        "monitor": MONITOR_SCHEMA, "region": REGION_SCHEMA, **COLOR_FIELDS}, ["monitor", "region"]),
+    tool("inspect_region", "Measure visible colors and brightness; supply color for coverage of the full crop, bounds and centers.", {
+        **CAPTURE_SCHEMA, "monitor": MONITOR_SCHEMA, "region": REGION_SCHEMA, **COLOR_FIELDS}, ["monitor", "region"]),
     tool("react_to_screen", "Tap a key on a unique color match. Re-arm on cue change or, if set, progress_region "
          "change. Stops on success, focus loss, ambiguity, stall or limits. Limits aren't success.", {
-        "monitor": MONITOR_SCHEMA, "fps": FPS_SCHEMA,
+        **CAPTURE_SCHEMA, "monitor": MONITOR_SCHEMA, "fps": FPS_SCHEMA,
         "rules": {"type": "array", "minItems": 1, "maxItems": screen_tools.MAX_RULES, "items": {
             "type": "object", "properties": {**CONDITION_FIELDS, "press": {"type": "string", "maxLength": 48}},
             "required": ["region", "color", "press"], "additionalProperties": False}},

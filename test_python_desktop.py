@@ -346,6 +346,18 @@ class PythonDesktopTests(unittest.TestCase):
         self.display = self.enterContext(patch("Xlib.display.Display")).return_value
         return desktop
 
+    def test_foreground_reaction_can_use_only_recolored_annotations(self):
+        desktop = self.reaction_desktop()
+        desktop.press_keys = Mock(return_value={})
+        desktop.draw_overlay(dict(monitor=0, elements=[dict(type="line", color="blue", stroke_width=8,
+                                                            x1=0, y1=2, x2=20, y2=2)]))
+        rule = dict(region=[0, 0, 3, 2], color="#69ff00", tolerance=0, press="k")
+        args = dict(monitor=0, layers=["annotations"], color_mode="clown", rules=[rule], max_actions=1)
+        result = self.result(self.request("react_to_screen", arguments=args))
+        self.assertEqual(result["keys"], ["k"], result)
+        desktop.press_keys.assert_called_once()
+        desktop._capture_region.assert_not_called()
+
     def test_reaction_requires_permitted_focus_before_sampling(self):
         desktop = self.reaction_desktop()
         desktop.conversation_window.isVisible.return_value = True

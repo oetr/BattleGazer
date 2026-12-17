@@ -175,6 +175,7 @@ class LayerTests(unittest.TestCase):
         self.desktop.application = Mock()
         self.desktop.application.screens.return_value = [Mock(geometry=lambda: self.manager.screens[0])]
         bar = np.zeros((4, 100, 4), dtype=np.uint8)
+        bar[:, :, 3] = 255
         bar[:, :72, 0] = 255
 
         def capture(monitor, *, request, raw, check_task):
