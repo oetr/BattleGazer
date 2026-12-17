@@ -1471,8 +1471,8 @@ PYTHON_STRATEGIES = {
     "control": (
         "If a brief event can be interpreted from one image later, batch the permitted trigger and "
         "immediate screenshot in one sequential run_tools call. If repeated measurements or reactions "
-        "must beat model latency, start with a run_python step in run_tools. Check fresh feedback after "
-        "each adjustment and stop at the goal or a fixed limit."
+        "must beat model latency, start with a run_python step in run_tools. Check fresh task state "
+        "after each adjustment."
     ),
 }
 
@@ -1489,8 +1489,11 @@ def select_profile(profile: ToolProfile, python_mode: str | None) -> ModelProfil
         "Python is optional. Use run_python directly when computation, precise measurement, rapid "
         "feedback or substantial repetition gives it a clear advantage. Combine related work in one "
         "bounded script, then return to ordinary tools when simpler. Use small crops, "
-        "timestamped samples for timing and bg.frames for continuous observation. Return concise "
-        "measurements and remaining uncertainty. Give each script a brief user-facing purpose. "
+        "timestamped samples for timing and bg.frames for continuous observation. In feedback loops, "
+        "set a fixed end time and a shorter stall deadline based on the expected response time. "
+        "Reset only the stall deadline on measured progress. Stop at the goal or either deadline. "
+        "Briefly report why you stopped, the last measurements and any uncertainty. Give each script "
+        "a brief user-facing purpose. "
         + PYTHON_STRATEGIES[python_mode]
     )
     allowed = OBSERVATION_TOOLS | INPUT_TOOLS if python_mode == "control" else OBSERVATION_TOOLS
@@ -1505,7 +1508,7 @@ def select_profile(profile: ToolProfile, python_mode: str | None) -> ModelProfil
         f"RuntimeError. Only these tools: {', '.join(sorted(allowed))}. "
         "Screenshots include image (uint8 RGBA array), captured_at (monotonic seconds), region and a "
         "script-local capture_id. bg.frames(monitor=0, region=(x,y,width,height), fps=30) is an infinite "
-        "stream of RGB arrays (max 60 fps). Bound it and use small crops, e.g.:\n"
+        "stream of RGB arrays (max 60 fps). Limit the stream before collecting frames, e.g.:\n"
         "from itertools import islice\nfor frame in islice(bg.frames(0, (0,0,80,60)), 6): ...\n"
         "Drawing and clearing affect only the temporary script layer. "
         "The script shares the input lane; input, if enabled, is real. Stop terminates the script. "
