@@ -2143,7 +2143,7 @@ class OverlayApplication:
         return image
 
     def _capture_clean_region(self, left: int, top: int, width: int, height: int, *,
-                              reaction_expired: Callable[[], bool] | None = None) -> QPixmap:
+                              reaction_expired: Callable[[], bool] | None = None) -> tuple[QPixmap, float]:
         self.overlay.hide()
         try:
             self.application.processEvents()
@@ -2154,7 +2154,8 @@ class OverlayApplication:
                 self.key_hold.check_focus()
                 if reaction_expired():
                     raise InterruptedError("Screen reaction stopped")
-            return self._capture_region(left, top, width, height)
+            image = self._capture_region(left, top, width, height)
+            return image, time.monotonic()
         finally:
             self.overlay.show()
             self.overlay.raise_()
@@ -2167,16 +2168,16 @@ class OverlayApplication:
         clown_vision = "generation" in request and self.conversation_window.clown_vision_enabled()
         if raw and rect[2] * rect[3] > 4096 * 2160:
             raise ValueError("Raw captures are limited to 4096*2160 pixels; request a smaller crop")
-        image = None
-        if mode != "overlays":
-            if (raw and not self.overlay.has_annotations and self.overlay.temporary_canvas is None
-                    and self.overlay.gaze_point is None and self.overlay.flash_rect is None):
-                image = self._capture_region(*rect)
-            elif raw and self.key_hold.reaction_expired is not None:
-                image = self._capture_clean_region(*rect, reaction_expired=self.key_hold.reaction_expired)
-            else:
-                image = self._capture_clean_region(*rect)
-        captured_at = time.monotonic()
+        if mode == "overlays":
+            image = None
+            captured_at = time.monotonic()
+        elif (raw and not self.overlay.has_annotations and self.overlay.temporary_canvas is None
+              and self.overlay.gaze_point is None and self.overlay.flash_rect is None):
+            image = self._capture_region(*rect)
+            captured_at = time.monotonic()
+        else:
+            expired = self.key_hold.reaction_expired if raw else None
+            image, captured_at = self._capture_clean_region(*rect, reaction_expired=expired)
         if mode != "desktop":
             image = screenshot_image(mode, image, self.overlay.annotation_canvas, rect, self.geometry,
                                      self.overlay.temporary_canvas)

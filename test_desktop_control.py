@@ -567,7 +567,7 @@ class DesktopControlTests(unittest.TestCase):
         self.enterContext(patch("gaze_overlay.QCursor.pos", return_value=QPoint(240, 160)))
         background = QPixmap(480, 320)
         background.fill(QColor("red"))
-        desktop._capture_clean_region = Mock(return_value=background)
+        desktop._capture_region = Mock(return_value=background)
         canvas = QImage(480, 320, QImage.Format.Format_ARGB32_Premultiplied)
         canvas.fill(Qt.GlobalColor.transparent)
         canvas.setPixelColor(0, 0, QColor("blue"))
@@ -902,7 +902,8 @@ class DesktopControlTests(unittest.TestCase):
                 order.append(("capture", rect))
                 return "pixels"
 
-        self.assertEqual(Harness()._capture_clean_region(10, 20, 30, 40), "pixels")
+        pixels, _ = Harness()._capture_clean_region(10, 20, 30, 40)
+        self.assertEqual(pixels, "pixels")
         self.assertEqual(order, ["overlay-hide", ("capture", (10, 20, 30, 40)),
                                  "overlay-show", "overlay-raise"])
 
@@ -985,7 +986,7 @@ class DesktopControlTests(unittest.TestCase):
         desktop = object.__new__(OverlayApplication)
         desktop.filtered_point = (120.4, 80.6)
         desktop.screen_geometries = [(0, 0, 1920, 1080), (1920, 0, 1920, 1080)]
-        desktop._capture_clean_region = lambda *bounds: bounds
+        desktop._capture_clean_region = Mock(return_value=("pixels", 0.0))
         desktop._encode_pixmap = lambda image, bounds, mode="desktop": {
             "image": "clean", "bounds": bounds, "mode": mode,
         }
@@ -1080,7 +1081,7 @@ class DesktopControlTests(unittest.TestCase):
         desktop.screen_geometries = [(-1920, 300, 1920, 1080)]
         desktop.application = types.SimpleNamespace(screens=lambda: [Screen()])
         desktop.filtered_point = (-1500, 500)
-        desktop._capture_clean_region = lambda *bounds: bounds
+        desktop._capture_clean_region = Mock(return_value=("pixels", 0.0))
         desktop._encode_pixmap = lambda image, bounds, mode="desktop": {
             "image": "clean", "width": bounds[2], "height": bounds[3], "mode": mode,
         }

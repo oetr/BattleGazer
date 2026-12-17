@@ -74,10 +74,23 @@ class PythonDesktopTests(unittest.TestCase):
             frame.fill(QColor("red"))
             return frame
         desktop._capture_region = Mock(side_effect=capture)
-        desktop._capture_clean_region = Mock(side_effect=capture)
         desktop._encode_pixmap = Mock(side_effect=AssertionError("unexpected PNG"))
         self.bridge.controller = DesktopController(desktop)
         return desktop
+
+    def test_clean_raw_timestamp_excludes_overlay_restoration(self):
+        desktop = self.frame_desktop()
+        desktop.overlay.has_annotations = True
+
+        def now():
+            if desktop.overlay.show.called:
+                return 0.113
+            return 0.101 if desktop._capture_region.called else 0.0
+
+        with patch("gaze_overlay.time.monotonic", now):
+            frame = desktop.capture_monitor(0, request=dict(x=0, y=0, width=3, height=2), raw=True)
+        self.assertEqual(frame["captured_at"], 0.101)
+        desktop.overlay.show.assert_called_once()
 
     def test_native_inspection_uses_raw_socket_capture_without_python(self):
         from desktop_control import dispatch_action
@@ -206,7 +219,6 @@ class PythonDesktopTests(unittest.TestCase):
 
     def test_clean_reaction_rejects_focus_change_or_stop_before_grab(self):
         desktop = self.reaction_desktop()
-        del desktop._capture_clean_region
         desktop.overlay.has_annotations = True
         desktop.conversation_window.isVisible.return_value = True
         desktop.conversation_window.winId.return_value = 200
@@ -237,7 +249,6 @@ class PythonDesktopTests(unittest.TestCase):
 
     def test_stop_during_clean_capture_counts_the_frame_without_delivering_a_tap(self):
         desktop = self.reaction_desktop()
-        del desktop._capture_clean_region  # Run both event pumps around the synthetic grab.
         desktop.press_keys = Mock(return_value={})
         args = dict(monitor=0, rules=[dict(region=[0, 0, 3, 2], color="red", press="k")], max_actions=1)
 
