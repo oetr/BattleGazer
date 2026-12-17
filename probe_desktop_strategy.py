@@ -6,6 +6,7 @@ from contextlib import redirect_stdout
 from functools import partial
 from http.client import HTTPException
 import json
+import math
 import random
 from statistics import mean
 import sys
@@ -163,23 +164,56 @@ class BackendError(Exception):
     """The trial could not obtain a usable model response."""
 
 
+def _finite_number(token):
+    # Even integer arguments can overflow when the desktop formats or times an action.
+    number = float(token)
+    if not math.isfinite(number):
+        raise ValueError("Non-finite or oversized number")
+    return number
+
+
+def _validate_tool_call(call):
+    if not isinstance(call, dict) or call.get("type", "function") != "function":
+        raise BackendError("Expected a function call")
+    if "batch_id" in call or "batch_index" in call:
+        raise BackendError("Only the agent can assign batch metadata")
+    if "id" in call and (not isinstance(call["id"], str) or not call["id"].strip()):
+        raise BackendError("Invalid tool call ID")
+    function = call.get("function")
+    name = function.get("name") if isinstance(function, dict) else None
+    if not isinstance(name, str) or not name.strip():
+        raise BackendError("Expected a tool name")
+    raw = function.get("arguments")
+    if not isinstance(raw, str):
+        raise BackendError("Expected JSON text for tool arguments")
+    try:
+        # Check the wire format only. The agent decodes the original text with its normal types.
+        arguments = json.loads(raw, parse_int=_finite_number, parse_float=_finite_number,
+                               parse_constant=_finite_number)
+    except (ValueError, RecursionError) as exc:
+        raise BackendError("Invalid JSON in tool arguments") from exc
+    if not isinstance(arguments, dict):
+        raise BackendError("Expected a JSON object for tool arguments")
+
+
 def model_reply(ask, history, tools):
     try:
         reply = ask(history, tools)
     except (HTTPException, OSError, RuntimeError, ValueError) as exc:
         raise BackendError(str(exc)[:160] or type(exc).__name__) from exc
 
-    if not isinstance(reply, dict):
+    if not isinstance(reply, dict) or reply.get("role", "assistant") != "assistant":
         raise BackendError("Expected an assistant message")
+    content = reply.get("content")
+    if content is not None and not isinstance(content, str):
+        raise BackendError("Expected assistant text")
     calls = reply.get("tool_calls")
     if calls is not None and not isinstance(calls, list):
         raise BackendError("Expected a list of tool calls")
-    if not calls and not isinstance(reply.get("content"), str):
+    if not calls and not (content or "").strip():
         raise BackendError("Assistant message has neither text nor tool calls")
     for call in calls or []:
-        function = call.get("function") if isinstance(call, dict) else None
-        if not isinstance(function, dict) or not isinstance(function.get("name"), str):
-            raise BackendError("Malformed tool call in assistant message")
+        _validate_tool_call(call)
     return reply
 
 

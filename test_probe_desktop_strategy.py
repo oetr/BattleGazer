@@ -82,6 +82,35 @@ class StrategyProbeTests(unittest.TestCase):
         scores = json.loads(diagnostics.getvalue().splitlines()[-1])
         self.assertEqual((scores["errors"], scores["trials"]), (len(failures), 2))
 
+    def test_malformed_reply_is_unavailable_before_any_sibling_call_runs(self):
+        state = {"name": "desktop_state", "arguments": "{}"}
+        first = {"id": "first", "type": "function", "function": state}
+        invalid_calls = [
+            {"batch_id": "unknown", "function": state},
+            {"batch_index": 0, "function": state},
+            {"function": {**state, "name": " "}},
+            {"function": {**state, "arguments": {}}},
+            {"function": {**state, "arguments": "[]"}},
+            {"function": {**state, "arguments": "{"}},
+            {"function": {"name": "scroll", "arguments": '{"duration":' + '9' * 5000 + '}'}},
+            {"function": {"name": "scroll", "arguments": '{"duration":1e999}'}},
+        ]
+        replies = [{"role": "user", "content": "Done"}, {"content": " \n"},
+                   {"content": [], "tool_calls": [first]}]
+        replies.extend({"tool_calls": [first, bad]} for bad in invalid_calls)
+        for reply in replies:
+            with self.subTest(reply=str(reply)[:180]):
+                row = trial(Mock(return_value=reply), "route", "solo", 1)
+                self.assertTrue(row["error"])
+                self.assertIsNone(row["verified"])
+                self.assertFalse(row["budget_exhausted"])
+                self.assertEqual((row["model_requests"], row["tool_calls"]), (1, 0))
+
+        valid = {"role": "assistant", "content": None, "tool_calls": [first]}
+        row = trial(Mock(side_effect=[valid, {"content": "Done"}]), "route", "solo", 1)
+        self.assertIsNone(row["error"])
+        self.assertEqual((row["model_requests"], row["tool_calls"]), (2, 1))
+
     def test_corrected_route_requires_receipt_not_just_successful_keypresses(self):
         layout = Panel("route", 1, lambda: 0)
         stale = "b" if layout.target == "a" else "a"
