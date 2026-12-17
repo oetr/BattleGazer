@@ -1779,7 +1779,8 @@ class OverlayApplication:
         if self.control_bridge.cancelled.is_set() or getattr(self, "capturing_clean", False):
             return
         if self.tasks.tasks or self.tasks.inflight:
-            follows = any(t.status == "running" and (t.kind == "pointer_trail" or t.spec.get("anchor") == "pointer")
+            follows = any(t.visible and t.status == "running"
+                          and (t.kind == "pointer_trail" or t.spec.get("anchor") == "pointer")
                           for t in self.tasks.tasks.values())
             self.tasks.frame(QCursor.pos() if follows else None)
 

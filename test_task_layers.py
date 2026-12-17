@@ -60,6 +60,17 @@ class LayerTests(unittest.TestCase):
         self.manager.frame(QPoint(260, 50))
         self.assertEqual(self.manager.layers[trail.id][0][1].x(), 190)
 
+    def test_hidden_trail_requests_no_repaint_until_shown(self):
+        trail = self.manager.start(dict(kind="pointer_trail", delay_ms=0))
+        self.manager.update(trail.id, 1, {"action": "hide"})
+        self.desktop.overlay.update.reset_mock()
+        for self.now in range(10):
+            self.manager.frame(None)
+        self.desktop.overlay.update.assert_not_called()
+        self.manager.update(trail.id, 2, {"action": "show"})
+        self.manager.frame(QPoint(50, 50))
+        self.assertTrue(self.manager.layers[trail.id])
+
     def test_companion_cannot_follow_pointer_or_load_arbitrary_files(self):
         self.manager.profile = ToolProfile.COMPANION
         clock = self.manager.start(dict(kind="clock"))

@@ -270,7 +270,7 @@ class LayerTasks(TaskManager):
             return
         self.pointer_moved = point != self.pointer
         self.pointer = point
-        if any(t.kind == "pointer_trail" and t.status == "running" for t in self.tasks.values()):
+        if any(t.kind == "pointer_trail" and t.visible and t.status == "running" for t in self.tasks.values()):
             self.positions.append((self.clock(), point))
         else:
             self.positions.clear()
@@ -429,7 +429,10 @@ class LayerTasks(TaskManager):
                               **task.detector.measurements, **action)
             return
         if task.kind == "pointer_trail":
-            self.refresh(task)
+            if task.visible:
+                self.refresh(task)
+            else:
+                task.next_tick = math.inf  # Show resets the deadline.
             return
         follows = task.spec.get("anchor") == "pointer"
         redraw = follows and self.pointer_moved
@@ -446,5 +449,5 @@ class LayerTasks(TaskManager):
                     task.next_tick = now + (1 - seconds % 1)
         elif not follows:
             task.next_tick = math.inf
-        if redraw:
+        if redraw and task.visible:
             self.refresh(task)
