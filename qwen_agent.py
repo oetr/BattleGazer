@@ -1468,9 +1468,10 @@ PYTHON_STRATEGIES = {
         "don't assume the script can trigger an event or run concurrently with input."
     ),
     "control": (
-        "When model latency would miss events, put observation setup, permitted trigger and sampling "
-        "in one script. For rapid control use a bounded observe-measure-act loop with a clear stop "
-        "condition, checking feedback after each adjustment."
+        "If a brief event can be interpreted from one image later, batch the permitted trigger and "
+        "immediate screenshot in one sequential run_tools call. If repeated measurements or reactions "
+        "must beat model latency, start with a run_python step in run_tools. Check fresh feedback after "
+        "each adjustment and stop at the goal or a fixed limit."
     ),
 }
 
@@ -1497,12 +1498,15 @@ def select_profile(profile: ToolProfile, python_mode: str | None) -> ModelProfil
                   if python_mode == "control" else "")
     python = tool("run_python", (
         "Run a short Python 3 script for local analysis or a frame-dependent loop. Fresh isolated runtime, "
-        "NumPy and cv2, no host files, processes, network or direct display. import battlegazer as bg; "
+        "NumPy and cv2, no host files, processes, network or direct display. bg is preloaded "
+        "(import bg and import battlegazer as bg also work). "
         "bg.call('desktop_state') or bg.call(tool_name, **normal_tool_arguments) returns a dict or raises "
         f"RuntimeError. Only these tools: {', '.join(sorted(allowed))}. "
         "Screenshots include image (uint8 RGBA array), captured_at (monotonic seconds), region and a "
-        "script-local capture_id. bg.frames(monitor=0, region=(x,y,width,height), fps=30) yields RGB arrays "
-        "up to 60 fps. Use small crops. Drawing and clearing affect only the temporary script layer. "
+        "script-local capture_id. bg.frames(monitor=0, region=(x,y,width,height), fps=30) is an infinite "
+        "stream of RGB arrays (max 60 fps). Bound it and use small crops, e.g.:\n"
+        "from itertools import islice\nfor frame in islice(bg.frames(0, (0,0,80,60)), 6): ...\n"
+        "Drawing and clearing affect only the temporary script layer. "
         "The script shares the input lane; input, if enabled, is real. Stop terminates the script. "
         f"{input_help}"
         f"Finish before timeout ({DEFAULT_SECONDS}s default); print a concise result (output limit {MAX_OUTPUT} bytes)."
