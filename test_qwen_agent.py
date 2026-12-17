@@ -795,6 +795,16 @@ class QwenAgentTests(unittest.TestCase):
         self.assertTrue(result["results"][0]["result"]["ok"])
         self.assertTrue(result["results"][1]["result"]["cancelled"])
 
+    def test_only_enabled_desktop_mode_gets_its_execution_strategy(self) -> None:
+        for profile in qwen_agent.ToolProfile:
+            for mode in (None, "observe", "control"):
+                selected = qwen_agent.select_profile(profile, mode)
+                for key, guidance in qwen_agent.PYTHON_STRATEGIES.items():
+                    enabled = profile is qwen_agent.ToolProfile.DESKTOP and mode == key
+                    self.assertEqual(guidance in selected.prompt, enabled)
+                if profile is not qwen_agent.ToolProfile.DESKTOP or mode is None:
+                    self.assertEqual(selected, qwen_agent.MODEL_PROFILES[profile])
+
     def test_python_schema_and_dispatch_require_opt_in_and_valid_batch(self) -> None:
         from desktop_control import ToolProfile
         for profile in ToolProfile:
