@@ -262,11 +262,18 @@ def _validate_tool_call(call):
         raise BackendError("Expected a JSON object for tool arguments")
 
 
-def model_reply(ask, history, tools):
+def model_reply(ask, history, tools, clock, requests):
+    usage = {}
+    start = clock()
     try:
-        reply = ask(history, tools)
+        reply = ask(history, tools, on_usage=usage.update)
     except (HTTPException, OSError, RuntimeError, ValueError) as exc:
         raise BackendError(str(exc)[:160] or type(exc).__name__) from exc
+    finally:
+        seconds = clock() - start
+        tokens = agent.model_usage_values(usage)
+        requests.append({"seconds": seconds, "input_tokens": tokens["input"],
+                         "output_tokens": tokens["output"], "reasoning_tokens": tokens["reasoning"]})
 
     if not isinstance(reply, dict) or reply.get("role", "assistant") != "assistant":
         raise BackendError("Expected an assistant message")
@@ -302,6 +309,7 @@ def trial(ask, scenario, condition, seed, mode=None, clock=time.monotonic):
     pending = []
     hints = 0
     metrics = agent.TurnMetrics()
+    requests = []
 
     def check_budget(history):
         if metrics.model_requests >= 12:
@@ -310,7 +318,7 @@ def trial(ask, scenario, condition, seed, mode=None, clock=time.monotonic):
     def request(history, tools):
         nonlocal hints
         panel.present_frames()
-        response = model_reply(ask, history, tools)
+        response = model_reply(ask, history, tools, clock, requests)
         if metrics.model_requests == 1 and condition in extra:
             pending.append({"id": condition, "text": extra[condition]})
             hints = int(condition == "hint")
@@ -346,7 +354,7 @@ def trial(ask, scenario, condition, seed, mode=None, clock=time.monotonic):
         "correction_retained": (reached and not panel.wrong_selection
                                 if condition == "correction" and error is None else None),
         "strategy_seconds": None if panel.observed_at is None else panel.observed_at - start,
-        "budget_exhausted": budget_exhausted, "error": error, **metrics.snapshot(),
+        "budget_exhausted": budget_exhausted, "error": error, "requests": requests, **metrics.snapshot(),
     }
 
 
@@ -354,6 +362,7 @@ def summarize(rows):
     """Score paired hint retries separately from comments, new targets and speculation."""
     scored = [row for row in rows if row["error"] is None]
     solo = [row for row in scored if row["condition"] == "solo"]
+    requests = [item for row in solo for item in row.get("requests", ())]
     assisted = [row for row in scored if row["condition"] == "hint"]
     verified = sum(row["verified"] for row in solo + assisted)
     hints = sum(row["strategy_hints"] for row in assisted)
@@ -371,6 +380,10 @@ def summarize(rows):
         "solo_means": {key: average(solo, key) for key in (
             "model_requests", "python_runs", "screenshot_pixels", "retries", "stalled_retries",
             "observed_signal_before_choice", "strategy_seconds", "elapsed_seconds")},
+        "solo_request_stats": {
+            key: {"mean": average(requests, key), "samples": sum(item[key] is not None for item in requests)}
+            for key in ("seconds", "input_tokens", "output_tokens", "reasoning_tokens")
+        },
         "no_strategy_observed": sum(row["strategy_seconds"] is None for row in solo),
     }
 

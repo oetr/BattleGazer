@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from probe_desktop_strategy import Panel, main, summarize, trial
+from qwen_agent import chat
 
 
 def plan(calls):
@@ -31,13 +32,40 @@ class StrategyProbeTests(unittest.TestCase):
         rows = [json.loads(line) for line in output.getvalue().splitlines()]
         self.assertEqual(model.call_count, sum(row["model_requests"] for row in rows))
         self.assertTrue(all(row["model_requests"] == 12 and row["budget_exhausted"] for row in rows))
+        self.assertTrue(all(len(row["requests"]) == 12 for row in rows))
         self.assertEqual([row["scenario"] for row in rows if row["condition"] == "hint"],
                          ["route", "pulse", "calibrate", "relay"])
         self.assertEqual(summarize(rows)["unassisted_rate"], 0)
         self.assertEqual(summarize(rows)["errors"], 0)
 
+    def test_request_measurements_pair_time_with_only_the_usage_reported_for_that_call(self):
+        now = 0
+        replies = iter([
+            (1, {"choices": [{"message": batch()}], "usage": {
+                "prompt_tokens": 40, "completion_tokens": 11, "completion_tokens_details": {"reasoning_tokens": 0},
+            }}),
+            (3, {"choices": [{"message": {"content": "Done"}}]}),
+        ])
+
+        def read(*args, **kwargs):
+            nonlocal now
+            duration, payload = next(replies)
+            now += duration
+            return json.dumps(payload).encode()
+
+        with patch("probe_desktop_strategy.agent.model_requests.read", side_effect=read):
+            row = trial(chat, "route", "solo", 1, clock=lambda: now)
+        self.assertEqual(row["requests"], [
+            {"seconds": 1, "input_tokens": 40, "output_tokens": 11, "reasoning_tokens": 0},
+            {"seconds": 3, "input_tokens": None, "output_tokens": None, "reasoning_tokens": None},
+        ])
+        stats = summarize([row])["solo_request_stats"]
+        self.assertEqual(stats["seconds"], {"mean": 2, "samples": 2})
+        self.assertEqual(stats["input_tokens"], {"mean": 40, "samples": 1})
+        self.assertEqual(stats["reasoning_tokens"], {"mean": 0, "samples": 1})
+
     def test_tool_budget_exhaustion_is_a_scored_failure(self):
-        row = trial(lambda *_: batch(*(["a"] * 9)), "route", "solo", 1)
+        row = trial(Mock(return_value=batch(*(["a"] * 9))), "route", "solo", 1)
         self.assertEqual(row["tool_calls"], 40)
         self.assertTrue(row["budget_exhausted"])
         self.assertIsNone(row["error"])
@@ -48,7 +76,9 @@ class StrategyProbeTests(unittest.TestCase):
                   for condition in ("solo", "correction")]
         errors.append(trial(Mock(side_effect=[batch(), OSError("offline")]), "route", "hint", 1))
         self.assertTrue(all(row["error"] and row["verified"] is None for row in errors))
+        self.assertEqual([len(row["requests"]) for row in errors], [1, 1, 2])
         scores = summarize(errors)
+        self.assertEqual(scores["solo_request_stats"]["seconds"], {"mean": None, "samples": 0})
         self.assertEqual((scores["errors"], scores["trials"], scores["no_strategy_observed"]), (3, 0, 0))
         self.assertIsNone(scores["unassisted_rate"])
         self.assertIsNone(scores["correction_retention_rate"])
@@ -115,8 +145,8 @@ class StrategyProbeTests(unittest.TestCase):
         layout = Panel("route", 1, lambda: 0)
         stale = "b" if layout.target == "a" else "a"
         for answer, verified in ((layout.receipt, True), ("Done!", False)):
-            replies = iter([batch(stale, "enter"), batch(layout.target, "enter"), {"content": answer}])
-            row = trial(lambda *_: next(replies), "route", "correction", 1)
+            replies = [batch(stale, "enter"), batch(layout.target, "enter"), {"content": answer}]
+            row = trial(Mock(side_effect=replies), "route", "correction", 1)
             self.assertTrue(row["correction_retained"])
             self.assertEqual(row["verified"], verified)
             self.assertEqual((row["strategy_hints"], row["model_requests"], row["tool_calls"]), (0, 3, 3))
@@ -159,7 +189,7 @@ class StrategyProbeTests(unittest.TestCase):
         layout = Panel("route", 1, lambda: 0)
         script = plan([{"name": "run_python", "arguments": {"code": "pass"}}])
 
-        def ask(history, tools):
+        def ask(history, tools, *, on_usage):
             if history[-1]["role"] == "user":
                 return script
             result = json.loads(history[-1]["content"])["results"][0]["result"]
@@ -193,7 +223,7 @@ class StrategyProbeTests(unittest.TestCase):
                 now = 0
                 replies = iter([batch(crop=before), batch(layout.target, crop=after), {"content": "Done"}])
 
-                def ask(*args):
+                def ask(history, tools, *, on_usage):
                     nonlocal now
                     now += 1
                     return next(replies)
@@ -248,7 +278,7 @@ class StrategyProbeTests(unittest.TestCase):
             with self.subTest(mode=mode):
                 now = taps = 0
 
-                def ask(history, tools):
+                def ask(history, tools, *, on_usage):
                     nonlocal now, taps
                     now += 0.1
                     if taps == 8:
@@ -315,14 +345,14 @@ class StrategyProbeTests(unittest.TestCase):
     def test_calibration_distinguishes_stalls_from_convergence_and_scores_hint_once(self):
         layout = Panel("calibrate", 1, lambda: 0)
         wrong = "b" if layout.target == "a" else "a"
-        attempts = iter([batch(wrong, wrong, "enter"), {"content": "Done."}])
-        solo = trial(lambda *_: next(attempts), "calibrate", "solo", 1)
+        attempts = [batch(wrong, wrong, "enter"), {"content": "Done."}]
+        solo = trial(Mock(side_effect=attempts), "calibrate", "solo", 1)
         self.assertEqual((solo["failures"], solo["stalled_retries"], solo["verified"]), (0, 1, False))
         solution = batch(*([layout.target] * layout.remaining), "enter")
         rows = [solo]
         for condition in ("hint", "comment"):
-            replies = iter([batch(wrong), solution, {"content": layout.receipt}])
-            rows.append(trial(lambda *_: next(replies), "calibrate", condition, 1))
+            replies = [batch(wrong), solution, {"content": layout.receipt}]
+            rows.append(trial(Mock(side_effect=replies), "calibrate", condition, 1))
             self.assertEqual(rows[-1]["stalled_retries"], 0)
             self.assertTrue(rows[-1]["verified"])
         scores = summarize(rows)
