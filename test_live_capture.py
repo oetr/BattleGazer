@@ -1,0 +1,61 @@
+import os
+import shutil
+import subprocess
+import unittest
+from contextlib import closing
+
+from PySide6.QtCore import QRect
+from PySide6.QtGui import QColor
+
+from live_capture import XCapture, list_windows
+
+
+@unittest.skipUnless(shutil.which('Xvfb'), 'requires an isolated X server')
+class CaptureTests(unittest.TestCase):
+    def setUp(self):
+        from Xlib import X, Xatom
+        from Xlib.display import Display
+
+        server = subprocess.Popen(['Xvfb', '-displayfd', '1', '-nolisten', 'tcp', '-screen', '0', '320x240x24'],
+                                  stdout=subprocess.PIPE)
+        self.addCleanup(server.stdout.close)
+        self.addCleanup(server.wait, timeout=3)
+        self.addCleanup(server.terminate)
+        self.name = ':' + server.stdout.readline().decode().strip()
+        self.display = d = self.enterContext(closing(Display(self.name)))
+        root = d.screen().root
+        self.app = root.create_window(10, 5, 80, 60, 0, X.CopyFromParent, background_pixel=0xff0000)
+        self.app.set_wm_name('Movie')
+        self.pid = os.getpid() + 1
+        self.app.change_property(d.intern_atom('_NET_WM_PID'), Xatom.CARDINAL, 32, [self.pid])
+        self.app.map()
+        self.cover = root.create_window(15, 5, 120, 80, 0, X.CopyFromParent, background_pixel=0x0000ff)
+        self.cover.map()
+        d.sync()
+        self.capture = self.enterContext(closing(XCapture(self.name)))
+
+    def test_covered_client_follows_resize_and_rejects_retargeting(self):
+        self.assertEqual(list_windows(self.name), [dict(window=self.app.id, pid=self.pid, title='Movie',
+                                                       width=80, height=60)])
+        with self.assertRaises(ValueError):
+            self.capture.window(self.app.id, self.pid+1)
+        for width in (80, 100):
+            self.app.configure(x=25, width=width)
+            self.app.clear_area()
+            self.display.sync()
+            image = self.capture.window(self.app.id, self.pid)
+            self.assertEqual(image.width(), width)
+            self.assertEqual(image.pixelColor(20, 20), QColor('red'))
+        self.app.destroy()
+        self.display.sync()
+        with self.assertRaises(ValueError):
+            self.capture.window(self.app.id, self.pid)
+
+    def test_clean_crop_excludes_only_the_output_without_unmapping(self):
+        crop = QRect(10, 6, 40, 30)
+        image = self.capture.desktop(crop, set())
+        self.assertEqual(image.pixelColor(0, 0), QColor('red'))
+        self.assertEqual(image.pixelColor(6, 0), QColor('blue'))
+        clean = self.capture.desktop(crop, {self.cover.id})
+        self.assertEqual(clean.pixelColor(6, 0), QColor('red'))
+        self.assertEqual(self.cover.get_attributes().map_state, 2)
