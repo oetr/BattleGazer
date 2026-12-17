@@ -535,8 +535,12 @@ class DesktopControlBridge(QObject):
 
         self.active_job, self.job_envelope = job, envelope
         try:
+            if name == "react_to_screen":
+                self.controller.desktop.key_hold.pin_focus()
             Thread(target=run, name=name, daemon=False).start()
-        except RuntimeError:
+        except Exception:
+            if name == "react_to_screen":
+                self.controller.desktop.key_hold.stop()
             self.active_job = self.job_envelope = None
             raise
 
@@ -563,6 +567,7 @@ class DesktopControlBridge(QObject):
             if job.capture_id != result.get("frames_examined"):
                 result["frames_captured"] = job.capture_id
             if job.label == "react_to_screen":
+                self.controller.desktop.key_hold.stop()
                 keys = envelope.get("taps", [])
                 result.update(actions=len(keys), keys=keys)
         self.finish(envelope, job.with_capture_cost(result))
@@ -756,12 +761,18 @@ class DesktopControlBridge(QObject):
             else:
                 if command == "move" and "click_button" in request:
                     check_clickable(request["click_button"])
+                reaction = job is not None and job.label == "react_to_screen"
+                if reaction:
+                    self.controller.desktop.key_hold.check_focus()
+                    job.check()
                 response = self.controller.dispatch(request, sandbox=job is not None)
                 # Stop can finish the job before the worker wakes to read this response.
                 if job is not None and job is self.active_job and response.get("ok"):
                     if command in CAPTURE_TOOLS:
                         response = job.register_frame(response)
-                    elif command == "keys" and job.label == "react_to_screen":
+                        if reaction:  # Clean captures pump Qt events.
+                            self.controller.desktop.key_hold.check_focus()
+                    elif command == "keys" and reaction:
                         self.job_envelope.setdefault("taps", []).extend(request["keys"])
         except Exception as exc:
             response = {"ok": False, "error": str(exc)}
@@ -799,10 +810,19 @@ class KeyHolds:
         self.check_window = check_window
         self.deadlines: dict[object, float] = {}
         self.keyboard = self.display = self.window = None
+        self.pinned = False
         self.timer = QTimer()
         self.timer.setSingleShot(True)
         self.timer.setTimerType(Qt.TimerType.PreciseTimer)
         self.timer.timeout.connect(self.tick)
+
+    def pin_focus(self) -> None:
+        """Keep the same permitted window across a reaction's zero-duration taps."""
+        from Xlib.display import Display
+
+        self.display = Display()
+        self.pinned = True
+        self.check_focus()
 
     def check_focus(self) -> None:
         if self.display is None:
@@ -811,7 +831,7 @@ class KeyHolds:
         active = active_x11_window_id(self.display)
         self.check_window(active)
         if self.window is not None and active != self.window:
-            raise ValueError("Active window changed during key hold")
+            raise ValueError("Active window changed during keyboard input")
         self.window = active
 
     def release(self, keys: Sequence[object] = ()) -> None:
@@ -830,11 +850,14 @@ class KeyHolds:
                     self.timer.start(delay)
             else:
                 self.timer.stop()
+                if self.pinned:
+                    return
                 if self.display is not None:
                     cleanup.callback(self.display.close)
                 self.keyboard = self.display = self.window = None
 
     def stop(self) -> None:
+        self.pinned = False
         try:
             self.release(list(self.deadlines))
         except Exception as exc:
@@ -859,9 +882,9 @@ class KeyHolds:
             if duration and self.display is None:
                 from Xlib.display import Display
                 self.display = Display()
-            self.check_focus()
             if self.keyboard is None:
                 self.keyboard = Controller()
+            self.check_focus()
             for key in keys:
                 if key not in self.deadlines:
                     self.deadlines[key] = 0  # A backend can fail after injecting the press.

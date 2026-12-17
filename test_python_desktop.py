@@ -96,8 +96,63 @@ class PythonDesktopTests(unittest.TestCase):
             self.assertFalse(self.request("inspect_region", arguments=args)["response"]["ok"])
         self.assertEqual(desktop._capture_region.call_count, 1)
 
-    def test_native_job_stop_rejects_pending_tap_even_after_resume(self):
+    def reaction_desktop(self):
         desktop = self.frame_desktop()
+        desktop.application.topLevelWidgets.return_value = []
+        desktop.key_hold = KeyHolds(desktop.assert_focused_window_allowed)
+        self.focus = self.enterContext(patch("gaze_overlay.active_x11_window_id", return_value=100))
+        self.display = self.enterContext(patch("Xlib.display.Display")).return_value
+        return desktop
+
+    def test_reaction_requires_permitted_focus_before_sampling(self):
+        desktop = self.reaction_desktop()
+        desktop.conversation_window.isVisible.return_value = True
+        desktop.conversation_window.winId.return_value = 100
+        args = dict(monitor=0, rules=[dict(region=[0, 0, 3, 2], color="red", press="k")], max_actions=1)
+        for error in (None, RuntimeError("unknown focus")):
+            self.focus.side_effect = error
+            result = self.result(self.request("react_to_screen", arguments=args))
+            self.assertFalse(result["ok"])
+            self.display.close.assert_called_once()
+            self.display.reset_mock()
+        desktop._capture_region.assert_not_called()
+
+    def test_reaction_rechecks_focus_when_a_queued_key_runs(self):
+        desktop = self.reaction_desktop()
+        desktop.press_keys = Mock(return_value={})
+
+        def posted(child):
+            if child["request"]["command"] == "keys":
+                self.focus.return_value = 200
+
+        self.bridge.request.connect(posted, Qt.ConnectionType.DirectConnection)
+        args = dict(monitor=0, rules=[dict(region=[0, 0, 3, 2], color="red", press="k")], max_actions=1)
+        result = self.result(self.request("react_to_screen", arguments=args))
+        self.assertFalse(result["ok"])
+        self.assertEqual((result["actions"], result["screenshot_pixels"]), (0, 6))
+        desktop.press_keys.assert_not_called()
+        self.display.close.assert_called_once()
+
+    def test_reaction_keeps_focus_guard_after_a_completed_tap(self):
+        import sys
+        from types import SimpleNamespace
+
+        desktop = self.reaction_desktop()
+        keyboard = Mock()
+        keyboard.release.side_effect = lambda key: setattr(self.focus, "return_value", 200)
+        module = SimpleNamespace(Key=Enum("Key", "up"), KeyCode=Mock(), Controller=lambda: keyboard)
+        rules = [dict(region=[0, 0, 3, 2], color="red", press="k")]
+        with patch.dict(sys.modules, {"pynput.keyboard": module}):
+            result = self.result(self.request("react_to_screen", arguments=dict(monitor=0, rules=rules, max_actions=2)))
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["keys"], ["k"])
+        keyboard.press.assert_called_once_with("k")
+        keyboard.release.assert_called_once_with("k")
+        desktop._capture_region.assert_called_once()
+        self.display.close.assert_called_once()
+
+    def test_native_job_stop_rejects_pending_tap_even_after_resume(self):
+        desktop = self.reaction_desktop()
         desktop.press_keys = Mock(return_value={})
         pending = Event()
 
@@ -121,7 +176,7 @@ class PythonDesktopTests(unittest.TestCase):
         desktop.press_keys.assert_not_called()
 
     def test_completed_tap_is_counted_even_if_the_worker_times_out_during_delivery(self):
-        desktop = self.frame_desktop()
+        desktop = self.reaction_desktop()
 
         def slow_tap(*args, **kwargs):
             time.sleep(0.3)
@@ -136,7 +191,7 @@ class PythonDesktopTests(unittest.TestCase):
         self.assertGreaterEqual(result["elapsed_ms"], 300)
 
     def test_takeover_stops_reaction_and_rejects_late_work_from_the_turn(self):
-        desktop = self.frame_desktop()
+        desktop = self.reaction_desktop()
         desktop.press_keys = Mock(return_value={})
         self.bridge.python_mode = None
         turn = time.monotonic_ns()

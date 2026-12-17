@@ -365,7 +365,7 @@ ACTION_TOOLS = [
     tool("inspect_region", "Measure colors and brightness; supply color for coverage, bounds and centers.", {
         "monitor": MONITOR_SCHEMA, "region": REGION_SCHEMA, **COLOR_FIELDS}, ["monitor", "region"]),
     tool("react_to_screen", "Tap a key on a unique color match. Re-arm on cue change or, if set, progress_region "
-         "change. Stops on success, ambiguity, stall or limits. Limits aren't success.", {
+         "change. Stops on success, focus loss, ambiguity, stall or limits. Limits aren't success.", {
         "monitor": MONITOR_SCHEMA, "fps": FPS_SCHEMA,
         "rules": {"type": "array", "minItems": 1, "maxItems": screen_tools.MAX_RULES, "items": {
             "type": "object", "properties": {**CONDITION_FIELDS, "press": {"type": "string", "maxLength": 48}},
