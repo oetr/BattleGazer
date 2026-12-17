@@ -5,6 +5,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Mapping
+from html import escape
 from pathlib import Path
 
 from _conversation_frontend import conversation_html
@@ -424,12 +425,15 @@ def create_conversation_window(history: ConversationHistory, settings: object,
             self.context_tokens.setObjectName("contextTokens")
             self.agent_status = QLabel("● Ready", header)
             self.agent_status.setObjectName("agentStatus")
+            self.agent_status.setTextFormat(Qt.TextFormat.PlainText)
+            self.agent_status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            self.agent_status.installEventFilter(self)
             model_row.addWidget(self.provider_model)
             model_row.addWidget(self.context_tokens)
+            model_row.addStretch(1)
             identity.addLayout(model_row)
             identity.addWidget(self.agent_status)
-            header_layout.addLayout(identity)
-            header_layout.addStretch(1)
+            header_layout.addLayout(identity, 1)
             self.agent_toggle_button = QPushButton(header)
             self.agent_toggle_button.setObjectName("agentToggleButton")
             self.agent_toggle_button.setCheckable(True)
@@ -565,7 +569,9 @@ def create_conversation_window(history: ConversationHistory, settings: object,
             self.link_preview.raise_()
 
         def eventFilter(self, watched: QObject, event: QEvent) -> bool:
-            if event.type() in (QEvent.Type.Leave, QEvent.Type.Hide):
+            if event.type() == QEvent.Type.Resize and watched is self.agent_status:
+                self._render_agent_status()
+            elif event.type() in (QEvent.Type.Leave, QEvent.Type.Hide):
                 self._show_link_preview("")
                 self.view.page()._remember_hovered_link("")
             elif watched is self.view and event.type() == QEvent.Type.Resize:
@@ -598,7 +604,9 @@ def create_conversation_window(history: ConversationHistory, settings: object,
             self.message_input.setEnabled(enabled)
             self.send_button.setEnabled(enabled)
             self.microphone_button.setEnabled(enabled)
-            self.agent_status.setText("● Ready" if enabled else "■ Stopped")
+            self._python_activity = None
+            self._status_label = "● Ready" if enabled else "■ Stopped"
+            self._render_agent_status()
 
         def _submit_message(self) -> None:
             if not self.message_input.isEnabled():
@@ -614,6 +622,15 @@ def create_conversation_window(history: ConversationHistory, settings: object,
 
         def publish(self, item: Mapping[str, object]) -> None:
             normalized = dict(item)
+            if (item.get("type") == "tool" and item.get("name") == "run_python"
+                    and self.agent_toggle_button.isChecked()):
+                if item.get("status") == "running":
+                    self._python_activity = (item["id"], item.get("description") or "Python")
+                    self._render_agent_status()
+                elif (item.get("status") in ("completed", "failed", "cancelled")
+                      and self._python_activity and self._python_activity[0] == item["id"]):
+                    self._python_activity = None
+                    self._render_agent_status()
             if self.web_bridge.ready_for_events:
                 self.web_bridge.eventReceived.emit(json.dumps(normalized, ensure_ascii=False))
             else:
@@ -638,7 +655,16 @@ def create_conversation_window(history: ConversationHistory, settings: object,
         def set_agent_status(self, status: str) -> None:
             if self.agent_toggle_button.isChecked():
                 label = STATUS_LABELS.get(status.strip().lower(), status)
-                self.agent_status.setText(f"● {label}")
+                self._status_label = f"● {label}"
+                self._render_agent_status()
+
+        def _render_agent_status(self) -> None:
+            text = f"● {self._python_activity[1]}" if self._python_activity else self._status_label
+            label = self.agent_status
+            short = label.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, label.width())
+            label.setText(short)
+            label.setAccessibleName(text)
+            label.setToolTip(f"<qt>{escape(text)}</qt>" if short != text else "")
 
         def set_conversation_metadata(self, metadata: Mapping[str, object]) -> None:
             provider = metadata.get("provider", "Provider")
