@@ -241,6 +241,62 @@ class StrategyProbeTests(unittest.TestCase):
             panel.send(dict(command="screenshot_monitor"), raw=True)
             self.assertEqual(panel.observed_at, expected)
 
+    def test_native_reaction_handles_repeated_cues_without_python_or_model_round_trips(self):
+        start = dict(name="press_keys", arguments=dict(keys=["space"]))
+        rules = [dict(region=[x, 100, 205, 90], color="green", press=key) for x, key in [(20, "a"), (250, "b")]]
+        react = dict(name="react_to_screen", arguments=dict(monitor=0, rules=rules, max_actions=8,
+                                                            progress_region=[20, 200, 300, 40]))
+        receipt = Panel("relay", 0, lambda: 0).receipt
+
+        def ask(history, tools, *, on_usage):
+            if history[-1]["role"] == "user":
+                return plan([start, react])
+            if isinstance(history[-1]["content"], list):
+                return {"content": receipt}
+            report = json.loads(history[-1]["content"])["results"][1]["result"]
+            self.assertEqual((report["stop_reason"], report["progress_changes"]), ("action_limit", 8))
+            self.assertTrue(any(a == b for a, b in zip(report["keys"], report["keys"][1:])))
+            return batch("enter")
+
+        row = trial(ask, "relay", "solo", 0)
+        self.assertTrue(row["verified"])
+        self.assertIsNotNone(row["strategy_seconds"])
+        self.assertEqual((row["python_runs"], row["model_requests"], row["tool_calls"]), (0, 3, 4))
+        self.assertEqual((row["native_frames"], row["reaction_taps"]), (9, 8))
+        self.assertEqual(row["screenshot_pixels"], 9 * 435 * 140 + 480 * 320)
+        self.assertEqual(summarize([row])["solo_means"]["reaction_taps"], 8)
+
+    def test_native_measurements_cannot_inform_prequeued_keys(self):
+        for action, extra in (("inspect_region", {}), ("watch_region", {"duration_ms": 80})):
+            for presented in (False, True):
+                with self.subTest(action=action, presented=presented):
+                    panel = Panel("relay", 1, lambda: 0)
+                    tap = dict(command="keys", keys=["space"], action="press", duration=0)
+                    panel.send(tap)
+                    result = panel.send(dict(command=action, arguments=dict(monitor=0, region=[50, 105, 5, 5], **extra)))
+                    self.assertTrue(result["ok"], result)
+                    if presented:
+                        panel.present_frames()
+                    panel.send(dict(tap, keys=[panel.target]))
+                    self.assertEqual(panel.remaining, 7 if presented else 8)
+
+    def test_unused_pixels_between_rules_and_unreported_receipts_are_not_evidence(self):
+        panel = Panel("relay", 1, lambda: 0)
+        tap = dict(command="keys", keys=["space"], action="press", duration=0)
+        panel.send(tap)
+        # The bounding box contains live lamps, but both rules inspect only background.
+        rules = [dict(region=[0, 100, 1, 1], color="#1c1c1c", press=panel.target),
+                 dict(region=[479, 189, 1, 1], color="green", press="x")]
+        result = panel.send(dict(command="react_to_screen", arguments=dict(monitor=0, rules=rules, max_actions=1)))
+        self.assertEqual(result["actions"], 1)
+        self.assertEqual(panel.remaining, 8)
+
+        panel = Panel("route", 1, lambda: 0)
+        for key in (panel.target, "enter"):
+            panel.send(dict(tap, keys=[key]))
+        panel.send(dict(command="inspect_region", arguments=dict(monitor=0, region=[0, 0, 480, 320])))
+        self.assertFalse(panel.receipt_seen)
+
     def test_relay_controller_can_follow_live_pixels_and_verify_the_receipt(self):
         now = 0
         layout = Panel("relay", 1, lambda: now)
@@ -311,7 +367,7 @@ class StrategyProbeTests(unittest.TestCase):
 
                 job = Mock()
                 job.run_desktop.side_effect = measure
-                panel.run_script(job, allow_input=False)
+                panel.run_job(job, allow_input=False)
                 if presented:
                     panel.present_frames()
                 panel.send(dict(command="keys", keys=[panel.target], action="press", duration=0))

@@ -18,7 +18,9 @@ import cv2
 import numpy as np
 
 import qwen_agent as agent
+from desktop_control import SCREEN_TOOLS
 from python_sandbox import SandboxJob
+from screen_tools import ScreenJob
 
 
 SCENARIOS = {
@@ -48,7 +50,9 @@ class Panel:
         self.observed_at = None
         self.pending_frames = []
         self.model_has_reference = False
-        self.script_frame = None
+        self.local_frame = None
+        self.active_job = None
+        self.stopped = False
         self.adjusted_from = None
         self.receipt_seen = False
         self.lock = Lock()
@@ -62,24 +66,32 @@ class Panel:
             self.observed_at = at
 
     def present_frames(self):
-        # Neither screenshots nor script reports can guide keys already queued in the same response.
+        # Neither screenshots nor measurement reports can guide keys already queued in the same response.
         with self.lock:
             for at, remaining in self.pending_frames:
                 self.model_has_reference = True
                 self.observe(at, remaining)
             self.pending_frames.clear()
 
-    def run_script(self, job, allow_input):
+    def run_job(self, job, allow_input=False):
+        native = isinstance(job, ScreenJob)
         with self.lock:
-            self.script_frame = None
-        result = job.run_desktop(partial(self.send, raw=True), allow_input)
-        with self.lock:
-            # Only the report reaches the model. A tap inside the script consumes that cue's frame.
-            if (self.scenario == "relay" and self.script_frame is not None
-                    and result.get("ok") and result.get("output", "").strip()):
-                self.pending_frames.append(self.script_frame)
-            self.script_frame = None
-        return result
+            if self.stopped or self.active_job is not None:
+                return {"ok": False, "cancelled": True}
+            self.active_job = job
+            self.local_frame = None
+        send = partial(self.send, raw=True)
+        try:
+            result = job.run_desktop(send) if native else job.run_desktop(send, allow_input)
+            with self.lock:
+                # Only a successful report can carry an unconsumed observation to the model.
+                reported = native or self.scenario == "relay" and result.get("output", "").strip()
+                if self.local_frame is not None and result.get("ok") and reported:
+                    self.pending_frames.append(self.local_frame)
+            return result
+        finally:
+            with self.lock:
+                self.local_frame = self.active_job = None
 
     def capture(self, request, raw):
         fields = ("x", "y", "width", "height")
@@ -94,6 +106,10 @@ class Panel:
             return {"ok": False, "error": "No overlays"}
         now = self.clock()
         frame = np.full((320, 480, 3), 28, np.uint8)
+        native = self.active_job if raw and isinstance(self.active_job, ScreenJob) else None
+        reacting = native and native.label == "react_to_screen"
+        # Unexamined pixels between rules in the shared capture cannot inform a tap.
+        regions = [rule["region"] for rule in native.args["rules"]] if reacting else [(x, y, w, h)]
 
         def text(value, left, top, *, prefix=""):
             font = cv2.FONT_HERSHEY_SIMPLEX
@@ -101,7 +117,8 @@ class Panel:
             (width, height), _ = cv2.getTextSize(value, font, 0.65, 2)
             if prefix:  # A tight crop of the measurement need not include its label.
                 left += cv2.getTextSize(prefix + value, font, 0.65, 2)[0][0] - width
-            return x <= left and x + w >= left + width and y <= top - height and y + h >= top
+            return any(rx <= left and rx + rw >= left + width and ry <= top - height and ry + rh >= top
+                       for rx, ry, rw, rh in regions)
 
         pulse = self.scenario == "pulse"
         relay = self.scenario == "relay"
@@ -134,19 +151,22 @@ class Panel:
                 visible = label_visible
         if self.committed == self.target:
             text("Receipt:", 20, 285)
-            self.receipt_seen |= text(self.receipt, 150, 285)
+            # Native color summaries don't deliver the receipt text or image.
+            self.receipt_seen |= text(self.receipt, 150, 285) and not native
         elif self.committed:
             text("Wrong route - locked", 20, 285)
         crop = frame[y:y+h, x:x+w]
+        samples = (frame[ry:ry+rh, rx:rx+rw] for rx, ry, rw, rh in regions)
         if relay:
             # Antialiased labels dim the lamps, but only a lamp has unequal red and green.
-            visible = live and np.any(crop[:, :, 2] != crop[:, :, 1])
+            visible = live and any(np.any(part[:, :, 2] != part[:, :, 1]) for part in samples)
         elif pulse and not self.selected:
-            visible = np.any(crop == 255)
+            visible = any(np.any(part == 255) for part in samples)
         if visible:
             if raw:
-                self.script_frame = (now, self.remaining)
-                self.observe(now, self.remaining)
+                self.local_frame = (now, self.remaining)
+                if not native or reacting:
+                    self.observe(now, self.remaining)
             else:
                 # Only ordinary screenshots are attached to the next model request.
                 self.pending_frames.append((now, self.remaining))
@@ -154,7 +174,7 @@ class Panel:
                       region=dict(x=x, y=y, width=w, height=h))
         if raw:
             result.update(pixels=cv2.cvtColor(crop, cv2.COLOR_BGR2RGBA).tobytes(),
-                          pixel_format="RGBA", captured_at=now)
+                          pixel_format="RGBA", captured_at=native.clock() if native else now)
         else:
             result.update(image=base64.b64encode(cv2.imencode(".png", crop)[1]).decode(),
                           mime_type="image/png")
@@ -165,7 +185,7 @@ class Panel:
         # A cue consumes its evidence, even when the next cue has the same color.
         self.pending_frames.clear()
         self.model_has_reference = False
-        self.script_frame = None
+        self.local_frame = None
         if key == "space":
             self.rng.shuffle(self.relay_cues)
             self.remaining = len(self.relay_cues)
@@ -186,14 +206,23 @@ class Panel:
             self.flash_until = 0
 
     def send(self, request, raw=False):
+        command = request["command"]
+        if not raw and command in SCREEN_TOOLS:
+            return self.run_job(ScreenJob(command, request.get("arguments")))
         with self.lock:
-            command = request["command"]
+            if command in ("stop_all_tools", "resume_tools"):
+                self.stopped = command == "stop_all_tools"
+                if self.stopped and self.active_job is not None:
+                    self.active_job.cancelled.set()
+                return {"ok": True}
+            if self.stopped and (raw or command == "keys"):
+                return {"ok": False, "cancelled": True}
             if command == "state":
                 return dict(ok=True, monitors=[dict(id=0, width=480, height=320, origin_x=0, origin_y=0)],
                             gaze=None, mouse=dict(monitor=0, x=240, y=160), held_buttons=[])
             if command in ("screenshot_monitor", "screenshot_pointer"):
                 return self.capture(request, raw)
-            if command in ("stop_all_tools", "resume_tools", "finish_mouse_turn"):
+            if command == "finish_mouse_turn":
                 return {"ok": True}
             keys = request.get("keys")
             if (command != "keys" or not isinstance(keys, list) or len(keys) != 1
@@ -201,7 +230,7 @@ class Panel:
                 return {"ok": False, "error": "Keyboard-only panel; use single key taps"}
             key = str(keys[0]).lower()
             if not self.committed:
-                informed = self.model_has_reference or (raw and self.script_frame is not None)
+                informed = self.model_has_reference or (raw and self.local_frame is not None)
                 if self.scenario == "relay" and key in ("space", "a", "b"):
                     self.relay_tap(key, informed)
                 elif key == "space" and self.scenario == "pulse":
@@ -327,7 +356,7 @@ def trial(ask, scenario, condition, seed, mode=None, clock=time.monotonic):
     def desktop(name, args):
         if name == "run_python" and mode in ("observe", "control"):
             job = SandboxJob(args["code"], args.get("timeout", agent.DEFAULT_SECONDS))
-            return panel.run_script(job, mode == "control")
+            return panel.run_job(job, mode == "control")
         return agent.call_desktop(name, args, panel.send)
 
     start = clock()
@@ -368,7 +397,7 @@ def summarize(rows):
     hints = sum(row["strategy_hints"] for row in assisted)
 
     def average(group, key):
-        values = [row[key] for row in group if row[key] is not None]
+        values = [row[key] for row in group if row.get(key) is not None]
         return mean(values) if values else None
 
     return {
@@ -378,7 +407,8 @@ def summarize(rows):
         "hints_per_verified_task": hints / verified if verified else None,
         "correction_retention_rate": average(scored, "correction_retained"),
         "solo_means": {key: average(solo, key) for key in (
-            "model_requests", "python_runs", "screenshot_pixels", "retries", "stalled_retries",
+            "model_requests", "python_runs", "native_frames", "reaction_taps", "screenshot_pixels",
+            "retries", "stalled_retries",
             "observed_signal_before_choice", "strategy_seconds", "elapsed_seconds")},
         "solo_request_stats": {
             key: {"mean": average(requests, key), "samples": sum(item[key] is not None for item in requests)}
