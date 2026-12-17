@@ -731,7 +731,9 @@ class DesktopControlBridge(QObject):
                 response = {"ok": True}
             elif command == "resume_tools":
                 with self.lock:
-                    self.cancelled = Event()
+                    # A redundant Resume must not detach active requests from the next Stop.
+                    if self.cancelled.is_set():
+                        self.cancelled = Event()
                 response = {"ok": True}
             elif not self.profile.allows_command(command):
                 response = {"ok": False, "error": f"{command} is disabled in the {self.profile.value} profile"}

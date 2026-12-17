@@ -143,7 +143,7 @@ class PythonDesktopTests(unittest.TestCase):
 
         def focus(display):
             if desktop.key_hold.keyboard is keyboard:
-                original.set()  # Socket Stop arrives before its queued GUI command.
+                self.bridge.cancelled.set()  # Socket Stop arrives before its queued GUI command.
                 self.request("resume_tools")
             return 100
 
@@ -151,7 +151,9 @@ class PythonDesktopTests(unittest.TestCase):
         module = SimpleNamespace(Key=Enum("Key", "up"), KeyCode=Mock(), Controller=lambda: keyboard)
         args = dict(monitor=0, rules=[dict(region=[0, 0, 3, 2], color="red", press="k")], max_actions=1)
         with patch.dict(sys.modules, {"pynput.keyboard": module}):
-            result = self.result(self.request("react_to_screen", arguments=args))
+            run = self.request("react_to_screen", arguments=args)
+            self.assertTrue(self.request("resume_tools")["response"]["ok"])  # Already running.
+            result = self.result(run)
         self.assertTrue(original.is_set())
         self.assertFalse(self.bridge.cancelled.is_set())
         self.assertEqual((result["stop_reason"], result["actions"], result["screenshot_pixels"]),
