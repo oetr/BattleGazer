@@ -122,7 +122,7 @@ def _mean_color(frame: np.ndarray, mask=None) -> str:
     return "#" + bytes(round(v) for v in cv2.mean(frame, mask=mask)[:3]).hex()
 
 
-def _inspect(frame: np.ndarray, args: dict) -> dict:
+def inspect_frame(frame: np.ndarray, args: dict) -> dict:
     # Pack the RGB bytes for exact counts without sorting three-column rows.
     colors, counts = np.unique(frame.view("<u4") & 0xffffff, return_counts=True)
     dominant = [{"color": "#" + int(colors[i]).to_bytes(3, "little").hex(), "pixels": int(counts[i])}
@@ -144,6 +144,35 @@ def _inspect(frame: np.ndarray, args: dict) -> dict:
         result.update(matched_pixels=pixels, coverage_pct=round(100 * pixels / mask.size, 4),
                       component_count=n - 1, largest=components)
     return result
+
+
+class RegionWatch:
+    """Accumulate only the changes retained in the model's report."""
+
+    def __init__(self, args: dict) -> None:
+        self.region = args["region"]
+        self.min_pixels = args.get("min_pixels", 1)
+        self.previous = None
+        self.report = {}
+
+    def sample(self, at: int, current: np.ndarray) -> dict:
+        if self.previous is None:
+            self.report.update(initial_ms=at, initial_mean=_mean_color(current), change_count=0, changes=[])
+        else:
+            mask = _changes(self.previous, current)
+            count = cv2.countNonZero(mask)
+            if count < self.min_pixels:
+                return self.report
+            x, y, w, h = cv2.boundingRect(mask)
+            self.report["change_count"] += 1
+            events = self.report["changes"]
+            if len(events) == MAX_CHANGES:
+                events.pop()  # Preserve the beginning of the sequence and the latest transition.
+            events.append({"ms": at, "bounds": [self.region[0] + x, self.region[1] + y, w, h],
+                           "pixels": count, "from_mean": _mean_color(self.previous, mask),
+                           "to_mean": _mean_color(current, mask)})
+        self.previous = current
+        return self.report
 
 
 class ScreenJob(DesktopJob):
@@ -181,23 +210,9 @@ class ScreenJob(DesktopJob):
             self.cancelled.wait(min(start + interval, self.deadline) - self.clock())
 
     def _watch(self, send: Callable[[dict], dict]) -> None:
-        frames = self._frames(send)
-        at, previous = next(frames)
-        events = []
-        self.report.update(initial_ms=at, initial_mean=_mean_color(previous), change_count=0, changes=events)
-        for at, current in frames:
-            mask = _changes(previous, current)
-            count = cv2.countNonZero(mask)
-            if count < self.args.get("min_pixels", 1):
-                continue
-            x, y, w, h = cv2.boundingRect(mask)
-            self.report["change_count"] += 1
-            if len(events) == MAX_CHANGES:
-                events.pop()  # Preserve the beginning of the sequence and the latest transition.
-            events.append({"ms": at, "bounds": [self.region[0] + x, self.region[1] + y, w, h],
-                           "pixels": count, "from_mean": _mean_color(previous, mask),
-                           "to_mean": _mean_color(current, mask)})
-            previous = current
+        watch = RegionWatch(self.args)
+        for at, frame in self._frames(send):
+            self.report.update(watch.sample(at, frame))
 
     def _crop(self, frame: np.ndarray, region: list[int]) -> np.ndarray:
         x, y, w, h = region
@@ -207,6 +222,20 @@ class ScreenJob(DesktopJob):
     def _coverage(self, frame: np.ndarray, rule: dict) -> float:
         mask = _mask(self._crop(frame, rule["region"]), rule)
         return 100 * cv2.countNonZero(mask) / mask.size
+
+    def reaction_sample(self, frame: np.ndarray) -> tuple[dict, list[int], bool]:
+        """Return reportable percentages and the decisions made at full precision."""
+        rules = self.args["rules"]
+        percentages = [self._coverage(frame, rule) for rule in rules]
+        report = {"rule_pct": [round(p, 3) for p in percentages]}
+        success = self.args.get("success")
+        if success:
+            coverage = self._coverage(frame, success)
+            report["success_pct"] = round(coverage, 3)
+            if coverage >= success.get("min_percent", 10):
+                return report, [], True
+        matches = [i for i, p in enumerate(percentages) if p >= rules[i].get("min_percent", 10)]
+        return report, matches, False
 
     def _react(self, send: Callable[[dict], dict]) -> str:
         rules = self.args["rules"]
@@ -219,14 +248,10 @@ class ScreenJob(DesktopJob):
         previous = baseline = None
         for _, frame in self._frames(send):
             self.check()
-            percentages = [self._coverage(frame, rule) for rule in rules]
-            self.report["rule_pct"] = [round(p, 3) for p in percentages]
-            if success:
-                coverage = self._coverage(frame, success)
-                self.report["success_pct"] = round(coverage, 3)
-                if coverage >= success.get("min_percent", 10):
-                    return "success"
-            matches = [i for i, p in enumerate(percentages) if p >= rules[i].get("min_percent", 10)]
+            measurements, matches, done = self.reaction_sample(frame)
+            self.report.update(measurements)
+            if done:
+                return "success"
             at_limit = self.report["actions"] >= self.args["max_actions"]
             if not at_limit and len(matches) > 1:
                 return "ambiguous"
@@ -264,7 +289,7 @@ class ScreenJob(DesktopJob):
         try:
             if self.label == "inspect_region":
                 _, frame = next(self._frames(send))
-                self.report.update(_inspect(frame, self.args), ok=True)
+                self.report.update(inspect_frame(frame, self.args), ok=True)
             elif self.label == "react_to_screen":
                 reason = self._react(send)
                 self.report.update(ok=reason != "ambiguous", stop_reason=reason)

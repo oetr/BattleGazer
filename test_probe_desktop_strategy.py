@@ -280,6 +280,46 @@ class StrategyProbeTests(unittest.TestCase):
                     panel.send(dict(tap, keys=[panel.target]))
                     self.assertEqual(panel.remaining, 7 if presented else 8)
 
+    def test_native_reports_must_distinguish_the_lanes(self):
+        tap = dict(command="keys", keys=["space"], action="press", duration=0)
+        for tool, extra, informed in (("watch_region", {"duration_ms": 100}, False),
+                                      ("inspect_region", {}, False),
+                                      ("inspect_region", {"color": "green"}, True)):
+            with self.subTest(tool=tool, extra=extra):
+                panel = Panel("relay", 0, lambda: 0)
+                panel.send(tap)
+                # Equal color totals; only a filtered report gives the green component's location.
+                args = dict(monitor=0, region=[20, 100, 435, 10], **extra)
+                result = panel.send(dict(command=tool, arguments=args))
+                self.assertTrue(result["ok"], result)
+                panel.present_frames()
+                panel.send(dict(tap, keys=[panel.target]))
+                self.assertEqual(panel.remaining, 7 if informed else 8)
+
+    def test_native_tap_must_depend_on_the_cue_not_just_measure_it(self):
+        tap = dict(command="keys", keys=["space"], action="press", duration=0)
+        for width in (435, 350):  # Equal or different percentages, same decision.
+            panel = Panel("relay", 0, lambda: 0)
+            panel.send(tap)
+            rule = dict(region=[20, 100, width, 10], color="green", press=panel.target)
+            args = dict(monitor=0, rules=[rule], max_actions=1)
+            result = panel.send(dict(command="react_to_screen", arguments=args))
+            self.assertEqual(result["actions"], 1)
+            self.assertEqual(panel.remaining, 8)
+
+    def test_success_measurement_can_inform_a_later_model_tap(self):
+        tap = dict(command="keys", keys=["space"], action="press", duration=0)
+        panel = Panel("relay", 0, lambda: 0)
+        panel.send(tap)
+        x = 20 if panel.target == "a" else 250
+        args = dict(monitor=0, rules=[dict(region=[0, 0, 2, 2], color="green", press="x")],
+                    success=dict(region=[x, 100, 10, 10], color="green"), max_actions=1)
+        result = panel.send(dict(command="react_to_screen", arguments=args))
+        self.assertEqual((result["actions"], result["success_pct"]), (0, 100))
+        panel.present_frames()
+        panel.send(dict(tap, keys=[panel.target]))
+        self.assertEqual(panel.remaining, 7)
+
     def test_unused_pixels_between_rules_and_unreported_receipts_are_not_evidence(self):
         panel = Panel("relay", 1, lambda: 0)
         tap = dict(command="keys", keys=["space"], action="press", duration=0)

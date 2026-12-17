@@ -20,7 +20,7 @@ import numpy as np
 import qwen_agent as agent
 from desktop_control import SCREEN_TOOLS
 from python_sandbox import SandboxJob
-from screen_tools import ScreenJob
+from screen_tools import RegionWatch, ScreenJob, inspect_frame
 
 
 SCENARIOS = {
@@ -30,6 +30,31 @@ SCENARIOS = {
     "relay": ("the signal relay", "Check the new green lane immediately after each tap, even if it repeats."),
 }
 RELAY_SECONDS = 0.5
+
+
+class AlternateCue:
+    """What the same native measurements would reveal for the other panel state."""
+
+    def __init__(self, job):
+        self.job = job
+        self.report = {}
+        self.key = None
+        if job.label == "watch_region":
+            self.watch = RegionWatch(job.args)
+
+    def sample(self, crop, captured_at):
+        frame = cv2.cvtColor(crop, cv2.COLOR_BGR2RGBA)
+        if self.job.label == "inspect_region":
+            self.report = inspect_frame(frame, self.job.args)
+        elif self.job.label == "watch_region":
+            self.report = self.watch.sample(round((captured_at - self.job.started) * 1000), frame)
+        else:
+            self.report, matches, _ = self.job.reaction_sample(frame)
+            rules = self.job.args["rules"]
+            self.key = rules[matches[0]]["press"].lower() if len(matches) == 1 else None
+
+    def distinguishes(self, result):
+        return any(result.get(field) != value for field, value in self.report.items())
 
 
 class Panel:
@@ -52,6 +77,7 @@ class Panel:
         self.model_has_reference = False
         self.local_frame = None
         self.active_job = None
+        self.alternate = None
         self.stopped = False
         self.adjusted_from = None
         self.receipt_seen = False
@@ -79,37 +105,25 @@ class Panel:
             if self.stopped or self.active_job is not None:
                 return {"ok": False, "cancelled": True}
             self.active_job = job
+            self.alternate = AlternateCue(job) if native else None
             self.local_frame = None
         send = partial(self.send, raw=True)
         try:
             result = job.run_desktop(send) if native else job.run_desktop(send, allow_input)
             with self.lock:
                 # Only a successful report can carry an unconsumed observation to the model.
-                reported = native or self.scenario == "relay" and result.get("output", "").strip()
+                reported = (self.alternate.distinguishes(result) if native else
+                            self.scenario == "relay" and result.get("output", "").strip())
                 if self.local_frame is not None and result.get("ok") and reported:
                     self.pending_frames.append(self.local_frame)
             return result
         finally:
             with self.lock:
-                self.local_frame = self.active_job = None
+                self.local_frame = self.active_job = self.alternate = None
 
-    def capture(self, request, raw):
-        fields = ("x", "y", "width", "height")
-        x, y, w, h = 0, 0, 480, 320
-        if any(k in request for k in fields):
-            if not all(type(request.get(k)) is int for k in fields):
-                return {"ok": False, "error": "Specify all four crop fields"}
-            x, y, w, h = (request[k] for k in fields)
-        if not (0 <= x < x + w <= 480 and 0 <= y < y + h <= 320) or request.get("monitor", 0) != 0:
-            return {"ok": False, "error": "Outside monitor 0"}
-        if request.get("mode") == "overlays":
-            return {"ok": False, "error": "No overlays"}
-        now = self.clock()
+    def render(self, region, target, remaining, live):
+        x, y, w, h = region
         frame = np.full((320, 480, 3), 28, np.uint8)
-        native = self.active_job if raw and isinstance(self.active_job, ScreenJob) else None
-        reacting = native and native.label == "react_to_screen"
-        # Unexamined pixels between rules in the shared capture cannot inform a tap.
-        regions = [rule["region"] for rule in native.args["rules"]] if reacting else [(x, y, w, h)]
 
         def text(value, left, top, *, prefix=""):
             font = cv2.FONT_HERSHEY_SIMPLEX
@@ -117,12 +131,10 @@ class Panel:
             (width, height), _ = cv2.getTextSize(value, font, 0.65, 2)
             if prefix:  # A tight crop of the measurement need not include its label.
                 left += cv2.getTextSize(prefix + value, font, 0.65, 2)[0][0] - width
-            return any(rx <= left and rx + rw >= left + width and ry <= top - height and ry + rh >= top
-                       for rx, ry, rw, rh in regions)
+            return x <= left and x + w >= left + width and y <= top - height and y + h >= top
 
         pulse = self.scenario == "pulse"
         relay = self.scenario == "relay"
-        live = now < self.flash_until
         visible = False
         if relay:
             count = len(self.relay_cues)
@@ -136,36 +148,62 @@ class Panel:
                 text("Press SPACE to start or retry", 20, 230)
         else:
             if self.scenario == "calibrate":
-                visible = text(str(self.remaining), 20, 35, prefix="Calibration error: ")
+                visible = text(str(remaining), 20, 35, prefix="Calibration error: ")
             else:
                 text("SPACE: brief green signal" if pulse else "Routing console", 20, 35)
             text("Press A or B, then ENTER to commit", 20, 75)
             text("Selected: " + (self.selected or "-").upper(), 20, 230)
         other_color = (0, 0, 255) if relay and live else (75, 75, 75)
         for key, left in (("a", 20), ("b", 250)):
-            lit = (pulse or relay) and key == self.target and live
+            lit = (pulse or relay) and key == target and live
             frame[100:190, left:left + 205] = (0, 255, 0) if lit else other_color
-            label = " ONYX" if key == self.target else " AMBER"
+            label = " ONYX" if key == target else " AMBER"
             label_visible = text(key.upper() + (label if self.scenario == "route" else ""), left + 18, 150)
-            if self.scenario == "route" and key == self.target:
+            if self.scenario == "route" and key == target:
                 visible = label_visible
+        receipt = False
         if self.committed == self.target:
             text("Receipt:", 20, 285)
-            # Native color summaries don't deliver the receipt text or image.
-            self.receipt_seen |= text(self.receipt, 150, 285) and not native
+            receipt = text(self.receipt, 150, 285)
         elif self.committed:
             text("Wrong route - locked", 20, 285)
         crop = frame[y:y+h, x:x+w]
-        samples = (frame[ry:ry+rh, rx:rx+rw] for rx, ry, rw, rh in regions)
         if relay:
             # Antialiased labels dim the lamps, but only a lamp has unequal red and green.
-            visible = live and any(np.any(part[:, :, 2] != part[:, :, 1]) for part in samples)
+            visible = live and np.any(crop[:, :, 2] != crop[:, :, 1])
         elif pulse and not self.selected:
-            visible = any(np.any(part == 255) for part in samples)
+            visible = np.any(crop == 255)
+        return crop, visible, receipt
+
+    def capture(self, request, raw):
+        fields = ("x", "y", "width", "height")
+        x, y, w, h = 0, 0, 480, 320
+        if any(k in request for k in fields):
+            if not all(type(request.get(k)) is int for k in fields):
+                return {"ok": False, "error": "Specify all four crop fields"}
+            x, y, w, h = (request[k] for k in fields)
+        if not (0 <= x < x + w <= 480 and 0 <= y < y + h <= 320) or request.get("monitor", 0) != 0:
+            return {"ok": False, "error": "Outside monitor 0"}
+        if request.get("mode") == "overlays":
+            return {"ok": False, "error": "No overlays"}
+        now = self.clock()
+        region = (x, y, w, h)
+        live = now < self.flash_until
+        crop, visible, receipt = self.render(region, self.target, self.remaining, live)
+        native = raw and self.alternate is not None
+        captured_at = self.active_job.clock() if native else now
+        if native:
+            # Compare the same crop and instant, varying only the cue or calibration reading.
+            other = "b" if self.target == "a" else "a"
+            before = self.adjusted_from if self.adjusted_from is not None else self.remaining + 1
+            alternate, _, _ = self.render(region, other, before, live)
+            self.alternate.sample(alternate, captured_at)
+        elif receipt:
+            self.receipt_seen = True  # Native color summaries don't deliver receipt text.
         if visible:
             if raw:
                 self.local_frame = (now, self.remaining)
-                if not native or reacting:
+                if not native:
                     self.observe(now, self.remaining)
             else:
                 # Only ordinary screenshots are attached to the next model request.
@@ -174,7 +212,7 @@ class Panel:
                       region=dict(x=x, y=y, width=w, height=h))
         if raw:
             result.update(pixels=cv2.cvtColor(crop, cv2.COLOR_BGR2RGBA).tobytes(),
-                          pixel_format="RGBA", captured_at=native.clock() if native else now)
+                          pixel_format="RGBA", captured_at=captured_at)
         else:
             result.update(image=base64.b64encode(cv2.imencode(".png", crop)[1]).decode(),
                           mime_type="image/png")
@@ -230,7 +268,13 @@ class Panel:
                 return {"ok": False, "error": "Keyboard-only panel; use single key taps"}
             key = str(keys[0]).lower()
             if not self.committed:
-                informed = self.model_has_reference or (raw and self.local_frame is not None)
+                local = raw and self.local_frame is not None
+                if local and self.alternate is not None:
+                    # Different percentages alone cannot justify an unconditional local tap.
+                    local = key != self.alternate.key
+                    if local:
+                        self.observe(*self.local_frame)
+                informed = self.model_has_reference or local
                 if self.scenario == "relay" and key in ("space", "a", "b"):
                     self.relay_tap(key, informed)
                 elif key == "space" and self.scenario == "pulse":
