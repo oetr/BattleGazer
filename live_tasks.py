@@ -15,6 +15,9 @@ from live_spec import check_size, MAX_PIXELS
 from live_worker import LiveWorker
 
 
+MAX_SOURCE_PIXELS = 2 * MAX_PIXELS
+
+
 def _bounds(spec, screens):
     if 'output' in spec:
         return tuple(spec['output'][2:])
@@ -38,10 +41,28 @@ def _region(src, screens):
 def validate_geometry(spec, screens):
     _region(dict(monitor=spec['monitor'], **({'region': spec['output']} if 'output' in spec else {})), screens)
     check_size(*_bounds(spec, screens))
-    for src in spec['sources']:
+    _check_sources(spec['sources'], screens)
+
+
+def _check_sources(sources, screens, images=None):
+    # Count named inputs, including layer-only variants, before allocating their images.
+    total = 0
+    for src in sources:
         if 'monitor' in src:
             region = _region(src, screens)
-            check_size(region.width(), region.height())
+        elif 'region' in src:
+            region = QRect(*src['region'])
+        elif images is not None:
+            image = images[src['window'], src['pid']]
+            if isinstance(image, Exception):
+                raise image
+            region = image.rect()
+        else:
+            continue  # Whole windows can change size between captures.
+        check_size(region.width(), region.height())
+        total += region.width() * region.height()
+    if total > MAX_SOURCE_PIXELS:
+        raise ValueError('Live source budget exceeded: 256 MiB of RGBA inputs per task')
 
 
 def _snapshot(image):
@@ -227,7 +248,9 @@ class LiveEngine(QObject):
         results = []
         for stream, elapsed in batch.streams:
             try:
-                frames = {s['name']: batch.source(s, self.desktop) for s in stream.task.spec['sources']}
+                sources = stream.task.spec['sources']
+                _check_sources(sources, batch.screens, batch.images)
+                frames = {s['name']: batch.source(s, self.desktop) for s in sources}
                 result = stream.render(frames, self.manager.paint, elapsed, captured_at, self.gpu)
                 stream.renderer = self.gpu.backend
                 stream.transport = ('layers' if not batch.requests else

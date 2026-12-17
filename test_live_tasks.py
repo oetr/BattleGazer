@@ -149,6 +149,21 @@ def on_frame(ctx):
         self.assertEqual(task.asset.pixelColor(5, 5), task.asset.pixelColor(55, 5))
         self.assertEqual(self.manager.events.take(self.manager.clock())['events'][0]['event'], 'processed')
 
+    def test_combined_budget_counts_drawing_only_sources_and_resized_windows(self):
+        self.enterContext(patch('live_tasks.MAX_SOURCE_PIXELS', 15000))
+        ink = dict(name='work', monitor=0, layers=['annotations'])
+        with self.assertRaisesRegex(ValueError, 'source budget'):
+            self.manager.start(dict(self.spec, sources=[ink, dict(ink, name='other', layers=['tasks'])]))
+        window = dict(name='other', window=42, pid=80)
+        image = canvas(50, 100)
+        self.backend.grab.side_effect = lambda requests, excluded: {(42, 80): image}
+        task = self.manager.start(dict(self.spec, sources=[ink, window]))
+        self.wait(lambda: task.asset)
+        image = canvas(51, 100)
+        self.wait(lambda: task.status == 'failed')
+        self.assertIn('source budget', task.error)
+        self.assertIsNone(task.asset)
+
     def test_invalid_layout_and_disabled_profile(self):
         with self.assertRaises(ValueError):
             self.manager.start(dict(self.spec, output=[150, 0, 100, 100]))

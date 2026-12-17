@@ -442,7 +442,9 @@ ACTION_TOOLS = [
 
 LIVE_FIELDS = {
     "output": {**REGION_SCHEMA, "description": "Canvas on destination monitor, [x,y,w,h]; omit for full monitor."},
-    "sources": {"type": "array", "minItems": 1, "maxItems": 16, "items": {
+    "sources": {"type": "array", "minItems": 1, "maxItems": 16,
+                "description": "Up to 256 MiB of RGBA inputs per task, 128 MiB per image. Reuse names in views.",
+                "items": {
         "type": "object", "properties": {
             "name": {"type": "string", "description": "Unique identifier, e.g. work"},
             "monitor": MONITOR_SCHEMA, "region": REGION_SCHEMA, **CAPTURE_SCHEMA,
