@@ -138,6 +138,14 @@ class TaskPanel(QWidget):
                 layers = ", ".join(name[:13] for name in t["layers"])
                 description += f" · monitor {t['monitor']} {t['region']}"
                 description += f" · layers: {layers} · colors: {t['color_mode']}"
+            if t["kind"] == "live":
+                inputs = [f"{s['name']}: " + (f"window {s['window']} / PID {s['pid']}" if 'window' in s
+                          else f"monitor {s['monitor']}") + (f" {s['region']}" if 'region' in s else '')
+                          for s in t['sources']]
+                description += f" · {', '.join(inputs)} → monitor {t['monitor']} {t['output'] or 'full'}"
+                if stats := t['metrics']:
+                    description += (f" · {stats['fps']} fps · {stats['render_ms']} ms · {stats['skipped']} skipped"
+                                    f" · {stats['callbacks']} callbacks")
             if t["error"]:
                 description += f" · {t['error']}"
             if "requested_key" in t and enabled and t["status"] == "running":

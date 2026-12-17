@@ -95,6 +95,28 @@ class QwenAgentTests(unittest.TestCase):
             expected = {"desktop": ["clock", "region_watcher"], "companion": ["clock"], "chat": []}
             self.assertEqual([r["arguments"]["spec"]["kind"] for r in sent], expected[profile.value])
 
+    def test_live_tools_match_desktop_and_sandbox_permissions(self):
+        desktop = qwen_agent.ToolProfile.DESKTOP
+        spec = dict(kind='live', monitor=1, sources=[dict(name='main', window=42, pid=300)],
+                    views=[dict(source='main')], fps='auto')
+        for mode in (None, 'observe'):
+            profile = qwen_agent.select_profile(desktop, mode)
+            self.assertIn('windows', profile.actions['task_list']['parameters']['properties'])
+            start = profile.actions['task_start']['parameters']['properties']['spec']['properties']
+            self.assertIn('live', start['kind']['enum'])
+            change = profile.actions['task_update']['parameters']['properties']['change']['properties']
+            self.assertIn('configure', change['action']['enum'])
+            self.assertEqual('code' in change, mode is not None)
+            commands = [dict(name='task_list', arguments={'windows': True}),
+                        dict(name='task_start', arguments={'spec': spec})]
+            self.assertIsNone(qwen_agent.batch_error(commands, profile.actions))
+            commands[-1]['arguments']['spec'] = dict(spec, code='def on_frame(ctx): pass')
+            self.assertEqual(qwen_agent.batch_error(commands, profile.actions) is None, mode is not None)
+        companion = qwen_agent.select_profile(qwen_agent.ToolProfile.COMPANION, 'observe')
+        tools = {t['function']['name']: t['function']['parameters']['properties'] for t in companion.tools}
+        self.assertNotIn('windows', tools['task_list'])
+        self.assertNotIn('live', tools['task_start']['spec']['properties']['kind']['enum'])
+
     def test_idle_task_event_wakes_one_normal_turn_without_faking_typed_input(self):
         seen, published = [], []
 
