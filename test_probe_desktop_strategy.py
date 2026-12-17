@@ -155,6 +155,32 @@ class StrategyProbeTests(unittest.TestCase):
                     self.assertEqual(row["screenshot_pixels"], 2 * 480 * 320)
                     self.assertEqual(row["strategy_seconds"] is not None, mode == "control")
 
+    def test_control_script_can_verify_a_receipt_without_a_model_screenshot(self):
+        layout = Panel("route", 1, lambda: 0)
+        script = plan([{"name": "run_python", "arguments": {"code": "pass"}}])
+
+        def ask(history, tools):
+            if history[-1]["role"] == "user":
+                return script
+            result = json.loads(history[-1]["content"])["results"][0]["result"]
+            return {"content": result["output"]}
+
+        for y, visible in ((240, True), (0, False)):
+            with self.subTest(y=y):
+                def read_receipt(dispatch):
+                    for key in (layout.target, "enter"):
+                        dispatch("press_keys", {"keys": [key]})
+                    frame = dispatch("screenshot_monitor", dict(monitor=0, x=0, y=y, width=480, height=80))
+                    # The same correct answer must not verify a guess from the wrong crop.
+                    return {"ok": True, "output": layout.receipt if frame["pixels"] else ""}
+
+                with patch("probe_desktop_strategy.SandboxJob.run", side_effect=read_receipt):
+                    row = trial(ask, "route", "solo", 1, "control")
+                self.assertTrue(row["goal_reached"])
+                self.assertEqual(row["verified"], visible)
+                self.assertEqual((row["python_runs"], row["tool_calls"], row["screenshot_pixels"]), (1, 1, 480 * 80))
+                self.assertIsNone(row["strategy_seconds"])
+
     def test_strategy_time_needs_visible_route_or_measured_decrease(self):
         labels = dict(x=0, y=100, width=480, height=90)
         error = dict(x=165, y=0, width=45, height=40)
