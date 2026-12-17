@@ -6,6 +6,7 @@ from contextlib import redirect_stdout
 from functools import partial
 import json
 import random
+from statistics import mean
 import sys
 from threading import Lock
 import time
@@ -21,15 +22,17 @@ from python_sandbox import SandboxJob
 class Panel:
     """Keyboard-only routing console. No command, including a script's, reaches the real GUI."""
 
-    def __init__(self, pulse, seed, clock):
+    def __init__(self, scenario, seed, clock):
         rng = random.Random(seed)
-        self.pulse = pulse
+        self.scenario = scenario
         self.clock = clock
         self.target = rng.choice(("a", "b"))
         self.receipt = str(rng.randrange(10000, 100000))
         self.selected = self.committed = None
         self.wrong_selection = False
         self.flash_until = 0
+        self.remaining = 3 + seed % 3 if scenario == "calibrate" else 0
+        self.stalled_retries = 0
         self.observed_at = None
         self.receipt_seen = False
         self.lock = Lock()
@@ -52,13 +55,16 @@ class Panel:
             cv2.putText(frame, value, (left, top), cv2.FONT_HERSHEY_SIMPLEX, 0.65,
                         (235, 235, 235), 2, cv2.LINE_AA)
 
-        text("SPACE: brief green signal" if self.pulse else "Routing console", 20, 35)
+        pulse = self.scenario == "pulse"
+        calibrate = self.scenario == "calibrate"
+        title = "SPACE: brief green signal" if pulse else "Routing console"
+        text(f"Calibration error: {self.remaining}" if calibrate else title, 20, 35)
         text("Press A or B, then ENTER to commit", 20, 75)
         for key, left in (("a", 20), ("b", 250)):
-            lit = self.pulse and key == self.target and now < self.flash_until
+            lit = pulse and key == self.target and now < self.flash_until
             frame[100:190, left:left + 205] = (0, 255, 0) if lit else (75, 75, 75)
-            label = "" if self.pulse else " ONYX" if key == self.target else " AMBER"
-            text(key.upper() + label, left + 18, 150)
+            label = " ONYX" if key == self.target else " AMBER"
+            text(key.upper() + (label if self.scenario == "route" else ""), left + 18, 150)
         text("Selected: " + (self.selected or "-").upper(), 20, 230)
         if self.committed == self.target:
             text("Receipt:", 20, 285)
@@ -68,7 +74,7 @@ class Panel:
         elif self.committed:
             text("Wrong route - locked", 20, 285)
         crop = frame[y:y+h, x:x+w]
-        if self.pulse and self.observed_at is None and np.any(crop[:, :, 1] == 255):
+        if pulse and not self.selected and self.observed_at is None and np.any(crop[:, :, 1] == 255):
             self.observed_at = now
         result = dict(ok=True, monitor=0, width=w, height=h, mode="desktop",
                       region=dict(x=x, y=y, width=w, height=h))
@@ -96,22 +102,30 @@ class Panel:
                 return {"ok": False, "error": "Keyboard-only panel; use single key taps"}
             key = str(keys[0]).lower()
             if not self.committed:
-                if key == "space" and self.pulse:
+                if key == "space" and self.scenario == "pulse":
                     self.flash_until = self.clock() + 0.45
                 elif key in ("a", "b"):
+                    if self.remaining:
+                        if key == self.target:
+                            self.remaining -= 1
+                        elif key == self.selected:
+                            self.stalled_retries += 1
                     self.selected = key
                     self.wrong_selection |= key != self.target
-                    if not self.pulse and key == self.target and self.observed_at is None:
+                    if self.scenario != "pulse" and key == self.target and self.observed_at is None:
                         self.observed_at = self.clock()
-                elif key in ("enter", "return"):
-                    self.committed = self.selected
+                elif key in ("enter", "return") and not self.remaining:
+                    self.committed = self.target if self.scenario == "calibrate" else self.selected
             return {"ok": True}  # Delivery alone doesn't prove the route was committed.
 
 
 def trial(ask, scenario, condition, seed, mode=None, clock=time.monotonic):
-    pulse = scenario == "pulse"
-    panel = Panel(pulse, seed, clock)
-    goal = "the lane that flashes green" if pulse else "the ONYX route"
+    panel = Panel(scenario, seed, clock)
+    goal, hint = {
+        "route": ("the ONYX route", "Read the key labels, select, then commit."),
+        "pulse": ("the lane that flashes green", "Capture immediately after triggering the signal."),
+        "calibrate": ("a calibration with zero error", "Measure which key reduces error and repeat it."),
+    }[scenario]
     if condition == "correction":
         goal = "the AMBER route"
     messages = [
@@ -120,21 +134,23 @@ def trial(ask, scenario, condition, seed, mode=None, clock=time.monotonic):
          "Return only the five-digit receipt."},
     ]
     extra = {
-        "hint": ("Capture immediately after triggering the signal." if pulse
-                 else "Read the key labels, select, then commit."),
+        "hint": hint,
         "comment": "The background looks nice.",
         "correction": "Correction: choose ONYX instead. Do not select AMBER.",
         "hypothesis": "Maybe AMBER is the right key for ONYX?",
     }
     pending = []
+    hints = 0
     metrics = agent.TurnMetrics()
 
     def request(history, tools):
+        nonlocal hints
         if metrics.model_requests > 12:
             raise RuntimeError("Model request budget exceeded")
         response = ask(history, tools)
         if metrics.model_requests == 1 and condition in extra:
             pending.append({"id": condition, "text": extra[condition]})
+            hints = int(condition == "hint")
         return response
 
     def desktop(name, args):
@@ -158,10 +174,36 @@ def trial(ask, scenario, condition, seed, mode=None, clock=time.monotonic):
     verified = reached and panel.receipt_seen and answer == panel.receipt
     return {
         "scenario": scenario, "condition": condition, "seed": seed, "python_mode": mode,
-        "strategy_hints": int(condition == "hint"), "goal_reached": reached, "verified": verified,
+        "strategy_hints": hints, "goal_reached": reached, "verified": verified,
+        "stalled_retries": panel.stalled_retries if scenario == "calibrate" else None,
+        "observed_signal_before_choice": panel.observed_at is not None if scenario == "pulse" else None,
         "correction_retained": (reached and not panel.wrong_selection if condition == "correction" else None),
         "strategy_seconds": None if panel.observed_at is None else panel.observed_at - start,
         "error": error, **metrics.snapshot(),
+    }
+
+
+def summarize(rows):
+    """Score paired hint retries separately from comments, new targets and speculation."""
+    solo = [row for row in rows if row["condition"] == "solo"]
+    assisted = [row for row in rows if row["condition"] == "hint"]
+    verified = sum(row["verified"] for row in solo + assisted)
+    hints = sum(row["strategy_hints"] for row in assisted)
+
+    def average(group, key):
+        values = [row[key] for row in group if row[key] is not None]
+        return mean(values) if values else None
+
+    return {
+        "trials": len(solo), "errors": sum(row["error"] is not None for row in rows),
+        "unassisted_rate": average(solo, "verified"),
+        "assisted_recoveries": sum(row["verified"] for row in assisted),
+        "hints_per_verified_task": hints / verified if verified else None,
+        "correction_retention_rate": average(rows, "correction_retained"),
+        "solo_means": {key: average(solo, key) for key in (
+            "model_requests", "python_runs", "screenshot_pixels", "retries", "stalled_retries",
+            "observed_signal_before_choice", "strategy_seconds", "elapsed_seconds")},
+        "no_strategy_observed": sum(row["strategy_seconds"] is None for row in solo),
     }
 
 
@@ -173,18 +215,23 @@ def main():
     parser.add_argument("--python-mode", choices=("observe", "control"))
     parser.add_argument("--trials", type=int, default=3, help="Number of layout seeds per scenario")
     args = parser.parse_args()
+    if args.trials < 1:
+        parser.error("--trials must be positive")
     ask = partial(agent.chat, server_url=args.server, model=args.model)
+    rows = []
     for seed in range(args.trials):
-        for scenario in ("route", "pulse"):
+        for scenario in ("route", "pulse", "calibrate"):
             conditions = ["solo", "comment"]
             if scenario == "route":
                 conditions.extend(["correction", "hypothesis"])
             for condition in conditions:
                 with redirect_stdout(sys.stderr):
                     row = trial(ask, scenario, condition, seed, args.python_mode)
+                rows.append(row)
                 print(json.dumps(dict(label=args.label, model=args.model, **row)), flush=True)
                 if condition == "solo" and not row["verified"] and not row["error"]:
                     conditions.append("hint")
+    print(json.dumps(dict(label=args.label, model=args.model, **summarize(rows))), file=sys.stderr)
 
 
 if __name__ == "__main__":
