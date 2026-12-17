@@ -103,10 +103,12 @@ class Panel:
             text("Wrong route - locked", 20, 285)
         crop = frame[y:y+h, x:x+w]
         if visible or pulse and not self.selected and np.any(crop[:, :, 1] == 255):
-            self.pending_frames.append((now, self.remaining))
             if raw:
                 self.script_has_reference = True
                 self.observe(now, self.remaining)
+            else:
+                # Only ordinary screenshots are attached to the next model request.
+                self.pending_frames.append((now, self.remaining))
         result = dict(ok=True, monitor=0, width=w, height=h, mode="desktop",
                       region=dict(x=x, y=y, width=w, height=h))
         if raw:

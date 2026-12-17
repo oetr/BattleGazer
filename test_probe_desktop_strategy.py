@@ -7,12 +7,16 @@ from unittest.mock import Mock, patch
 from probe_desktop_strategy import Panel, main, summarize, trial
 
 
+def plan(calls):
+    return {"tool_calls": [{"id": "panel", "function": {"name": "run_tools", "arguments":
+            json.dumps({"mode": "sequential", "calls": calls})}}]}
+
+
 def batch(*keys, crop=None, capture_first=False):
     calls = [{"name": "press_keys", "arguments": {"keys": [key]}} for key in keys]
     calls.insert(0 if capture_first else len(calls),
                  {"name": "screenshot_monitor", "arguments": {"monitor": 0, **(crop or {})}})
-    return {"tool_calls": [{"id": "panel", "function": {"name": "run_tools", "arguments":
-            json.dumps({"mode": "sequential", "calls": calls})}}]}
+    return plan(calls)
 
 
 class StrategyProbeTests(unittest.TestCase):
@@ -79,6 +83,28 @@ class StrategyProbeTests(unittest.TestCase):
                     row = trial(ask, scenario, "solo", 1)
                     self.assertTrue(row["verified"])
                     self.assertIsNone(row["strategy_seconds"])
+
+    def test_silent_script_frames_inform_script_actions_not_later_model_guesses(self):
+        script = plan([{"name": "run_python", "arguments": {"code": "pass"}}])
+        for scenario in ("route", "calibrate"):
+            layout = Panel(scenario, 1, lambda: 0)
+            keys = [layout.target] * (layout.remaining or 1) + ["enter"]
+            for mode in ("observe", "control"):
+                with self.subTest(scenario=scenario, mode=mode):
+                    def silent_script(dispatch):
+                        dispatch("screenshot_monitor", {"monitor": 0})
+                        if mode == "control":
+                            for key in keys:
+                                dispatch("press_keys", {"keys": [key]})
+                        return {"ok": True, "output": ""}
+
+                    follow_up = batch(*keys) if mode == "observe" else batch()
+                    ask = Mock(side_effect=[script, follow_up, {"content": layout.receipt}])
+                    with patch("probe_desktop_strategy.SandboxJob.run", side_effect=silent_script):
+                        row = trial(ask, scenario, "solo", 1, mode)
+                    self.assertTrue(row["verified"])
+                    self.assertEqual(row["screenshot_pixels"], 2 * 480 * 320)
+                    self.assertEqual(row["strategy_seconds"] is not None, mode == "control")
 
     def test_strategy_time_needs_visible_route_or_measured_decrease(self):
         labels = dict(x=0, y=100, width=480, height=90)
