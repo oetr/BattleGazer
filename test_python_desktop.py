@@ -92,6 +92,42 @@ class PythonDesktopTests(unittest.TestCase):
         self.assertEqual(frame["captured_at"], 0.101)
         desktop.overlay.show.assert_called_once()
 
+    def test_watch_waits_for_an_in_flight_frame_without_extending_sampling(self):
+        from screen_tools import ScreenJob
+
+        args = dict(monitor=0, region=[0, 0, 3, 2], duration_ms=110, fps=10)
+
+        def advance(seconds):
+            nonlocal now
+            now += max(0, seconds)
+
+        def capture(*args, **kwargs):
+            nonlocal now
+            first = self.desktop.capture_monitor.call_count == 1
+            if not first:
+                now = 0.145
+                if stop:
+                    self.bridge.cancelled.set()  # Socket Stop while Qt is still delivering the frame.
+                time.sleep(0.05)  # Hold the reply across worker polls, independent of the sampling clock.
+            pixel = (255, 0, 0, 255) if first else (0, 0, 255, 255)
+            return dict(monitor=0, region=dict(x=0, y=0), width=3, height=2, pixel_format="RGBA",
+                        captured_at=0 if first else second, pixels=bytes(pixel) * 6)
+
+        self.desktop.capture_monitor.side_effect = capture
+        for second, stop, reason in ((0.101, False, "duration"), (0.110, False, "insufficient_samples"),
+                                     (0.101, True, "cancelled")):
+            with self.subTest(second=second, stop=stop):
+                now = 0.0
+                self.desktop.capture_monitor.reset_mock()
+                job = ScreenJob("watch_region", args, clock=lambda: now)
+                job.cancelled.wait = advance
+                with patch("gaze_overlay.ScreenJob", return_value=job):
+                    result = self.result(self.request("watch_region", arguments=args))
+                self.assertEqual(result["stop_reason"], reason, result)
+                self.assertEqual((self.desktop.capture_monitor.call_count, result["screenshot_pixels"]), (2, 12))
+                self.assertEqual((result["frames_examined"], result["change_count"]),
+                                 (2, 1) if reason == "duration" else (1, 0))
+
     def test_native_inspection_uses_raw_socket_capture_without_python(self):
         from desktop_control import dispatch_action
 

@@ -66,6 +66,7 @@ _CANDY_GRAYS = np.vstack((
 _CANDY_PRIMARIES = np.array([(0, 232, 255), (255, 91, 0), (105, 255, 0)], dtype=np.float32)
 
 MAX_CONTROL_LINE = 32 * 1024 * 1024
+CONTROL_REQUEST_TIMEOUT = 29
 POINTER_COMMANDS = {"move", "move_delta", "move_mouse_relative", "click", "mouse_down"}
 INPUT_COMMANDS = POINTER_COMMANDS | {"mouse_up", "scroll", "keys", "type"}
 DEFAULT_CHECKPOINT = Path.home() / ".config" / "battlegazer" / "gaze-cnn.pt"
@@ -498,12 +499,14 @@ class DesktopControlBridge(QObject):
     def input_job(self, command: str) -> bool:
         return command == "react_to_screen" or command == "run_python" and self.python_mode == "control"
 
-    def job_expired(self, job: DesktopJob) -> bool:
+    def job_cancelled(self, job: DesktopJob, envelope: dict) -> bool:
         # The socket sets the original Stop event before Qt handles Stop. Resume replaces it.
-        envelope = self.job_envelope
-        return (job is not self.active_job or job.cancelled.is_set() or job.clock() >= job.deadline
-                or envelope["generation"] != self.generation or envelope["expired"].is_set()
-                or envelope["cancelled"].is_set())
+        return (job.cancelled.is_set() or envelope["generation"] != self.generation
+                or envelope["expired"].is_set() or envelope["cancelled"].is_set())
+
+    def job_expired(self, job: DesktopJob) -> bool:
+        return (job is not self.active_job or self.job_cancelled(job, self.job_envelope)
+                or job.clock() >= job.deadline)
 
     def start_job(self, envelope: dict) -> None:
         request = envelope["request"]
@@ -522,17 +525,28 @@ class DesktopControlBridge(QObject):
         if allow_input:
             self.controller.desktop.key_hold.stop()
 
+        posted = envelope.get("posted", time.monotonic_ns())
+
         def send(command: dict) -> dict:
             job.check()
             generation = envelope["generation"]
             child = {"request": {**command, "generation": generation, "mouse_turn": request.get("mouse_turn")},
-                     "generation": generation, "posted": envelope.get("posted", time.monotonic_ns()),
+                     "generation": generation, "posted": posted,
                      "cancelled": envelope["cancelled"], "expired": job.cancelled,
                      "job": job, "done": Event()}
             self.request.emit(child)
-            while not child["done"].wait(0.02):
-                job.check()
-            return child["response"]
+            while True:
+                done = child["done"].wait(0.02)
+                if name == "watch_region":
+                    # The sampling deadline bounds the grab, not delivery of its pixels.
+                    if self.job_cancelled(job, envelope):
+                        raise InterruptedError
+                    if time.monotonic_ns() - posted >= CONTROL_REQUEST_TIMEOUT * 1_000_000_000:
+                        raise RuntimeError("Desktop request timed out")
+                elif not done:
+                    job.check()
+                if done:
+                    return child["response"]
 
         def run() -> None:
             result = job.run_desktop(send, allow_input) if isinstance(job, SandboxJob) else job.run_desktop(send)
@@ -1054,7 +1068,7 @@ class DesktopSocketServer:
                         envelope = {"request": request, "posted": posted, "done": Event(), "expired": Event(),
                                     "cancelled": cancelled, "generation": generation}
                         self.bridge.request.emit(envelope)
-                        if not envelope["done"].wait(29):
+                        if not envelope["done"].wait(CONTROL_REQUEST_TIMEOUT):
                             envelope["expired"].set()
                             raise TimeoutError("Desktop request timed out")
                         response = envelope["response"]
