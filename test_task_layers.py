@@ -6,8 +6,9 @@ from threading import Event
 import numpy as np
 from unittest.mock import Mock, patch
 
-from PySide6.QtCore import QPoint, QSettings
+from PySide6.QtCore import QPoint, QSettings, Qt
 from PySide6.QtGui import QColor
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QHBoxLayout, QWidget
 
 from desktop_control import LAYER_PRESETS, ToolProfile
@@ -135,6 +136,35 @@ class LayerTests(unittest.TestCase):
         self.assertFalse(changed.tasks)
         self.assertTrue(changed.restore_errors)
         header.close()
+
+    def test_approval_click_cannot_switch_targets_during_refresh(self):
+        self.desktop.control_bridge.cancelled = Event()
+        self.desktop.task_target = Mock(return_value=(123, 456, "Player"))
+        watcher = self.manager.start(dict(kind="color_watcher", monitor=0, region=[2, 4, 20, 10],
+                                          color="red", press="x"))
+        self.manager.react(watcher, None, dict(captured_at=self.now))
+        header = QWidget()
+        QHBoxLayout(header).addStretch()
+        panel = TaskPanel(self.manager, header)
+        self.addCleanup(panel.close)
+        panel.toggle.click()
+        left = Qt.MouseButton.LeftButton
+        self.assertIn("Player", panel.approve.text())
+        QTest.mousePress(panel.approve, left)
+        self.now = 1
+        self.desktop.task_target.return_value = (321, 654, "Other")
+        self.manager.react(watcher, None, dict(captured_at=self.now))
+        panel.refresh()
+        self.assertIn("Other", panel.approve.text())
+        QTest.mouseMove(panel.approve, QPoint(-5, -5))
+        QTest.mouseMove(panel.approve, panel.approve.rect().center())
+        QTest.mouseRelease(panel.approve, left)
+        self.assertIsNone(watcher.approved_at)
+
+        QTest.mousePress(panel.approve, left)
+        panel.refresh()
+        QTest.mouseRelease(panel.approve, left)
+        self.assertEqual(watcher.approved_at, self.now)
 
     def test_only_local_approval_can_arm_one_fresh_match(self):
         target = (123, 456, "Player")

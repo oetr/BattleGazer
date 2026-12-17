@@ -39,11 +39,8 @@ class TaskPanel(QWidget):
         for control in (self.pause, self.visibility, self.remove, self.restore, self.pictures):
             bar.addWidget(control)
         layout.addLayout(bar)
-        self.approve = QPushButton()
-        self.approve.hide()
-        self.approve.clicked.connect(self.allow_once)
+        self.approve = None
         self.offer = None
-        layout.addWidget(self.approve)
         self.selection = None
         self.pause.clicked.connect(lambda: self.change(action=self.pause.text().lower()))
         self.visibility.clicked.connect(lambda: self.change(action=self.visibility.text().lower()))
@@ -58,9 +55,25 @@ class TaskPanel(QWidget):
         self.timer.start(500)
         self.refresh()
 
-    def allow_once(self):
-        if self.offer:
-            self.tasks.approve(*self.offer)
+    def set_offer(self, offer, text=""):
+        if offer == self.offer:
+            return
+        # A held button can emit pressed again on pointer re-entry. Never retarget it.
+        if self.approve is not None:
+            self.approve.setEnabled(False)
+            self.approve.hide()
+            self.approve.deleteLater()
+            self.approve = None
+        self.offer = offer
+        if offer is not None:
+            self.approve = QPushButton(text)
+            self.approve.clicked.connect(lambda: self.allow_once(offer))
+            self.layout().addWidget(self.approve)
+            self.approve.show()
+
+    def allow_once(self, offer):
+        if offer is self.offer:
+            self.tasks.approve(*offer)
             self.refresh()
 
     def open_pictures(self):
@@ -84,6 +97,7 @@ class TaskPanel(QWidget):
         tasks = self.tasks
         self.toggle.setText(f"Tasks {len(tasks.tasks)}")
         if not self.toggle.isChecked():
+            self.set_offer(None)
             return
         entries = [t.describe(tasks.clock()) for t in tasks.tasks.values()]
         role = Qt.ItemDataRole.UserRole
@@ -115,8 +129,7 @@ class TaskPanel(QWidget):
         self.pause.setEnabled(enabled and t["status"] != "finished")
         self.pause.setText("Pause" if not t or t["status"] == "running" else "Resume")
         description = "No background tasks"
-        self.offer = None
-        self.approve.hide()
+        offer, label = None, ""
         if t:
             description = f"{t['kind']} · {t['delivery']}"
             if "z_index" in t:
@@ -134,14 +147,14 @@ class TaskPanel(QWidget):
                     description += f" · Armed: one {key} tap. Pause to revoke."
                 elif task.target:
                     window, pid, app = task.target
-                    self.offer = (*self.selection, task.target)
+                    offer = (*self.selection, task.target)
                     app = "".join(c for c in app if c.isalnum())[:24]
-                    self.approve.setText(f"Allow one {key} tap on next match within 30s · {app} {pid} / {window:#x}")
-                    self.approve.show()
+                    label = f"Allow one {key} tap on next match within 30s · {app} {pid} / {window:#x}"
                 else:
                     description += f" · To request {key}, focus the X11 window containing the crop."
                 if t["last_event"] and "tap" in t["last_event"]:
                     description += f" · Last tap: {t['last_event']['tap']}"
+        self.set_offer(offer, label)
         if tasks.restore_errors:
             description += f" · {tasks.restore_errors[0]}"
         self.details.setText(description)
