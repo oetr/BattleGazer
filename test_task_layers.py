@@ -6,13 +6,14 @@ from threading import Event
 import numpy as np
 from unittest.mock import Mock, patch
 
-from PySide6.QtCore import QPoint
+from PySide6.QtCore import QPoint, QSettings
 from PySide6.QtGui import QColor
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QHBoxLayout, QWidget
 
 from desktop_control import ToolProfile
 from gaze_overlay import DesktopControlBridge, paint_annotation, screenshot_image
 from task_layers import LayerTasks, canvas
+from task_panel import TaskPanel
 
 
 class LayerTests(unittest.TestCase):
@@ -88,6 +89,38 @@ class LayerTests(unittest.TestCase):
         self.assertTrue(send("task_start", dict(spec=dict(kind="clock")), token)["cancelled"])
         bridge.set_enabled(False)
         self.assertTrue(send("task_list", {})["cancelled"])
+
+    def test_native_panel_edits_and_only_opted_in_tasks_reload_on_matching_layout(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        path = str(root / "settings.ini")
+        self.desktop.control_bridge.cancelled = Event()
+        self.manager.open_store(QSettings(path, QSettings.Format.IniFormat), ["display"])
+        timer = self.manager.start(dict(kind="countdown", duration_ms=5000))
+        self.manager.start(dict(kind="clock"))
+        header = QWidget()
+        QHBoxLayout(header).addStretch()
+        panel = TaskPanel(self.manager, header)
+        panel.setParent(header)
+        panel.toggle.click()
+        self.assertEqual(panel.rows.count(), 2)
+        self.now = 2
+        panel.visibility.click()
+        panel.pause.click()
+        panel.restore.click()
+        self.manager.settings.sync()
+        self.manager.close()
+        self.now = 200
+        self.desktop.overlay.task_layers.clear()
+        new = LayerTasks(self.desktop, paint_annotation, clock=lambda: self.now)
+        new.open_store(QSettings(path, QSettings.Format.IniFormat), ["display"])
+        saved, = new.execute("task_list", {})["tasks"]
+        self.assertEqual((saved["id"], saved["remaining_ms"], saved["visible"], saved["status"]),
+                         (timer.id, 3000, False, "paused"))
+        changed = LayerTasks(self.desktop, paint_annotation)
+        changed.open_store(QSettings(path, QSettings.Format.IniFormat), ["other"])
+        self.assertFalse(changed.tasks)
+        self.assertTrue(changed.restore_errors)
+        header.close()
 
     def test_clock_trail_and_progress_share_desktop_without_losing_history(self):
         self.desktop.control_bridge = SimpleNamespace(stopped=False, generation="current", cancelled=Event())

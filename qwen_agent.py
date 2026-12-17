@@ -456,11 +456,11 @@ def task_tools(profile):
                         "tight left-to-right fill crop, supply fill color or start partially filled, stall_ms default 30000.")
     fields["kind"] = {"type": "string", "enum": kinds}
     spec = {"type": "object", "properties": fields, "required": ["kind"], "additionalProperties": False}
-    change = {"type": "object", "properties": {**placement, "action": {"type": "string", "enum": [
+    change = {"type": "object", "properties": {**placement, "restore": {"type": "boolean"}, "action": {"type": "string", "enum": [
         "move", "hide", "show", "pause", "resume", "remove"]}}, "additionalProperties": False}
     return [tool("task_start", description, {"spec": spec, "key": label}, ["spec"]),
             tool("task_list", "List managed tasks, revisions, permissions, status, events and available pictures."),
-            tool("task_update", "Apply one action at the current revision; move takes placement fields.",
+            tool("task_update", "Apply one action at the current revision; move takes placement fields. Set restore separately.",
                  {"id": label, "revision": {"type": "integer", "minimum": 1}, "change": change},
                  ["id", "revision", "change"])]
 

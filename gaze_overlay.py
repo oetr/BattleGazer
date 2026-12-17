@@ -1656,6 +1656,10 @@ class OverlayApplication:
         self.snapshot_timer.start(30)
         self.tasks = LayerTasks(self, paint_annotation)
         self.control_bridge.tasks = self.tasks
+        if profile is not ToolProfile.CHAT:
+            layout = [[s.name(), s.serialNumber(), *s.geometry().getRect()] for s in qt_screens]
+            self.tasks.open_store(self.conversation_settings, layout)
+            self.conversation_window.install_tasks(self.tasks)
         self.task_timer = QTimer()
         self.task_timer.timeout.connect(self._task_frame)
         self.task_timer.start(34)
@@ -2399,6 +2403,7 @@ class OverlayApplication:
         self.timer.stop()
         self.snapshot_timer.stop()
         self.task_timer.stop()
+        self.tasks.close()
         self.control_bridge.set_enabled(False)
         self.mouse_output.close()
         self.bridge.stop()

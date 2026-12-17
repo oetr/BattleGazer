@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass, field, replace
 import json
+import math
 import time
 import uuid
 
@@ -95,6 +96,8 @@ def validate_command(name, args, profile):
         integer(args["revision"], "revision", 1, 2**53)
         change = args["change"]
         if isinstance(change, dict):
+            if set(change) == {"restore"} and type(change["restore"]) is bool:
+                return
             if len(change) == 1 and change.get("action") in ("hide", "show", "pause", "resume", "remove"):
                 return
             if (change.get("action", "move") == "move" and set(change) & PLACEMENT
@@ -239,7 +242,9 @@ class TaskManager:
             return None
         now = self.clock()
         task = replace(old, revision=revision + 1, updated=self.wall(), next_tick=0)
-        if action == "move" and old.kind in VISUAL and set(change) & PLACEMENT and not set(change) - PLACEMENT - {"action"}:
+        if set(change) == {"restore"} and type(change["restore"]) is bool:
+            task.spec = {**old.spec, **change}
+        elif action == "move" and old.kind in VISUAL and set(change) & PLACEMENT and not set(change) - PLACEMENT - {"action"}:
             task.spec = {**old.spec, **{k: change[k] for k in PLACEMENT if k in change}}
             self.prepare(task)
         elif len(change) == 1 and action in ("hide", "show") and not old.detector:
@@ -272,6 +277,38 @@ class TaskManager:
         for task in list(self.tasks.values()):
             if task.status == "running":
                 self.update(task.id, task.revision, {"action": "suspend"})
+
+    def snapshot(self):
+        # Live countdowns resume from elapsed time, excluding time while the app was closed.
+        now = self.clock()
+        return [dict(id=t.id, spec=t.spec, key=t.key, revision=t.revision, status=t.status,
+                     elapsed=t.seconds(now), visible=t.visible, sequence=t.sequence, state=t.state)
+                for t in self.tasks.values() if t.spec.get("restore")]
+
+    def restore(self, record):
+        spec = record["spec"]
+        if not isinstance(spec, dict) or spec.get("restore") is not True or len(self.tasks) >= MAX_TASKS:
+            raise ValueError("Invalid restore request")
+        identifier = uuid.UUID(record["id"]).hex
+        key = record["key"]
+        if key is not None:
+            label(key, "key")
+        if identifier in self.tasks or key in self.keys:
+            raise ValueError("Duplicate restored task")
+        integer(record["revision"], "revision", 1, 2**53 - 1)
+        integer(record["sequence"], "sequence", 0, 2**53 - 1)
+        elapsed = record["elapsed"]
+        if not math.isfinite(elapsed) or elapsed < 0 or type(record["visible"]) is not bool:
+            raise ValueError("Invalid elapsed time or visibility")
+        status = record["status"]
+        if status not in ("running", "paused", "finished"):
+            status = "suspended"
+        task = Task(identifier, spec, key, self.clock(), self.wall(), revision=record["revision"] + 1,
+                    status=status, elapsed=elapsed, visible=record["visible"], sequence=record["sequence"])
+        self.prepare(task)
+        if key is not None:
+            self.keys[key] = (identifier, spec)
+        self.changed(None, task)
 
     def emit(self, task, event, **measurements):
         task.updated = self.wall()

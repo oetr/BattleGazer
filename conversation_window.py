@@ -537,6 +537,12 @@ def create_conversation_window(history: ConversationHistory, settings: object,
             self.view.focusProxy().installEventFilter(page)
             self.view.focusProxy().installEventFilter(self)
 
+        def install_tasks(self, tasks):
+            from task_panel import TaskPanel
+            header = self.agent_toggle_button.parentWidget()
+            self.task_panel = TaskPanel(tasks, header)
+            self.centralWidget().layout().insertWidget(1, self.task_panel)
+
         def _show_link_preview(self, destination: str) -> None:
             url = QUrl(destination)
             display = (
@@ -598,8 +604,8 @@ def create_conversation_window(history: ConversationHistory, settings: object,
             self.agent_toggle_button.setText("■ Stop" if enabled else "▶ Start")
             self.agent_toggle_button.setAccessibleName("Stop" if enabled else "Start")
             self.agent_toggle_button.setToolTip(
-                "Stop all tools and model work until Start is pressed" if enabled
-                else "Resume tools and model work"
+                "Stop model work and suspend background tasks" if enabled
+                else "Resume the agent; suspended tasks stay suspended"
             )
             self.message_input.setEnabled(enabled)
             self.send_button.setEnabled(enabled)

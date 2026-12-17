@@ -2,6 +2,7 @@
 
 from collections import deque
 from datetime import datetime
+import json
 import math
 from pathlib import Path
 import re
@@ -75,6 +76,41 @@ class LayerTasks(TaskManager):
         self.positions = deque(maxlen=150)
         self.pointer = QPoint()
         self.captures = None
+        self.settings = None
+        self.restore_errors = []
+
+    def open_store(self, settings, layout):
+        self.layout = layout
+        self.store_key = f"tasks/{self.profile.value}"
+        try:
+            saved = settings.value(self.store_key)
+            if saved:
+                data = json.loads(saved)
+                if data["version"] != 1 or data["layout"] != layout:
+                    raise ValueError("Saved tasks skipped: layout or version changed")
+                for record in data["tasks"]:
+                    try:
+                        self.restore(record)
+                    except Exception as exc:
+                        self.restore_errors.append(str(exc)[:160])
+        except Exception as exc:
+            self.restore_errors.append(str(exc)[:160])
+        self.settings = settings
+        self.next_save = self.clock() + 10
+
+    def save(self, *, changed=False):
+        if self.settings is None:
+            return
+        items = self.snapshot()
+        if items or changed:
+            data = dict(version=1, layout=self.layout, tasks=items)
+            self.settings.setValue(self.store_key, json.dumps(data, allow_nan=False))
+        self.next_save = self.clock() + 10
+
+    def close(self):
+        self.save()
+        # Shutdown also uses the Stop path; don't overwrite the user's running/paused choices.
+        self.settings = None
 
     def drawing(self, task, elements):
         screen = self.screens[task.spec.get("monitor", 0)]
@@ -87,6 +123,7 @@ class LayerTasks(TaskManager):
     def execute(self, name, args):
         result = super().execute(name, args)
         if name == "task_list":
+            result["restore_errors"] = self.restore_errors
             result["pictures"] = sorted(p.name for p in PICTURES.glob("*.png")
                                         if not p.is_symlink() and p.is_file())[:100]
         return result
@@ -191,6 +228,8 @@ class LayerTasks(TaskManager):
         else:
             self.layers.pop(old.id, None)
             self.desktop.overlay.update()
+        if any(t and t.spec.get("restore") for t in (old, new)):
+            self.save(changed=True)
 
     def frame(self, point):
         if self.captures is not None:
@@ -206,6 +245,8 @@ class LayerTasks(TaskManager):
         self.captures = {}
         try:
             self.advance()
+            if self.settings is not None and self.clock() >= self.next_save:
+                self.save()
         finally:
             self.captures = None
 
