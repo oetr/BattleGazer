@@ -2,6 +2,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
+from threading import Event
+import numpy as np
 from unittest.mock import Mock, patch
 
 from PySide6.QtCore import QPoint
@@ -62,3 +64,43 @@ class LayerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.manager.start(dict(kind="picture", image="../secret.png"))
         self.assertEqual(list(self.manager.layers), [clock.id])
+
+    def test_clock_trail_and_progress_share_desktop_without_losing_history(self):
+        self.desktop.control_bridge = SimpleNamespace(stopped=False, generation="current", cancelled=Event())
+        self.desktop.application = Mock()
+        self.desktop.application.screens.return_value = [Mock(geometry=lambda: self.manager.screens[0])]
+        bar = np.zeros((4, 100, 4), dtype=np.uint8)
+        bar[:, :72, 0] = 255
+
+        def capture(monitor, *, request, raw, background):
+            self.assertTrue(raw and background)
+            self.assertEqual(request, dict(generation="current", x=8, y=12, width=100, height=4))
+            return dict(monitor=monitor, region=request, width=100, height=4, pixel_format="RGBA",
+                        pixels=bar.tobytes(), captured_at=self.now)
+
+        self.desktop.capture_monitor = Mock(side_effect=capture)
+        clock = self.manager.start(dict(kind="stopwatch"))
+        trail = self.manager.start(dict(kind="pointer_trail"))
+        crop = dict(monitor=0, region=[8, 12, 100, 4])
+        watcher = self.manager.start(dict(kind="progress_watcher", delivery="immediate", **crop))
+        self.manager.start(dict(kind="region_watcher", **crop))
+        self.manager.frame(QPoint())
+        self.assertEqual(self.desktop.capture_monitor.call_count, 1)
+        self.manager.update(trail.id, 1, {"action": "remove"})
+        for self.now in (12, 30, 31):
+            self.manager.frame(QPoint())
+        self.assertEqual(clock.state["text"], "00:00:31")
+        event, = self.manager.events.take(31)["events"]
+        self.assertEqual((event["task"], event["event"], event["last_fill"], event["count"]),
+                         (watcher.id, "stalled", .72, 1))
+        bar[:, 72:75, 0] = 255
+        self.now = 32
+        self.manager.frame(QPoint())
+        self.now = 62
+        self.manager.frame(QPoint())
+        self.assertEqual(self.manager.events.take(62)["events"][0]["last_fill"], .75)
+        bar[:] = 0
+        for self.now in (63, 95):
+            self.manager.frame(QPoint())
+        event, = self.manager.events.take(95)["events"]
+        self.assertEqual((event["event"], event["count"]), ("lost_tracking", 1))

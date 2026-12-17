@@ -24,6 +24,7 @@ DEFAULT_TIMEOUT_MS = 5000
 DEFAULT_TOLERANCE = 32
 DEFAULT_MIN_PERCENT = 10
 DEFAULT_MIN_PIXELS = 1
+WATCHERS = ("region_watcher", "color_watcher", "progress_watcher")
 COLORS = {"red": "ff0000", "green": "00ff00", "blue": "0000ff", "yellow": "ffff00",
           "cyan": "00ffff", "magenta": "ff00ff", "black": "000000", "white": "ffffff"}
 
@@ -196,6 +197,99 @@ class RegionWatch:
                            "to_mean": _mean_color(current, mask)})
         self.previous = current
         return self.report
+
+
+def validate_watcher(spec):
+    kind = spec["kind"]
+    fields = {"monitor", "region", "fps"}
+    crop = {k: spec.get(k) for k in ("monitor", "region")}
+    if kind != "region_watcher":
+        fields.update(("color", "tolerance"))
+        if kind == "color_watcher" or "color" in spec:
+            crop["color"] = spec.get("color")
+        _integer("tolerance", spec.get("tolerance", DEFAULT_TOLERANCE), 0, 255)
+    _, (_, _, width, height) = validate_screen("inspect_region", crop)
+    if width * height > 524288:
+        raise ValueError("Background crops are limited to 524288 pixels")
+    _integer("fps", spec.get("fps", 2), 1, 5)
+    if kind == "region_watcher":
+        fields.add("min_pixels")
+        _integer("min_pixels", spec.get("min_pixels", 1), 1, width * height)
+    elif kind == "color_watcher":
+        fields.add("min_percent")
+        _integer("min_percent", spec.get("min_percent", DEFAULT_MIN_PERCENT), 1, 100)
+    elif kind == "progress_watcher":
+        fields.add("stall_ms")
+        _integer("stall_ms", spec.get("stall_ms", 30000), 1000, 86400000)
+    return fields
+
+
+class TaskDetector:
+    """One observation per sample, emitting only transitions, never requesting input."""
+
+    def __init__(self, spec):
+        self.spec = spec
+        self.rule = dict(color=spec.get("color"), tolerance=spec.get("tolerance", DEFAULT_TOLERANCE))
+        self.watch = RegionWatch({"min_pixels": 1, **spec})
+        self.matched = False
+        self.progress = 0
+        self.advanced_at = None
+        self.stalled = False
+        self.lost = False
+        self.measurements = {}
+
+    def sample(self, elapsed, frame):
+        kind = self.spec["kind"]
+        if kind == "region_watcher":
+            before = self.watch.report.get("change_count", 0)
+            report = self.watch.sample(round(elapsed * 1000), frame)
+            if report["change_count"] > before:
+                self.measurements = report["changes"][-1]
+                return "changed"
+            return None
+        if self.rule["color"] is None:
+            # Auto-calibration needs a tightly cropped, partially filled, left-to-right bar.
+            self.rule["color"] = _mean_color(frame[:, :1])
+            if cv2.countNonZero(_mask(frame[:, -1:], self.rule)) >= frame.shape[0] / 2:
+                self.rule["color"] = None
+                return self.tracking_lost()
+        mask = _mask(frame, self.rule)
+        if kind == "color_watcher":
+            percent = 100 * cv2.countNonZero(mask) / mask.size
+            self.measurements = dict(coverage_pct=round(percent, 3))
+            matched = percent >= self.spec.get("min_percent", DEFAULT_MIN_PERCENT)
+            if matched != self.matched:
+                self.matched = matched
+                return "matched" if matched else "unmatched"
+            return None
+
+        # Ignore flashing text and detached blobs beyond the leading filled segment.
+        filled = np.count_nonzero(mask, axis=0) >= mask.shape[0] / 2
+        gaps = np.flatnonzero(~filled)
+        width = int(gaps[0]) if gaps.size else len(filled)
+        if not width:
+            return self.tracking_lost()
+        if self.lost:
+            self.lost = False
+            self.advanced_at = elapsed
+        advanced = width > self.progress
+        if advanced:
+            self.progress, self.advanced_at, self.stalled = width, elapsed, False
+        unchanged = round((elapsed - self.advanced_at) * 1000)
+        self.measurements = dict(last_fill=round(width / len(filled), 5), unchanged_ms=unchanged)
+        if self.progress == len(filled):
+            return "completed" if advanced else None
+        if not self.stalled and unchanged >= self.spec.get("stall_ms", 30000):
+            self.stalled = True
+            return "stalled"
+        return None
+
+    def tracking_lost(self):
+        self.measurements = {"tracking": False}
+        if not self.lost:
+            self.lost = True
+            return "lost_tracking"
+        return None
 
 
 @dataclass(frozen=True)

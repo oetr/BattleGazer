@@ -6,6 +6,7 @@ import math
 from pathlib import Path
 import re
 
+import numpy as np
 from PySide6.QtCore import QPoint, QRect, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QImage, QImageReader, QPainter
 
@@ -73,6 +74,7 @@ class LayerTasks(TaskManager):
         self.origin = QPoint(*desktop.geometry[:2])
         self.positions = deque(maxlen=150)
         self.pointer = QPoint()
+        self.captures = None
 
     def drawing(self, task, elements):
         screen = self.screens[task.spec.get("monitor", 0)]
@@ -87,6 +89,15 @@ class LayerTasks(TaskManager):
         spec = task.spec
         if spec.get("monitor", 0) >= len(self.screens):
             raise ValueError("Unknown monitor")
+        if "region" in spec:
+            x, y, w, h = spec["region"]
+            monitor = self.screens[spec["monitor"]]
+            if x + w > monitor.width() or y + h > monitor.height():
+                raise ValueError("Task crop is outside its monitor")
+            rates = [t.spec for t in self.tasks.values() if "region" in t.spec and t.id != task.id] + [spec]
+            if (sum(s.get("fps", 2) for s in rates) > 20 or
+                    sum(s["region"][2] * s["region"][3] * s.get("fps", 2) for s in rates) > 4000000):
+                raise ValueError("Background sampling budget exhausted")
         if not QColor(spec.get("color", "white")).isValid():
             raise ValueError("Invalid task color")
         if task.kind == "picture":
@@ -175,6 +186,8 @@ class LayerTasks(TaskManager):
             self.desktop.overlay.update()
 
     def frame(self, point):
+        if self.captures is not None:
+            return  # A clean capture can pump the Qt event loop.
         if not self.tasks:
             self.positions.clear()
             return
@@ -183,10 +196,47 @@ class LayerTasks(TaskManager):
             self.positions.append((self.clock(), point))
         else:
             self.positions.clear()
-        self.advance()
+        self.captures = {}
+        try:
+            self.advance()
+        finally:
+            self.captures = None
+
+    def sample(self, task):
+        desktop = self.desktop
+        monitor = task.spec["monitor"]
+        x, y, w, h = task.spec["region"]
+        key = monitor, x, y, w, h
+        bridge = desktop.control_bridge
+        stopped = bridge.cancelled
+        if stopped.is_set() or bridge.stopped:
+            return None
+        if key not in self.captures:
+            if desktop.application.screens()[monitor].geometry() != self.screens[monitor]:
+                raise RuntimeError("Task monitor layout changed")
+            request = dict(generation=bridge.generation, x=x, y=y, width=w, height=h)
+            result = desktop.capture_monitor(monitor, request=request, raw=True, background=True)
+            if (result["pixel_format"] != "RGBA" or (result["width"], result["height"]) != (w, h)
+                    or (result["monitor"], result["region"]["x"], result["region"]["y"]) != (monitor, x, y)):
+                raise ValueError("Unexpected task frame format or region")
+            self.captures[key] = result
+        if stopped.is_set() or self.tasks.get(task.id) is not task:
+            return None
+        return self.captures[key]
 
     def tick(self, task, now):
         super().tick(task, now)
+        if task.detector:
+            task.next_tick = now + 1 / task.spec.get("fps", 2)
+            result = self.sample(task)
+            if result is not None:
+                frame = np.frombuffer(result["pixels"], np.uint8).reshape(result["height"], result["width"], 4)
+                event = task.detector.sample(task.seconds(result["captured_at"]), frame)
+                task.updated = self.wall()
+                if event:
+                    self.emit(task, event, monitor=task.spec["monitor"], region=task.spec["region"],
+                              **task.detector.measurements)
+            return
         if task.kind == "pointer_trail" or task.spec.get("anchor") == "pointer":
             self.refresh(task)
         if task.kind in ("clock", "countdown", "stopwatch"):

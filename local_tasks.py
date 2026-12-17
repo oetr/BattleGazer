@@ -9,6 +9,7 @@ import time
 import uuid
 
 from desktop_control import ToolProfile
+from screen_tools import TaskDetector, WATCHERS, validate_watcher
 
 
 VISUAL = ("clock", "countdown", "stopwatch", "drawing", "picture")
@@ -34,9 +35,11 @@ def validate_spec(spec, profile):
     if not isinstance(spec, dict) or profile is ToolProfile.CHAT:
         raise ValueError("Tasks require an enabled profile and a spec object")
     kind = spec.get("kind")
-    if kind not in VISUAL and not (kind == "pointer_trail" and profile is ToolProfile.DESKTOP):
+    if kind not in VISUAL and not (kind in (*WATCHERS, "pointer_trail") and profile is ToolProfile.DESKTOP):
         raise ValueError("Unknown or disabled task kind")
     allowed = {"name", "kind", "delivery", "restore"}
+    if kind in WATCHERS:
+        allowed.update(validate_watcher(spec))
     label(spec.get("name", kind), "name")
     if type(spec.get("restore", False)) is not bool or spec.get("delivery", "local") not in DELIVERY:
         raise ValueError("Expected boolean restore and local, immediate or batched delivery")
@@ -94,6 +97,7 @@ class Task:
     state: dict = field(default_factory=dict)
     next_tick: float = 0
     asset: object = None
+    detector: TaskDetector | None = None
 
     @property
     def kind(self):
@@ -104,7 +108,7 @@ class Task:
 
     def describe(self, now):
         spec = self.spec
-        permissions = ["draw"]
+        permissions = ["crop"] if self.detector else ["draw"]
         if self.kind == "pointer_trail" or spec.get("anchor") == "pointer":
             permissions.append("pointer")
         delivery = spec.get("delivery", "local")
@@ -114,6 +118,8 @@ class Task:
                     status=self.status, visible=self.visible, permissions=permissions, last_update=self.updated,
                     delivery=delivery, last_event=self.last_event, error=self.error, restore=spec.get("restore", False))
         info.update({k: spec[k] for k in PLACEMENT if k in spec})
+        if self.detector:
+            info.update(region=spec["region"], measurements=self.detector.measurements)
         if self.kind == "countdown":
             info["remaining_ms"] = max(0, spec["duration_ms"] - int(self.seconds(now) * 1000))
         if self.kind == "stopwatch":
@@ -167,6 +173,8 @@ class TaskManager:
 
     def prepare(self, task):
         validate_spec(task.spec, self.profile)
+        if task.kind in WATCHERS and task.detector is None:
+            task.detector = TaskDetector(task.spec)
 
     def changed(self, old, new):
         if old is not None:
@@ -210,7 +218,7 @@ class TaskManager:
         if action == "move" and old.kind in VISUAL and set(change) & PLACEMENT and not set(change) - PLACEMENT - {"action"}:
             task.spec = {**old.spec, **{k: change[k] for k in PLACEMENT if k in change}}
             self.prepare(task)
-        elif len(change) == 1 and action in ("hide", "show"):
+        elif len(change) == 1 and action in ("hide", "show") and not old.detector:
             task.visible = action == "show"
         elif len(change) == 1 and action in ("pause", "suspend") and old.status == "running":
             task.elapsed = old.seconds(now)
@@ -264,6 +272,8 @@ class TaskManager:
                 try:
                     self.tick(task, now)
                 except Exception as exc:
+                    if self.tasks.get(task.id) is not task:
+                        continue
                     task.elapsed = task.seconds(now)
                     task.status, task.error = "failed", str(exc)[:256]
                     self.emit(task, "failed")

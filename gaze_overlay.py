@@ -44,7 +44,7 @@ import numpy as np
 from gaze_filter import OneEuroGazeFilter
 import torch
 from torch import nn
-from PySide6.QtCore import Qt, QThread, QTimer, Signal, QObject, Slot, QBuffer, QIODevice, QPoint
+from PySide6.QtCore import Qt, QThread, QTimer, Signal, QObject, Slot, QBuffer, QIODevice, QPoint, QRect
 from PySide6.QtGui import QColor, QCursor, QImage, QPainter, QPen, QPixmap, QRegion
 from PySide6.QtWidgets import QApplication, QWidget
 
@@ -1645,7 +1645,7 @@ class OverlayApplication:
         self.snapshot_timer.start(30)
         self.tasks = LayerTasks(self, paint_annotation)
         self.task_timer = QTimer()
-        self.task_timer.timeout.connect(lambda: self.tasks.frame(QCursor.pos()))
+        self.task_timer.timeout.connect(self._task_frame)
         self.task_timer.start(34)
         self.overlay.show()
         self.overlay.raise_()
@@ -1737,6 +1737,10 @@ class OverlayApplication:
             self.voice.microphone_error(error)
         self.conversation_window.set_microphone_state(self.current_microphone_state())
         print(f"Microphone capture error: {error}", file=sys.stderr, flush=True)
+
+    def _task_frame(self):
+        if self.tasks.tasks and not getattr(self, "capturing_clean", False):
+            self.tasks.frame(QCursor.pos())
 
     def _voice_desktop_snapshot(self) -> dict[str, object]:
         return dict(self._voice_snapshot)
@@ -2180,6 +2184,8 @@ class OverlayApplication:
 
     def _capture_clean_region(self, left: int, top: int, width: int, height: int, *,
                               reaction_expired: Callable[[], bool] | None = None) -> tuple[QPixmap, float]:
+        nested = getattr(self, "capturing_clean", False)
+        self.capturing_clean = True
         self.overlay.hide()
         try:
             self.application.processEvents()
@@ -2193,12 +2199,14 @@ class OverlayApplication:
             image = self._capture_region(left, top, width, height)
             return image, time.monotonic()
         finally:
-            self.overlay.show()
-            self.overlay.raise_()
-            self.application.processEvents()
+            if not nested:
+                self.overlay.show()
+                self.overlay.raise_()
+                self.application.processEvents()
+            self.capturing_clean = nested
 
     def _capture_screenshot(self, rect: tuple[int, int, int, int], mode: str,
-                            request: dict[str, object], *, raw: bool = False) -> dict[str, object]:
+                            request: dict[str, object], *, raw: bool = False, background=False) -> dict[str, object]:
         # AgentControl tags its requests with a generation; manual CLI captures are untagged.
         # Snapshot the toggle before clean capture pumps the Qt event loop.
         clown_vision = "generation" in request and self.conversation_window.clown_vision_enabled()
@@ -2206,15 +2214,17 @@ class OverlayApplication:
             raise ValueError("Raw captures are limited to 4096*2160 pixels; request a smaller crop")
         layers = getattr(self, "tasks", None)
         layers = layers.layers if layers is not None else None
+        covered = layers and any(QRect(point, image.size()).intersects(QRect(*overlay_local_rect(rect, self.geometry)))
+                                 for parts in layers.values() for image, point, _ in parts)
         if mode == "overlays":
             image = None
             captured_at = time.monotonic()
-        elif (raw and not layers and not self.overlay.has_annotations and self.overlay.temporary_canvas is None
+        elif (raw and not covered and not self.overlay.has_annotations and self.overlay.temporary_canvas is None
               and self.overlay.gaze_point is None and self.overlay.flash_rect is None):
             image = self._capture_region(*rect)
             captured_at = time.monotonic()
         else:
-            expired = self.key_hold.reaction_expired if raw else None
+            expired = self.key_hold.reaction_expired if raw and not background else None
             image, captured_at = self._capture_clean_region(*rect, reaction_expired=expired)
         if mode != "desktop":
             image = screenshot_image(mode, image, self.overlay.annotation_canvas, rect, self.geometry,
@@ -2266,7 +2276,7 @@ class OverlayApplication:
         return result
 
     def capture_monitor(self, monitor: object, mode: str = "desktop",
-                        request: dict[str, object] | None = None, *, raw: bool = False) -> dict[str, object]:
+                        request: dict[str, object] | None = None, *, raw: bool = False, background=False) -> dict[str, object]:
         if mode not in SCREENSHOT_MODES:
             raise ValueError(f"mode must be one of: {', '.join(SCREENSHOT_MODES)}")
         if isinstance(monitor, bool) or not isinstance(monitor, int) or not 0 <= monitor < len(self.screen_geometries):
@@ -2299,7 +2309,7 @@ class OverlayApplication:
             local_x = local_y = 0
             width, height = geometry.width(), geometry.height()
         bounds = (left + local_x, top + local_y, width, height)
-        result = self._capture_screenshot(bounds, mode, args, raw=raw)
+        result = self._capture_screenshot(bounds, mode, args, raw=raw, background=background)
         result["gaze"] = gaze_position
         pointer = global_to_monitor_local(self.screen_geometries, mouse_position.x(), mouse_position.y())
         result["pointer"] = pointer
