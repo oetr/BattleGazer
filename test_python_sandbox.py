@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from python_sandbox import MAX_OUTPUT, SandboxJob
+from task_callbacks import TaskCallback
 
 
 class SandboxTests(unittest.TestCase):
@@ -19,6 +20,23 @@ class SandboxTests(unittest.TestCase):
 
 @unittest.skipUnless(Path("/usr/bin/bwrap").exists(), "needs Bubblewrap")
 class RuntimeTests(unittest.TestCase):
+    def test_callback_only_receives_its_frame_and_explicit_state(self):
+        frame = dict(pixel_format="RGBA", width=2, height=1, pixels=b"\x05" * 8, unrelated="private")
+        result = TaskCallback("""
+def on_frame(ctx):
+    assert set(ctx) == {'state', 'frame'} and ctx['frame'].shape == (1, 2, 4)
+    return {'state': {'count': ctx['state']['count'] + int(ctx['frame'][0,0,0])}}
+""", "on_frame", {"state": {"count": 2}}, frame).invoke()
+        self.assertEqual(result, {"state": {"count": 7}})
+
+    def test_callback_rejects_desktop_rpc_oversize_state_and_result_before_error(self):
+        for code, error in (("import bg; bg.call('desktop_state')", "Unexpected task RPC"),
+                            ("def on_tick(ctx): return {'state': {'x': 'y'*4100}}", "JSON state"),
+                            ("import bg; bg.call('task_result', value={}); raise SystemExit(1)", "exited"),
+                            ("while True: pass", "timed out|exited")):
+            with self.subTest(error=error), self.assertRaisesRegex(RuntimeError, error):
+                TaskCallback(code, "on_tick", {"state": {}}).invoke()
+
     def test_preloaded_bg_and_both_imports_share_the_desktop_api(self):
         result = SandboxJob("""
 preloaded = bg
