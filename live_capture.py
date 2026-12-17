@@ -9,7 +9,8 @@ from PySide6.QtCore import QRect, Qt
 from PySide6.QtGui import QImage, QPainter, QRegion
 
 
-from live_spec import check_size
+from live_spec import check_size, MAX_PIXELS
+from live_shm import SharedPixels
 
 
 def _connect(name=None):
@@ -94,10 +95,19 @@ class XCapture:
         self.wallpaper = d.intern_atom("_XROOTPMAP_ID")
         self.shape = d.has_extension("SHAPE")
         self.root.change_attributes(event_mask=X.SubstructureNotifyMask)
+        self.shm = None
+        if d.query_extension('MIT-SHM').present:
+            try:
+                self.shm = SharedPixels(name)
+            except (OSError, AttributeError):
+                pass
+        self.read_budget = None
 
     def close(self):
         # Disconnect also releases automatic redirections and named pixmaps.
         self.display.close()
+        if getattr(self, 'shm', None) is not None:
+            self.shm.close()
 
     def _release(self, xid):
         from Xlib import error
@@ -143,12 +153,30 @@ class XCapture:
 
         x, y, w, h = rect.getRect()
         check_size(w, h)
-        reply = pixmap.get_image(x, y, w, h, X.ZPixmap, 0xffffffff)
-        if reply.depth not in (24, 32) or reply.depth not in self.depths or len(reply.data) != 4*w*h:
+        if self.read_budget is not None:
+            self.read_budget -= w*h
+            if self.read_budget < 0:
+                raise ValueError('Live source read budget exceeded')
+        if self.shm is not None:
+            try:
+                depth, data = self.shm.read(pixmap.id, x, y, w, h)
+            except OSError:
+                self.shm.close()
+                self.shm = None
+        if self.shm is None:
+            # Avoid python-xlib repeatedly growing one very large reply.
+            rows = max(1, 1024**2 // w)
+            parts = []
+            for i in range(0, h, rows):
+                reply = pixmap.get_image(x, y+i, w, min(rows, h-i), X.ZPixmap, 0xffffffff)
+                depth = reply.depth
+                parts.append(reply.data)
+            data = b''.join(parts)
+        if depth not in (24, 32) or depth not in self.depths or len(data) != 4*w*h:
             raise RuntimeError("Unsupported X11 live image layout")
-        fmt = QImage.Format.Format_RGB32 if reply.depth == 24 else QImage.Format.Format_ARGB32_Premultiplied
-        image = QImage(reply.data, w, h, 4*w, fmt).copy()
-        if reply.depth == 24:
+        fmt = QImage.Format.Format_RGB32 if depth == 24 else QImage.Format.Format_ARGB32_Premultiplied
+        image = QImage(data, w, h, 4*w, fmt).copy()
+        if depth == 24:
             np.frombuffer(image.bits(), np.uint8)[3::4] = 255
         return image
 
@@ -231,6 +259,7 @@ class XCapture:
         from Xlib import error
 
         result = {}
+        self.read_budget = 4 * MAX_PIXELS
         for key, rect in requests.items():
             for attempt in range(2):
                 try:

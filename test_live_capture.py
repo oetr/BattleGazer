@@ -51,6 +51,19 @@ class CaptureTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.capture.window(self.app.id, self.pid)
 
+    def test_frames_outlive_shared_buffer_reuse_growth_and_fallback(self):
+        shared = self.capture.shm
+        first = self.capture.desktop(QRect(20, 10, 4, 4), set())
+        second = self.capture.desktop(QRect(20, 10, 40, 20), {self.cover.id})
+        self.assertIs(self.capture.shm, shared)
+        if self.capture.shm is not None:
+            self.capture.shm.close()
+            self.capture.shm = None
+        fallback = self.capture.desktop(QRect(20, 10, 40, 20), set())
+        self.assertEqual(first.pixelColor(1, 1), QColor('blue'))
+        self.assertEqual(second.pixelColor(1, 1), QColor('red'))
+        self.assertEqual(fallback.pixelColor(1, 1), QColor('blue'))
+
     def test_clean_crop_excludes_only_the_output_without_unmapping(self):
         crop = QRect(10, 6, 40, 30)
         image = self.capture.desktop(crop, set())
