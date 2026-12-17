@@ -32,8 +32,8 @@ from pathlib import Path
 import tempfile
 from typing import Sequence
 
-from desktop_control import (CANVAS_Z, CAPTURE_TOOLS, JOB_TOOLS, TASK_TOOLS, DesktopJob, ToolProfile, key_identity,
-                             overlay_element_with_defaults, validate_z_index)
+from desktop_control import (CANVAS_Z, CAPTURE_TOOLS, JOB_TOOLS, LAYER_PRESETS, TASK_TOOLS, DesktopJob,
+                             ToolProfile, capture_options, key_identity, overlay_element_with_defaults, validate_z_index)
 from mouse_buttons import MouseHolds, button_number, check_released
 from python_sandbox import DEFAULT_SECONDS, MAX_PYTHON_KEYS, SandboxJob
 from screen_tools import ScreenJob
@@ -56,7 +56,6 @@ EYE_CROP_HEIGHT = 24
 GAZE_FEATURE_COUNT = 22
 SCREENSHOT_WIDTH = 480
 SCREENSHOT_HEIGHT = 320
-SCREENSHOT_MODES = ("desktop", "overlays", "combined")
 
 # Neutral lightness runs from grape through bubblegum to banana. Each RGB
 # primary instead contributes cyan, orange or lime as the color gets stronger.
@@ -269,19 +268,17 @@ def paint_annotation(canvas: QImage, desktop_bounds: Sequence[int], request: obj
         painter.end()
 
 
-def screenshot_image(mode: str, desktop_image: object, annotation_canvas: QImage | None,
+def screenshot_image(selected: frozenset[str], desktop_image: object, annotation_canvas: QImage | None,
                      rect: Sequence[int], desktop_bounds: Sequence[int], temporary: QImage | None = None,
                      layers: dict | None = None, canvas_z: dict | None = None) -> object:
-    if mode not in SCREENSHOT_MODES:
-        raise ValueError(f"mode must be one of: {', '.join(SCREENSHOT_MODES)}")
-    if mode == "desktop":
+    if selected == LAYER_PRESETS["desktop"]:
         if desktop_image is None:
             raise ValueError("desktop image is required for this screenshot mode")
         return desktop_image
     if annotation_canvas is None:
         raise ValueError("annotation canvas is required for this screenshot mode")
     left, top, width, height = overlay_local_rect(rect, desktop_bounds)
-    if mode == "overlays":
+    if "desktop" not in selected:
         image = QImage(width, height, QImage.Format.Format_ARGB32_Premultiplied)
         image.fill(Qt.GlobalColor.transparent)
     else:
@@ -292,7 +289,7 @@ def screenshot_image(mode: str, desktop_image: object, annotation_canvas: QImage
             raise ValueError("Desktop and annotation crops must have matching dimensions")
     painter = QPainter(image)
     painter.translate(-left, -top)
-    paint_layers(painter, annotation_canvas, temporary, layers or {}, canvas_z or CANVAS_Z)
+    paint_layers(painter, annotation_canvas, temporary, layers or {}, canvas_z or CANVAS_Z, selected)
     painter.end()
     return image
 
@@ -335,11 +332,11 @@ class DesktopController:
                 return {"ok": True, **self.desktop.desktop_state()}
             if command in ("screenshot_gaze", "screenshot_pointer"):
                 return {"ok": True, **self.desktop.capture_crop(
-                    command.removeprefix("screenshot_"), request.get("mode", "desktop"), request, raw=sandbox
+                    command.removeprefix("screenshot_"), request, raw=sandbox
                 )}
             if command == "screenshot_monitor":
                 return {"ok": True, **self.desktop.capture_monitor(
-                    request.get("monitor"), request.get("mode", "desktop"), request, raw=sandbox
+                    request.get("monitor"), request, raw=sandbox
                 )}
             if command == "draw_overlay":
                 return {"ok": True, **self.desktop.draw_overlay(request, temporary=sandbox)}
@@ -2263,7 +2260,8 @@ class OverlayApplication:
 
     def _capture_clean_region(self, left: int, top: int, width: int, height: int, *,
                               reaction_expired: Callable[[], bool] | None = None,
-                              check_task: Callable[[], None] | None = None) -> tuple[QPixmap, float]:
+                              check_task: Callable[[], None] | None = None,
+                              compose: Callable | None = None) -> tuple[QImage | QPixmap, float]:
         nested = getattr(self, "capturing_clean", False)
         # A capture nested in the restoration pump sees an already visible overlay.
         restore = not nested or self.overlay.isVisible()
@@ -2282,7 +2280,9 @@ class OverlayApplication:
                 if reaction_expired():
                     raise InterruptedError("Screen reaction stopped")
             image = self._capture_region(left, top, width, height)
-            return image, time.monotonic()
+            captured_at = time.monotonic()
+            # The restoration pump can change or remove layers. Take their pixels now.
+            return (compose(image) if compose else image), captured_at
         finally:
             try:
                 if restore:
@@ -2292,32 +2292,42 @@ class OverlayApplication:
             finally:
                 self.capturing_clean = nested
 
-    def _capture_screenshot(self, rect: tuple[int, int, int, int], mode: str,
+    def _capture_screenshot(self, rect: tuple[int, int, int, int],
                             request: dict[str, object], *, raw: bool = False,
                             check_task: Callable[[], None] | None = None) -> dict[str, object]:
         # AgentControl tags its requests with a generation; manual CLI captures are untagged.
         # Snapshot the toggle before clean capture pumps the Qt event loop.
-        clown_vision = "generation" in request and self.conversation_window.clown_vision_enabled()
+        selected, color = capture_options(request, "inherit" if "generation" in request else "original")
+        clown_vision = color == "clown" or color == "inherit" and self.conversation_window.clown_vision_enabled()
         if raw and rect[2] * rect[3] > 4096 * 2160:
             raise ValueError("Raw captures are limited to 4096*2160 pixels; request a smaller crop")
-        layers = getattr(self, "tasks", None)
-        layers = layers.layers if layers is not None else None
-        covered = raw and self.overlay.overlays_cover(QRect(*overlay_local_rect(rect, self.geometry)))
-        if mode == "overlays":
-            image = None
-            captured_at = time.monotonic()
-        elif (raw and not covered and not self.overlay.has_annotations and self.overlay.temporary_canvas is None
-              and self.overlay.gaze_point is None and self.overlay.flash_rect is None):
+
+        def compose(background):
+            if selected == LAYER_PRESETS["desktop"]:
+                return background
+            tasks = getattr(self, "tasks", None)
+            for name in selected:
+                if name.startswith("task:"):
+                    task = tasks.tasks.get(name[5:]) if tasks else None
+                    if task is None or task.detector:
+                        raise ValueError(f"Unknown drawing layer: {name}")
+            return screenshot_image(selected, background, self.overlay.annotation_canvas, rect, self.geometry,
+                                    self.overlay.temporary_canvas, tasks.layers if tasks else None, self.overlay.canvas_z)
+
+        desktop = "desktop" in selected
+        mode = ("overlays" if not desktop else "desktop" if len(selected) == 1 else "combined")
+        if not desktop or (raw and not self.overlay.has_annotations and self.overlay.temporary_canvas is None
+                           and self.overlay.gaze_point is None and self.overlay.flash_rect is None
+                           and not self.overlay.overlays_cover(QRect(*overlay_local_rect(rect, self.geometry)))):
             if check_task is not None:
                 check_task()
-            image = self._capture_region(*rect)
+            image = self._capture_region(*rect) if desktop else None
             captured_at = time.monotonic()
+            image = compose(image)
         else:
             expired = self.key_hold.reaction_expired if raw and check_task is None else None
-            image, captured_at = self._capture_clean_region(*rect, reaction_expired=expired, check_task=check_task)
-        if mode != "desktop":
-            image = screenshot_image(mode, image, self.overlay.annotation_canvas, rect, self.geometry,
-                                     self.overlay.temporary_canvas, layers, self.overlay.canvas_z)
+            image, captured_at = self._capture_clean_region(*rect, reaction_expired=expired, check_task=check_task,
+                                                            compose=compose)
         if clown_vision:
             image = clown_vision_image(image)
         if raw:
@@ -2326,14 +2336,17 @@ class OverlayApplication:
             rgba = image.convertToFormat(QImage.Format.Format_RGBA8888)
             if rgba.isNull() or (rgba.width(), rgba.height()) != rect[2:]:
                 raise RuntimeError("Invalid raw frame dimensions")
-            return {"pixels": bytes(rgba.constBits()), "pixel_format": "RGBA", "captured_at": captured_at,
+            result = {"pixels": bytes(rgba.constBits()), "pixel_format": "RGBA", "captured_at": captured_at,
                     "width": rgba.width(), "height": rgba.height(), "mode": mode}
-        return self._encode_pixmap(image, rect, mode)
+        else:
+            result = self._encode_pixmap(image, rect, mode)
+        for field in ("layers", "color_mode"):
+            if field in request:
+                result[field] = request[field]
+        return result
 
-    def capture_crop(self, center_name: str, mode: str = "desktop",
-                     request: dict[str, object] | None = None, *, raw: bool = False) -> dict[str, object]:
-        if mode not in SCREENSHOT_MODES:
-            raise ValueError(f"mode must be one of: {', '.join(SCREENSHOT_MODES)}")
+    def capture_crop(self, center_name: str, request: dict[str, object] | None = None, *,
+                     raw: bool = False) -> dict[str, object]:
         gaze_position = None if self.filtered_point is None else global_to_monitor_local(
             self.screen_geometries, *self.filtered_point
         )
@@ -2356,7 +2369,7 @@ class OverlayApplication:
             raise RuntimeError("Screenshot center is not on a monitor")
         monitor, geometry = matching
         left, top, width, height = screenshot_crop(center, geometry)
-        result = self._capture_screenshot((left, top, width, height), mode, request or {}, raw=raw)
+        result = self._capture_screenshot((left, top, width, height), request or {}, raw=raw)
         result["gaze"] = gaze_position
         result["pointer"] = pointer_position
         result["monitor"] = monitor
@@ -2364,11 +2377,8 @@ class OverlayApplication:
                             "width": width, "height": height}
         return result
 
-    def capture_monitor(self, monitor: object, mode: str = "desktop",
-                        request: dict[str, object] | None = None, *, raw: bool = False,
+    def capture_monitor(self, monitor: object, request: dict[str, object] | None = None, *, raw: bool = False,
                         check_task: Callable[[], None] | None = None) -> dict[str, object]:
-        if mode not in SCREENSHOT_MODES:
-            raise ValueError(f"mode must be one of: {', '.join(SCREENSHOT_MODES)}")
         if isinstance(monitor, bool) or not isinstance(monitor, int) or not 0 <= monitor < len(self.screen_geometries):
             raise ValueError("monitor must be a valid zero-based index")
         screen = self.application.screens()[monitor]
@@ -2399,7 +2409,7 @@ class OverlayApplication:
             local_x = local_y = 0
             width, height = geometry.width(), geometry.height()
         bounds = (left + local_x, top + local_y, width, height)
-        result = self._capture_screenshot(bounds, mode, args, raw=raw, check_task=check_task)
+        result = self._capture_screenshot(bounds, args, raw=raw, check_task=check_task)
         result["gaze"] = gaze_position
         pointer = global_to_monitor_local(self.screen_geometries, mouse_position.x(), mouse_position.y())
         result["pointer"] = pointer

@@ -106,7 +106,7 @@ class PythonDesktopTests(unittest.TestCase):
         art = tasks.start(dict(kind="drawing", elements=[dict(line, color="red")]))
 
         def verify(color):
-            frame = desktop.capture_monitor(0, "overlays", dict(x=0, y=0, width=3, height=2), raw=True)
+            frame = desktop.capture_monitor(0, dict(mode="overlays", x=0, y=0, width=3, height=2), raw=True)
             self.assertEqual(frame["pixels"], bytes(QColor(color).getRgb()) * 6)
             self.assertEqual(overlay.grab().toImage().pixelColor(1, 1), QColor(color))
 
@@ -118,6 +118,44 @@ class PythonDesktopTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             desktop.draw_overlay(dict(monitor=0, elements=[], z_index=True))
         verify("red")
+
+    def test_selected_layers_keep_display_order_and_capture_time_pixels(self):
+        from gaze_overlay import paint_annotation
+        from task_layers import LayerTasks
+
+        desktop = self.frame_desktop()
+        desktop.overlay.task_layers = {}
+        tasks = desktop.tasks = LayerTasks(desktop, paint_annotation)
+        self.addCleanup(tasks.close)
+        line = dict(type="line", stroke_width=8, x1=0, y1=2, x2=20, y2=2)
+        desktop.draw_overlay(dict(monitor=0, elements=[dict(line, color="blue")]))
+        desktop.draw_overlay(dict(monitor=0, elements=[dict(line, color="yellow")]), temporary=True)
+        art = tasks.start(dict(kind="drawing", elements=[dict(line, color="lime")]))
+        tasks.start(dict(kind="drawing", elements=[dict(line, color="white")]))
+        one = f"task:{art.id}"
+
+        def pixel(layers, **options):
+            args = dict(x=0, y=0, width=1, height=1, layers=layers) | options
+            return desktop.capture_monitor(0, args, raw=True)["pixels"]
+
+        self.assertEqual(pixel([one, "annotations"]), bytes([0, 255, 0, 255]))
+        self.assertEqual(pixel(["tasks"]), bytes([255] * 4))
+        self.assertEqual(pixel(["temporary"]), bytes([255, 255, 0, 255]))
+        self.assertEqual(pixel([one], x=60), bytes(4))
+        desktop._capture_region.assert_not_called()
+        self.assertEqual(pixel(["desktop", "annotations"]), bytes([0, 0, 255, 255]))
+        desktop.overlay.hide.assert_called_once()
+        desktop.overlay.show.side_effect = lambda: tasks.update(art.id, 1, {"action": "hide"})
+        desktop.conversation_window.clown_vision_enabled.return_value = True
+        desktop.overlay.hide.side_effect = lambda: setattr(desktop.conversation_window.clown_vision_enabled,
+                                                            "return_value", False)
+        self.assertEqual(pixel(["desktop", one], color_mode="inherit"), bytes([255, 91, 0, 255]))
+        self.assertEqual(pixel([one]), bytes(4))
+        tasks.update(art.id, 2, {"action": "remove"})
+        for layers, options in (([one], {}), ([], {}), ([{}], {}), (["clown"], {}),
+                                (["desktop"], dict(mode="combined")), (["desktop"], dict(color_mode=True))):
+            with self.subTest(layers=layers, options=options), self.assertRaises(ValueError):
+                pixel(layers, **options)
 
     def test_cleared_annotations_are_excluded_even_before_repaint(self):
         desktop = self.frame_desktop()
@@ -561,10 +599,11 @@ bg.call('clear_overlays')
 bg.call('draw_overlay', monitor=0, elements=[dict(type='line', x1=5, x2=20, y1=10, y2=10, color='blue')])
 for mode in ('desktop','combined','overlays'):
     print(bg.call('screenshot_monitor', monitor=0, x=8, y=9, width=3, height=3, mode=mode)['image'][1,1].tolist())
+print(next(bg.frames(0, (8,9,3,3), layers=['temporary'], color_mode='original'))[1,1].tolist())
 """)
         result = self.result(run)
         self.assertTrue(result["ok"], result)
-        self.assertEqual(result["output"], "[0, 232, 255, 255]\n[105, 255, 0, 255]\n[105, 255, 0, 255]\n")
+        self.assertEqual(result["output"], "[0, 232, 255, 255]\n[105, 255, 0, 255]\n[105, 255, 0, 255]\n[0, 0, 255]\n")
         self.assertIsNone(desktop.overlay.temporary_canvas)
         run = self.script("""
 bg.call('screenshot_monitor', monitor=0, x=0, y=0, width=9, height=8)

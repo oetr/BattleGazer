@@ -25,14 +25,14 @@ from pathlib import Path
 from typing import Callable
 
 from agent_control import AgentControl, AgentStopped, ModelRequests
-from desktop_control import (INPUT_TOOLS, JOB_TOOLS, MAX_SCREENSHOT_CAPTURES, POINTER_TOOLS, SCREEN_TOOLS,
-                             ToolProfile, action_request, dispatch_action, input_delay, key_identity,
+from desktop_control import (CAPTURE_TOOLS, COLOR_MODES, INPUT_TOOLS, JOB_TOOLS, LAYER_PRESETS, MAX_SCREENSHOT_CAPTURES,
+                             POINTER_TOOLS, SCREEN_TOOLS, TASK_TOOLS, Z_MAX, Z_MIN, ToolProfile, action_request,
+                             capture_options, dispatch_action, input_delay, key_identity,
                              overlay_element_with_defaults, record_capture, send_command, socket_path)
 from python_sandbox import (DEFAULT_SECONDS, MAX_OUTPUT, MAX_PYTHON_KEYS, MAX_SECONDS, MAX_SOURCE,
                             OBSERVATION_TOOLS, validate_script)
 import screen_tools
 import local_tasks
-from desktop_control import TASK_TOOLS, Z_MAX, Z_MIN
 from conversation_window import ConversationHistory
 from voice_input import SpeechEvent
 
@@ -302,6 +302,14 @@ COLOR_FIELDS = {"color": {"type": "string"}, "tolerance": {"type": "integer", "m
 CONDITION_FIELDS = {"region": REGION_SCHEMA, **COLOR_FIELDS,
                     "min_percent": {"type": "integer", "minimum": 1, "maximum": 100,
                                     "default": screen_tools.DEFAULT_MIN_PERCENT}}
+CAPTURE_SCHEMA = {
+    "mode": {"type": "string", "enum": list(LAYER_PRESETS), "description": "Preset instead of layers. Default desktop."},
+    "layers": {"type": "array", "minItems": 1, "items": {"type": "string"},
+               "description": "Select desktop, annotations, temporary, tasks (all drawings by tasks), or task:<id>. "
+                              "Display order wins. Omit desktop for transparency. Hidden drawings contribute no pixels."},
+    "color_mode": {"type": "string", "enum": list(COLOR_MODES),
+                   "description": "After composition: inherit Clown Vision (default), original or clown."},
+}
 ACTION_TOOLS = [
     tool("thinking_about", "Tell the user briefly what you are doing or what you will do next; share progress, not private reasoning.", {
         "message": {"type": "string", "minLength": 1}}, ["message"]),
@@ -363,14 +371,14 @@ ACTION_TOOLS = [
     tool("type_text", "Type literal text into the focused application.", {
         "text": {"type": "string"}}, ["text"]),
     tool("screenshot_gaze", "Capture the gaze region; results include a capture_id, monitor-relative region, and image dimensions. Use click_in_screenshot for image positions without adding offsets. Monitor-relative positions use move_pointer or draw_overlay. Screenshots may become stale; inspect again if the interface has changed. desktop: screen only; combined: screen + drawings; overlays: drawing layer only.", {
-        "mode": {"type": "string", "enum": ["desktop", "overlays", "combined"]}}),
+        **CAPTURE_SCHEMA}),
     tool("screenshot_pointer", "Capture the pointer region; results include a capture_id, monitor-relative region, and image dimensions. Use click_in_screenshot for image positions without adding offsets. Monitor-relative positions use move_pointer or draw_overlay. Screenshots may become stale; inspect again if the interface has changed. desktop: screen only; combined: screen + drawings; overlays: drawing layer only.", {
-        "mode": {"type": "string", "enum": ["desktop", "overlays", "combined"]}}),
+        **CAPTURE_SCHEMA}),
     tool("screenshot_monitor", "Capture a whole monitor or a rectangle (supply x, y, width, height together); results include a capture_id, monitor-relative region, and image dimensions. Use click_in_screenshot for image positions without adding offsets. Monitor-relative positions use move_pointer or draw_overlay. Screenshots may become stale; inspect again if the interface has changed. desktop: screen only; combined: screen + drawings; overlays: drawing layer only.", {
         "monitor": {"type": "integer", "minimum": 0},
         "x": {"type": "integer", "minimum": 0}, "y": {"type": "integer", "minimum": 0},
         "width": {"type": "integer", "minimum": 1}, "height": {"type": "integer", "minimum": 1},
-        "mode": {"type": "string", "enum": ["desktop", "overlays", "combined"]}}, ["monitor"]),
+        **CAPTURE_SCHEMA}, ["monitor"]),
     tool("watch_region", "Report when and where pixels change, with before/after colors.", {
         "monitor": MONITOR_SCHEMA, "region": REGION_SCHEMA, "fps": FPS_SCHEMA,
         "duration_ms": {"type": "integer", "minimum": 50, "maximum": screen_tools.MAX_MS,
@@ -1640,7 +1648,8 @@ def select_profile(profile: ToolProfile, python_mode: str | None) -> ModelProfil
         f"RuntimeError. Only these tools: {', '.join(sorted(allowed))}. "
         "Screenshots include image (uint8 RGBA array), captured_at (monotonic seconds), region and a "
         "script-local capture_id. bg.frames(monitor=0, region=(x,y,width,height), fps=30) is an infinite "
-        "stream of RGB arrays (max 60 fps). Limit the stream before collecting frames, e.g.:\n"
+        "stream of RGB arrays (max 60 fps); accepts mode or layers, and color_mode like screenshots. "
+        "Limit the stream before collecting frames, e.g.:\n"
         "from itertools import islice\nfor frame in islice(bg.frames(0, (0,0,80,60)), 6): ...\n"
         "Drawing and clearing affect only the temporary script layer. "
         "The script shares the input lane; input, if enabled, is real. Stop terminates the script. "
@@ -1662,6 +1671,11 @@ def batch_error(steps: list, actions: dict) -> str | None:
                 or not isinstance(step["arguments"], dict)
                 or not set(actions[step["name"]]["parameters"]["required"]).issubset(step["arguments"])):
             return "Each action needs a known name and its required arguments"
+        if step["name"] in CAPTURE_TOOLS:
+            try:
+                capture_options(step["arguments"])
+            except ValueError as exc:
+                return str(exc)
         if step["name"] in TASK_TOOLS:
             try:
                 local_tasks.validate_command(step["name"], step["arguments"], ToolProfile.DESKTOP, "run_python" in actions)
@@ -2342,7 +2356,7 @@ def short_action(name: str, arguments: dict[str, object]) -> str:
         amount = abs(dy) if dy else abs(dx)
         return f"scroll {direction} {amount} px" + (f" over {duration:g}s" if duration else "")
     if name.startswith("screenshot_"):
-        mode = arguments.get("mode", "desktop")
+        mode = arguments.get("layers", arguments.get("mode", "desktop"))
         if name == "screenshot_monitor":
             monitor = arguments.get("monitor")
             return f"screenshot {mode} — monitor {monitor}" if isinstance(monitor, int) else f"screenshot {mode} — monitor"

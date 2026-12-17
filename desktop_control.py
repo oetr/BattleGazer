@@ -9,6 +9,7 @@ from enum import Enum
 from functools import cache
 import json
 import os
+import re
 import socket
 import tempfile
 from pathlib import Path
@@ -33,6 +34,10 @@ SCREEN_TOOLS = {"inspect_region", "watch_region", "react_to_screen"}
 JOB_TOOLS = SCREEN_TOOLS | {"run_python"}
 MAX_SCREENSHOT_CAPTURES = 10
 CANVAS_Z = {"annotations": 0, "temporary": 10}
+DRAWINGS = frozenset((*CANVAS_Z, "tasks"))
+LAYER_PRESETS = {"desktop": frozenset({"desktop"}), "overlays": DRAWINGS, "combined": DRAWINGS | {"desktop"}}
+COLOR_MODES = ("inherit", "original", "clown")
+CAPTURE_FIELDS = ("mode", "layers", "color_mode")
 TASK_Z = 20
 Z_MIN, Z_MAX = -32768, 32767
 KEY_ALIASES = {"control": "ctrl", "super": "cmd", "escape": "esc",
@@ -63,6 +68,28 @@ def key_identity(name: str, named_keys: Container[str] = _XORG_KEYS) -> str | in
     if len(key) == 1 or key in named_keys:
         return key
     return _x11_keysyms().string_to_keysym(name) or None
+
+
+def capture_options(args: dict, default_color: str = "inherit") -> tuple[frozenset[str], str]:
+    """Normalize presets and explicit selections without assigning a paint order."""
+    color = args.get("color_mode", default_color)
+    if color not in COLOR_MODES:
+        raise ValueError(f"color_mode must be one of: {', '.join(COLOR_MODES)}")
+    if "layers" not in args:
+        mode = args.get("mode", "desktop")
+        if not isinstance(mode, str) or mode not in LAYER_PRESETS:
+            raise ValueError(f"mode must be one of: {', '.join(LAYER_PRESETS)}")
+        return LAYER_PRESETS[mode], color
+    if "mode" in args:
+        raise ValueError("Specify either mode or layers, not both")
+    layers = args["layers"]
+    if not isinstance(layers, list) or not layers:
+        raise ValueError("layers must be a non-empty list")
+    for name in layers:
+        if not isinstance(name, str) or (name not in LAYER_PRESETS["combined"] and
+                                         not re.fullmatch(r"task:[0-9a-f]{32}", name)):
+            raise ValueError("Expected desktop, annotations, temporary, tasks or task:<id>")
+    return frozenset(layers), color
 
 
 def validate_z_index(value: int) -> None:
@@ -174,6 +201,14 @@ def action_request(name: str, arguments: dict) -> dict | None:
         return {"command": name, "arguments": arguments}
     if name in SCREEN_TOOLS:
         return {"command": name, "arguments": {k: v for k, v in arguments.items() if k != "_mouse_turn"}}
+    if name in CAPTURE_TOOLS:
+        fields = CAPTURE_FIELDS
+        if name == "screenshot_monitor":
+            fields += ("monitor", "x", "y", "width", "height")
+        request = {key: arguments[key] for key in fields if key in arguments}
+        if "layers" not in request:
+            request.setdefault("mode", "desktop")
+        return {"command": name, **request}
     if name == "run_python":
         return {"command": name, **{k: arguments[k] for k in ("code", "timeout") if k in arguments}}
     if name == "click_in_screenshot":
@@ -200,12 +235,6 @@ def action_request(name: str, arguments: dict) -> dict | None:
         "press_keys": ("keys", {"keys": arguments.get("keys"), "duration": arguments.get("duration", 0),
                                 "action": arguments.get("action", "press")}),
         "type_text": ("type", {"text": arguments.get("text")}),
-        "screenshot_gaze": ("screenshot_gaze", {"mode": arguments.get("mode", "desktop")}),
-        "screenshot_pointer": ("screenshot_pointer", {"mode": arguments.get("mode", "desktop")}),
-        "screenshot_monitor": ("screenshot_monitor", {
-            **{key: arguments[key] for key in ("monitor", "x", "y", "width", "height") if key in arguments},
-            "mode": arguments.get("mode", "desktop")
-        }),
         "draw_overlay": ("draw_overlay", {key: arguments[key] for key in ("monitor", "elements", "z_index")
                                            if key in arguments}),
         "clear_overlays": ("clear_overlays", {}),
@@ -272,17 +301,17 @@ def main() -> None:
         return command_parser
 
     add_command("state")
-    gaze = add_command("screenshot-gaze")
-    gaze.add_argument("--mode", choices=("desktop", "overlays", "combined"), default="desktop")
-    pointer = add_command("screenshot-pointer")
-    pointer.add_argument("--mode", choices=("desktop", "overlays", "combined"), default="desktop")
     monitor = add_command("screenshot-monitor")
     monitor.add_argument("monitor", type=int)
     monitor.add_argument("--x", type=int)
     monitor.add_argument("--y", type=int)
     monitor.add_argument("--width", type=int)
     monitor.add_argument("--height", type=int)
-    monitor.add_argument("--mode", choices=("desktop", "overlays", "combined"), default="desktop")
+    for capture in (monitor, add_command("screenshot-gaze"), add_command("screenshot-pointer")):
+        selection = capture.add_mutually_exclusive_group()
+        selection.add_argument("--mode", choices=LAYER_PRESETS, help="preset (default: desktop)")
+        selection.add_argument("--layers", nargs="+", help="desktop, annotations, temporary, tasks or task:<id>")
+        capture.add_argument("--color-mode", choices=COLOR_MODES, help="after composition (default: original)")
     move = add_command("move")
     move.add_argument("monitor", type=int)
     move.add_argument("x", type=float)
@@ -329,14 +358,8 @@ def main() -> None:
     args = parser.parse_args()
 
     request: dict[str, object] = {"command": args.command.replace("-", "_")}
-    if args.command == "screenshot-monitor":
-        request.update(monitor=args.monitor, mode=args.mode)
-        for name in ("x", "y", "width", "height"):
-            value = getattr(args, name)
-            if value is not None:
-                request[name] = value
-    elif args.command in ("screenshot-gaze", "screenshot-pointer"):
-        request["mode"] = args.mode
+    if request["command"] in CAPTURE_TOOLS:
+        request = action_request(request["command"], {k: v for k, v in vars(args).items() if v is not None})
     elif args.command == "move":
         request.update(monitor=args.monitor, x=args.x, y=args.y)
     elif args.command == "move-delta":

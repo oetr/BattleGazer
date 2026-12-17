@@ -10,7 +10,7 @@ from PySide6.QtCore import QPoint, QSettings
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QApplication, QHBoxLayout, QWidget
 
-from desktop_control import ToolProfile
+from desktop_control import LAYER_PRESETS, ToolProfile
 from gaze_overlay import DesktopControlBridge, paint_annotation, screenshot_image
 from task_layers import LayerTasks, canvas
 from task_panel import TaskPanel
@@ -42,7 +42,7 @@ class LayerTests(unittest.TestCase):
         self.now = 2
         self.manager.frame(QPoint())
         self.assertEqual(watch.state["text"], "00:00:02")
-        crop = screenshot_image("overlays", None, canvas(500, 300), (-10, 0, 20, 5), self.desktop.geometry,
+        crop = screenshot_image(LAYER_PRESETS["overlays"], None, canvas(500, 300), (-10, 0, 20, 5), self.desktop.geometry,
                                 layers=self.manager.layers)
         self.assertEqual(crop.pixelColor(5, 1), QColor("green"))
         self.assertEqual(crop.pixelColor(11, 1).alpha(), 0)

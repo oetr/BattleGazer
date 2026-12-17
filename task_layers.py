@@ -15,7 +15,7 @@ import numpy as np
 from PySide6.QtCore import QPoint, QRect, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QImage, QImageReader, QPainter
 
-from desktop_control import CANVAS_Z
+from desktop_control import CANVAS_Z, DRAWINGS
 from local_tasks import TaskManager, VISUAL
 from task_callbacks import TaskCallback
 
@@ -57,11 +57,12 @@ class Layer:
     parts: list[tuple[QImage, QPoint, QRect | None]]
 
 
-def paint_layers(painter, annotations, temporary, layers, canvas_z):
+def paint_layers(painter, annotations, temporary, layers, canvas_z, selected=DRAWINGS):
     stack = [Layer(canvas_z[name], [(image, QPoint(), None)])
              for name, image in (("annotations", annotations), ("temporary", temporary))
-             if isinstance(image, QImage)]
-    stack.extend(layers.values())
+             if name in selected and isinstance(image, QImage)]
+    stack.extend(layer for identifier, layer in layers.items()
+                 if "tasks" in selected or f"task:{identifier}" in selected)
     for layer in sorted(stack, key=lambda item: item.z_index):
         for image, position, clip in layer.parts:
             painter.save()

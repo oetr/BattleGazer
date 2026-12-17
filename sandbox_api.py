@@ -61,11 +61,13 @@ def call(name, **arguments):
     return result
 
 
-def frames(monitor, region=None, fps=30):
+def frames(monitor, region=None, fps=30, *, mode=None, layers=None, color_mode=None):
     """Yield RGB arrays for a monitor or (x, y, width, height) crop until stopped."""
     if not 0 < fps <= 60:
         raise ValueError("fps must be positive and at most 60")
     box = {} if region is None else dict(zip(("x", "y", "width", "height"), region, strict=True))
+    options = dict(mode=mode, layers=layers, color_mode=color_mode)
+    box.update({k: v for k, v in options.items() if v is not None})
     while True:
         start = time.monotonic()
         yield call("screenshot_monitor", monitor=monitor, **box)["image"][:, :, :3]

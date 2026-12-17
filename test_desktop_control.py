@@ -11,7 +11,7 @@ from pathlib import Path
 from threading import Event
 from unittest.mock import Mock, call, patch
 
-from desktop_control import CANVAS_Z, ToolProfile
+from desktop_control import CANVAS_Z, LAYER_PRESETS, ToolProfile
 
 from gaze_overlay import (
     DesktopController, DesktopControlBridge, DesktopSocketServer, KeyHolds, OverlayApplication, TimedPress,
@@ -541,9 +541,9 @@ class DesktopControlTests(unittest.TestCase):
         rect = (-1, -1, 2, 2)
         bounds = (-2, -2, 4, 4)
 
-        desktop_only = screenshot_image("desktop", desktop, None, rect, bounds)
-        annotations_only = screenshot_image("overlays", None, annotations, rect, bounds)
-        combined = screenshot_image("combined", desktop, annotations, rect, bounds)
+        desktop_only = screenshot_image(LAYER_PRESETS["desktop"], desktop, None, rect, bounds)
+        annotations_only = screenshot_image(LAYER_PRESETS["overlays"], None, annotations, rect, bounds)
+        combined = screenshot_image(LAYER_PRESETS["combined"], desktop, annotations, rect, bounds)
         self.assertEqual(desktop_only.pixelColor(0, 0), QColor("blue"))
         self.assertEqual(annotations_only.pixelColor(0, 0), QColor("red"))
         self.assertEqual(annotations_only.pixelColor(1, 1).alpha(), 0)
@@ -605,6 +605,8 @@ class DesktopControlTests(unittest.TestCase):
             toggle.return_value = True
             self.assertEqual(controller.dispatch(gaze), original)
             tinted = agent.send(gaze)
+            plain = agent.send(dict(gaze, layers=["desktop", "annotations"], color_mode="original"))
+            forced = controller.dispatch(dict(command="screenshot_pointer", layers=["annotations"], color_mode="clown"))
             self.assertEqual({**tinted, "image": original["image"]}, original)
             overlays = agent.send({"command": "screenshot_pointer", "mode": "overlays"})
             combined = agent.send({"command": "screenshot_monitor", "monitor": 0, "mode": "combined"})
@@ -618,6 +620,9 @@ class DesktopControlTests(unittest.TestCase):
             return image
 
         self.assertEqual(decode(original).pixelColor(0, 0), QColor("red"))
+        self.assertEqual(decode(plain).pixelColor(0, 0), QColor("blue"))
+        self.assertEqual(decode(forced).pixelColor(0, 0), QColor("#69ff00"))
+        self.assertEqual(decode(forced).pixelColor(1, 0).alpha(), 0)
         self.assertEqual(decode(tinted).pixelColor(0, 0), QColor("#00e8ff"))
         overlay_image = decode(overlays)
         self.assertEqual(overlay_image.pixelColor(0, 0), QColor("#69ff00"))
