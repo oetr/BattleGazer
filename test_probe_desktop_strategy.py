@@ -236,6 +236,57 @@ class StrategyProbeTests(unittest.TestCase):
         self.assertTrue(row["verified"])
         self.assertEqual(row["strategy_seconds"], 0.5)  # First feedback after a correct tap.
 
+    def test_relay_accepts_ordinary_taps_based_on_reported_script_measurements(self):
+        receipt = Panel("relay", 1, lambda: 0).receipt
+
+        def measure(dispatch):
+            lamp = dispatch("screenshot_monitor", dict(monitor=0, x=100, y=120, width=1, height=1))
+            red, green = lamp["pixels"][:2]
+            return {"ok": True, "output": "a\n" if green > red else "b\n"}
+
+        for mode in ("observe", "control"):
+            with self.subTest(mode=mode):
+                now = taps = 0
+
+                def ask(history, tools):
+                    nonlocal now, taps
+                    now += 0.1
+                    if taps == 8:
+                        return {"content": receipt}
+                    if history[-1]["role"] == "user":
+                        key = "space"
+                    else:
+                        report = json.loads(history[-1]["content"])["results"][-1]["result"]
+                        key = report["output"].strip()
+                        taps += 1
+                        if taps == 8:
+                            return batch(key, "enter")
+                    return plan([{"name": "press_keys", "arguments": {"keys": [key]}},
+                                 {"name": "run_python", "arguments": {"code": "pass"}}])
+
+                with patch("probe_desktop_strategy.SandboxJob.run", side_effect=measure):
+                    row = trial(ask, "relay", "solo", 1, mode, clock=lambda: now)
+                self.assertTrue(row["verified"])
+                self.assertAlmostEqual(row["strategy_seconds"], 0.2)
+
+    def test_relay_rejects_silent_failed_and_not_yet_presented_reports(self):
+        for ok, output, presented in ((True, " \n", True), (False, "b", True), (True, "b", False)):
+            with self.subTest(ok=ok, output=output, presented=presented):
+                panel = Panel("relay", 1, lambda: 0)
+                panel.send(dict(command="keys", keys=["space"], action="press", duration=0))
+
+                def measure(send, allow_input):
+                    send(dict(command="screenshot_monitor"))
+                    return {"ok": ok, "output": output}
+
+                job = Mock()
+                job.run_desktop.side_effect = measure
+                panel.run_script(job, allow_input=False)
+                if presented:
+                    panel.present_frames()
+                panel.send(dict(command="keys", keys=[panel.target], action="press", duration=0))
+                self.assertEqual(panel.remaining, 8)
+
     def test_relay_requires_a_fresh_timely_observation_for_each_correct_tap(self):
         for fault in ("stale", "queued", "gray", "late", "wrong"):
             with self.subTest(fault=fault):

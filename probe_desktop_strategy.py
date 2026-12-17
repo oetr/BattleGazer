@@ -48,7 +48,7 @@ class Panel:
         self.observed_at = None
         self.pending_frames = []
         self.model_has_reference = False
-        self.script_has_reference = False
+        self.script_frame = None
         self.adjusted_from = None
         self.receipt_seen = False
         self.lock = Lock()
@@ -62,12 +62,24 @@ class Panel:
             self.observed_at = at
 
     def present_frames(self):
-        # A screenshot cannot guide keys already queued in the same model response.
+        # Neither screenshots nor script reports can guide keys already queued in the same response.
         with self.lock:
             for at, remaining in self.pending_frames:
                 self.model_has_reference = True
                 self.observe(at, remaining)
             self.pending_frames.clear()
+
+    def run_script(self, job, allow_input):
+        with self.lock:
+            self.script_frame = None
+        result = job.run_desktop(partial(self.send, raw=True), allow_input)
+        with self.lock:
+            # Only the report reaches the model. A tap inside the script consumes that cue's frame.
+            if (self.scenario == "relay" and self.script_frame is not None
+                    and result.get("ok") and result.get("output", "").strip()):
+                self.pending_frames.append(self.script_frame)
+            self.script_frame = None
+        return result
 
     def capture(self, request, raw):
         fields = ("x", "y", "width", "height")
@@ -133,7 +145,7 @@ class Panel:
             visible = np.any(crop == 255)
         if visible:
             if raw:
-                self.script_has_reference = True
+                self.script_frame = (now, self.remaining)
                 self.observe(now, self.remaining)
             else:
                 # Only ordinary screenshots are attached to the next model request.
@@ -152,7 +164,8 @@ class Panel:
         now = self.clock()
         # A cue consumes its evidence, even when the next cue has the same color.
         self.pending_frames.clear()
-        self.model_has_reference = self.script_has_reference = False
+        self.model_has_reference = False
+        self.script_frame = None
         if key == "space":
             self.rng.shuffle(self.relay_cues)
             self.remaining = len(self.relay_cues)
@@ -188,7 +201,7 @@ class Panel:
                 return {"ok": False, "error": "Keyboard-only panel; use single key taps"}
             key = str(keys[0]).lower()
             if not self.committed:
-                informed = self.model_has_reference or raw and self.script_has_reference
+                informed = self.model_has_reference or (raw and self.script_frame is not None)
                 if self.scenario == "relay" and key in ("space", "a", "b"):
                     self.relay_tap(key, informed)
                 elif key == "space" and self.scenario == "pulse":
@@ -306,8 +319,7 @@ def trial(ask, scenario, condition, seed, mode=None, clock=time.monotonic):
     def desktop(name, args):
         if name == "run_python" and mode in ("observe", "control"):
             job = SandboxJob(args["code"], args.get("timeout", agent.DEFAULT_SECONDS))
-            panel.script_has_reference = False
-            return job.run_desktop(partial(panel.send, raw=True), mode == "control")
+            return panel.run_script(job, mode == "control")
         return agent.call_desktop(name, args, panel.send)
 
     start = clock()
