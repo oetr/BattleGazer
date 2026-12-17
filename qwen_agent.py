@@ -193,8 +193,10 @@ DESKTOP_INSTRUCTIONS = (
     "If visual context is insufficient to act confidently, inspect "
     "the gaze area, pointer area, or relevant monitor before acting. References like this, that, here, "
     "what I'm looking at, or under the mouse normally call for the matching screenshot instead of guessing. "
-    "Gaze screenshots show what the user is looking at; pointer screenshots show what is near the mouse; "
-    "monitor screenshots provide broader desktop context. "
+    "Use desktop_state monitor origins to infer layout without moving the pointer. Use wider views "
+    "for orientation or after a layout change. Once localized, use small screenshot_monitor crops "
+    "for measurement and verification. Respect requested capture sizes; repeat a capture only when "
+    "checking for a possible change or resolving uncertainty. "
     "Successful input is not proof of success; failed input may still change focus, selections or "
     "toggles. Check actual feedback before retrying. Compare expected and observed results. After "
     "two materially equivalent failures without measurable progress, reassess assumptions and the "
@@ -280,8 +282,9 @@ BUTTON_SCHEMA = {"type": "string", "enum": ["left", "right", "middle"]}
 ACTION_TOOLS = [
     tool("thinking_about", "Tell the user briefly what you are doing or what you will do next; share progress, not private reasoning.", {
         "message": {"type": "string", "minLength": 1}}, ["message"]),
-    tool("desktop_state", "Get monitor-relative gaze and pointer positions, monitor IDs and sizes, "
-         "and held_buttons (the buttons currently held by the agent, not the user)."),
+    tool("desktop_state", "Get monitor-relative gaze and pointer positions, held_buttons (agent holds), "
+         "and each monitor's id, width, height and desktop origin_x, origin_y (possibly negative). "
+         "Origins describe layout only; actions and screenshot crops stay monitor-relative."),
     tool("mute_microphone", "Mute the BattleGazer microphone. Cannot unmute it."),
     tool("set_conversation_geometry", "Move or resize the BattleGazer conversation window using native Qt geometry.", {
         "x": {"type": "integer"}, "y": {"type": "integer"},

@@ -1029,8 +1029,8 @@ class DesktopControlTests(unittest.TestCase):
             "mouse": {"monitor": 0, "x": 10, "y": 10},
             "held_buttons": [],
             "monitors": [
-                {"id": 0, "width": 100, "height": 80},
-                {"id": 1, "width": 100, "height": 80},
+                {"id": 0, "origin_x": -100, "origin_y": 0, "width": 100, "height": 80},
+                {"id": 1, "origin_x": 0, "origin_y": -50, "width": 100, "height": 80},
             ],
         })
 

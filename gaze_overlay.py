@@ -1773,8 +1773,9 @@ class OverlayApplication:
             "mouse": mouse,
             "held_buttons": list(self.control_bridge.buttons.held),
             "monitors": [
-                {"id": index, "width": int(geometry[2]), "height": int(geometry[3])}
-                for index, geometry in enumerate(self.screen_geometries)
+                {"id": index, "origin_x": int(x), "origin_y": int(y),
+                 "width": int(width), "height": int(height)}
+                for index, (x, y, width, height) in enumerate(self.screen_geometries)
             ],
         }
 
