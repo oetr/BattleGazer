@@ -37,6 +37,7 @@ from desktop_control import (CAPTURE_TOOLS, JOB_TOOLS, DesktopJob, ToolProfile, 
 from mouse_buttons import MouseHolds, button_number, check_released
 from python_sandbox import DEFAULT_SECONDS, MAX_PYTHON_KEYS, SandboxJob
 from screen_tools import ScreenJob
+from task_layers import LayerTasks, load_picture, paint_layers
 from smooth_scroll import MouseOutput
 
 import numpy as np
@@ -197,13 +198,14 @@ def paint_annotation(canvas: QImage, desktop_bounds: Sequence[int], request: obj
         return value
 
     validated = []
+    picture_bytes = 0
     for index, element in enumerate(elements, 1):
         try:
             if not isinstance(element, dict):
                 raise ValueError("each element must be an object")
             kind = element.get("type")
-            if kind not in ("text", "rect", "ellipse", "line", "erase"):
-                raise ValueError("type must be text, rect, ellipse, line, or erase")
+            if kind not in ("text", "rect", "ellipse", "line", "erase", "image"):
+                raise ValueError("type must be text, rect, ellipse, line, erase or image")
             element = overlay_element_with_defaults(element)
             item: dict[str, object] = {"type": kind}
             coordinate_names = ("x1", "y1", "x2", "y2") if kind == "line" else ("x", "y")
@@ -217,7 +219,12 @@ def paint_annotation(canvas: QImage, desktop_bounds: Sequence[int], request: obj
                     raise ValueError("text must be a non-empty string")
                 item["text"] = text
                 item["size"] = positive_integer(element, "size")
-            if kind != "erase":
+            if kind == "image":
+                item["picture"] = load_picture(element.get("image"))
+                picture_bytes += item["picture"].sizeInBytes()
+                if picture_bytes > 64 * 1024**2:
+                    raise ValueError("Too many image pixels in drawing")
+            elif kind != "erase":
                 color_value = element["color"]
                 color = QColor(color_value) if isinstance(color_value, str) else QColor()
                 if not color.isValid():
@@ -241,6 +248,8 @@ def paint_annotation(canvas: QImage, desktop_bounds: Sequence[int], request: obj
                 painter.fillRect(element["x"], element["y"], element["width"], element["height"],
                                  Qt.GlobalColor.transparent)
                 painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+            elif kind == "image":
+                painter.drawImage(element["x"], element["y"], element["picture"])
             elif kind == "text":
                 font = painter.font()
                 font.setPixelSize(element["size"])
@@ -261,7 +270,8 @@ def paint_annotation(canvas: QImage, desktop_bounds: Sequence[int], request: obj
 
 
 def screenshot_image(mode: str, desktop_image: object, annotation_canvas: QImage | None,
-                     rect: Sequence[int], desktop_bounds: Sequence[int], temporary: QImage | None = None) -> object:
+                     rect: Sequence[int], desktop_bounds: Sequence[int], temporary: QImage | None = None,
+                     layers: dict | None = None) -> object:
     if mode not in SCREENSHOT_MODES:
         raise ValueError(f"mode must be one of: {', '.join(SCREENSHOT_MODES)}")
     if mode == "desktop":
@@ -275,6 +285,11 @@ def screenshot_image(mode: str, desktop_image: object, annotation_canvas: QImage
     if isinstance(temporary, QImage):
         painter = QPainter(annotations)
         painter.drawImage(-local_rect[0], -local_rect[1], temporary)
+        painter.end()
+    if layers:
+        painter = QPainter(annotations)
+        painter.translate(-local_rect[0], -local_rect[1])
+        paint_layers(painter, layers)
         painter.end()
     if mode == "overlays":
         return annotations
@@ -1383,6 +1398,7 @@ class GazeOverlay(QWidget):
         )
         self.annotation_canvas.fill(Qt.GlobalColor.transparent)
         self.temporary_canvas: QImage | None = None
+        self.task_layers = {}
         self.protected_window: QWidget | None = None
         self.has_annotations = False
         self.flash_rect: tuple[int, int, int, int] | None = None
@@ -1411,13 +1427,15 @@ class GazeOverlay(QWidget):
     def paintEvent(self, event: object) -> None:
         painter = QPainter(self)
         painter.drawImage(0, 0, self.annotation_canvas)
-        if self.temporary_canvas is not None:
+        if self.temporary_canvas is not None or self.task_layers:
             painter.save()
             window = self.protected_window
             if window is not None and window.isVisible():
                 protected = window.frameGeometry().translated(-self.screen_bounds[0], -self.screen_bounds[1])
                 painter.setClipRegion(QRegion(self.rect()).subtracted(QRegion(protected)))
-            painter.drawImage(0, 0, self.temporary_canvas)
+            if self.temporary_canvas is not None:
+                painter.drawImage(0, 0, self.temporary_canvas)
+            paint_layers(painter, self.task_layers)
             painter.restore()
         if self.gaze_point is not None:
             sx, sy, sw, sh = self.screen_bounds
@@ -1625,6 +1643,10 @@ class OverlayApplication:
         self.snapshot_timer = QTimer()
         self.snapshot_timer.timeout.connect(self._refresh_voice_snapshot)
         self.snapshot_timer.start(30)
+        self.tasks = LayerTasks(self, paint_annotation)
+        self.task_timer = QTimer()
+        self.task_timer.timeout.connect(lambda: self.tasks.frame(QCursor.pos()))
+        self.task_timer.start(34)
         self.overlay.show()
         self.overlay.raise_()
         self.application.aboutToQuit.connect(self.shutdown)
@@ -2182,10 +2204,12 @@ class OverlayApplication:
         clown_vision = "generation" in request and self.conversation_window.clown_vision_enabled()
         if raw and rect[2] * rect[3] > 4096 * 2160:
             raise ValueError("Raw captures are limited to 4096*2160 pixels; request a smaller crop")
+        layers = getattr(self, "tasks", None)
+        layers = layers.layers if layers is not None else None
         if mode == "overlays":
             image = None
             captured_at = time.monotonic()
-        elif (raw and not self.overlay.has_annotations and self.overlay.temporary_canvas is None
+        elif (raw and not layers and not self.overlay.has_annotations and self.overlay.temporary_canvas is None
               and self.overlay.gaze_point is None and self.overlay.flash_rect is None):
             image = self._capture_region(*rect)
             captured_at = time.monotonic()
@@ -2194,7 +2218,7 @@ class OverlayApplication:
             image, captured_at = self._capture_clean_region(*rect, reaction_expired=expired)
         if mode != "desktop":
             image = screenshot_image(mode, image, self.overlay.annotation_canvas, rect, self.geometry,
-                                     self.overlay.temporary_canvas)
+                                     self.overlay.temporary_canvas, layers)
         if clown_vision:
             image = clown_vision_image(image)
         if raw:
@@ -2352,6 +2376,7 @@ class OverlayApplication:
         self.shutdown_complete = True
         self.timer.stop()
         self.snapshot_timer.stop()
+        self.task_timer.stop()
         self.control_bridge.set_enabled(False)
         self.mouse_output.close()
         self.bridge.stop()

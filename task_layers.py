@@ -1,0 +1,195 @@
+"""Small cached images positioned in desktop coordinates, independent of freehand annotations."""
+
+from collections import deque
+from datetime import datetime
+import math
+from pathlib import Path
+import re
+
+from PySide6.QtCore import QPoint, QRect, Qt
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QImage, QImageReader, QPainter
+
+from local_tasks import TaskManager, VISUAL
+
+
+PICTURES = Path.home() / ".local" / "share" / "battlegazer" / "pictures"
+MAX_LAYER_PIXELS = 4096 * 2160
+
+
+def load_picture(name):
+    if not isinstance(name, str) or not re.fullmatch(r"[\w .-]{1,76}\.png", name):
+        raise ValueError("Use a PNG name from task_list")
+    path = PICTURES / name
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 8 * 1024**2:
+        raise ValueError("Choose a local task picture up to 8 MiB")
+    reader = QImageReader(str(path), b"png")
+    reader.setAutoDetectImageFormat(False)
+    size = reader.size()
+    if not size.isValid() or max(size.width(), size.height()) > 4096 or size.width() * size.height() > MAX_LAYER_PIXELS:
+        raise ValueError("Invalid or oversized task picture")
+    image = reader.read()
+    if image.isNull():
+        raise ValueError("Invalid task picture")
+    return image
+
+
+def canvas(width, height):
+    if width * height > MAX_LAYER_PIXELS:
+        raise ValueError("Task layer exceeds pixel limit")
+    image = QImage(width, height, QImage.Format.Format_ARGB32_Premultiplied)
+    if image.isNull():
+        raise ValueError("Cannot allocate task layer")
+    image.fill(Qt.GlobalColor.transparent)
+    return image
+
+
+def paint_layers(painter, layers):
+    for parts in layers.values():
+        for image, position, clip in parts:
+            painter.save()
+            painter.setClipRect(clip, Qt.ClipOperation.IntersectClip)
+            painter.drawImage(position, image)
+            painter.restore()
+
+
+def time_text(task, now, wall):
+    if task.kind == "clock":
+        return datetime.fromtimestamp(wall).strftime(task.spec.get("format", "%H:%M:%S"))
+    seconds = task.seconds(now)
+    if task.kind == "countdown":
+        seconds = max(0, math.ceil(task.spec["duration_ms"] / 1000 - seconds))
+    hours, seconds = divmod(int(seconds), 3600)
+    minutes, seconds = divmod(seconds, 60)
+    return f"{hours:02}:{minutes:02}:{seconds:02}"
+
+
+class LayerTasks(TaskManager):
+    def __init__(self, desktop, paint, **options):
+        super().__init__(desktop.control_bridge.profile, **options)
+        self.desktop = desktop
+        self.paint = paint
+        self.layers = desktop.overlay.task_layers
+        self.screens = [QRect(*rect) for rect in desktop.screen_geometries]
+        self.origin = QPoint(*desktop.geometry[:2])
+        self.positions = deque(maxlen=150)
+        self.pointer = QPoint()
+
+    def drawing(self, task, elements):
+        screen = self.screens[task.spec.get("monitor", 0)]
+        image = canvas(screen.width(), screen.height())
+        if any(isinstance(e, dict) and len(str(e.get("text", ""))) > 512 for e in elements):
+            raise ValueError("Task labels must be at most 512 characters")
+        self.paint(image, (0, 0), {"elements": elements})
+        return image
+
+    def prepare(self, task):
+        super().prepare(task)
+        spec = task.spec
+        if spec.get("monitor", 0) >= len(self.screens):
+            raise ValueError("Unknown monitor")
+        if not QColor(spec.get("color", "white")).isValid():
+            raise ValueError("Invalid task color")
+        if task.kind == "picture":
+            task.asset = load_picture(spec["image"])
+        elif task.kind == "drawing":
+            task.asset = self.drawing(task, spec["elements"])
+        elif task.kind == "pointer_trail":
+            size = spec.get("size", 10)
+            task.asset = canvas(size, size)
+            self.paint(task.asset, (0, 0), {"elements": [
+                dict(type="line", x1=x, x2=size-x, y1=y, y2=size-y,
+                     stroke_width=max(1, size // 5), color=spec.get("color", "gold"))
+                for x, y in ((size // 2, 0), (0, size // 2))]})
+        elif task.kind in VISUAL:
+            if task.kind == "clock" and re.search(r"%(?![%aAbBcdHIjmMpSUwWxXyYZz])", spec.get("format", "")):
+                raise ValueError("Use simple strftime directives such as %H:%M:%S")
+            self.render_time(task, self.clock())
+        if task.asset is not None:
+            others = sum(t.asset.sizeInBytes() for t in self.tasks.values() if t.id != task.id and t.asset is not None)
+            if others + task.asset.sizeInBytes() > 128 * 1024**2:
+                raise ValueError("Task image budget exhausted")
+
+    def render_time(self, task, now):
+        text = time_text(task, now, self.wall())
+        if task.asset is not None and task.state.get("text") == text:
+            return False
+        font = QFont()
+        font.setPixelSize(task.spec.get("size", 24))
+        bounds = QFontMetrics(font).boundingRect(text).adjusted(-3, -3, 3, 3)
+        if not text or bounds.width() > 4096:
+            raise ValueError("Empty or oversized clock display")
+        task.asset = canvas(bounds.width(), bounds.height())
+        self.paint(task.asset, (0, 0), {"elements": [dict(type="text", text=text, x=-bounds.x(), y=-bounds.y(),
+                   size=font.pixelSize(), color=task.spec.get("color", "white"))]})
+        task.state["text"] = text
+        return True
+
+    def position(self, task):
+        spec, image = task.spec, task.asset
+        anchor = spec.get("anchor", "top_left")
+        screen = self.screens[spec.get("monitor", 0)]
+        if anchor == "pointer":
+            screen = next((s for s in self.screens if s.contains(self.pointer)), None)
+            if screen is None:
+                return []
+            point = self.pointer
+        else:
+            dx, dy = screen.width() - image.width(), screen.height() - image.height()
+            point = screen.topLeft() + QPoint(dx if anchor.endswith("right") else 0,
+                                             dy if anchor.startswith("bottom") else 0)
+            if anchor == "center":
+                point += QPoint(dx // 2, dy // 2)
+        return [(image, point + QPoint(*spec.get("offset", [0, 0])) - self.origin, screen.translated(-self.origin))]
+
+    def trail(self, task, now):
+        cutoff = now - task.spec.get("delay_ms", 340) / 1000
+        parts = []
+        for at, point in reversed(self.positions):
+            if at < task.since or cutoff - at > .45:
+                break
+            if at > cutoff:
+                continue
+            screen = next((s for s in self.screens if s.contains(point)), None)
+            if screen is not None:
+                age = (cutoff - at) / .45
+                size = max(1, round(task.asset.width() * (1 - age)))
+                drift = QPoint(round(8 * math.sin(at * 92) * age), round(20 * age))
+                parts.append((task.asset.scaled(size, size), point - self.origin + drift, screen.translated(-self.origin)))
+        return parts
+
+    def refresh(self, task):
+        if task.asset is None or not task.visible or task.status == "suspended":
+            self.layers.pop(task.id, None)
+        elif task.kind == "pointer_trail":
+            self.layers[task.id] = self.trail(task, self.clock())
+        else:
+            self.layers[task.id] = self.position(task)
+        self.desktop.overlay.update()
+
+    def changed(self, old, new):
+        super().changed(old, new)
+        if new is not None:
+            self.refresh(new)
+        else:
+            self.layers.pop(old.id, None)
+            self.desktop.overlay.update()
+
+    def frame(self, point):
+        if not self.tasks:
+            self.positions.clear()
+            return
+        self.pointer = point
+        if any(t.kind == "pointer_trail" and t.status == "running" for t in self.tasks.values()):
+            self.positions.append((self.clock(), point))
+        else:
+            self.positions.clear()
+        self.advance()
+
+    def tick(self, task, now):
+        super().tick(task, now)
+        if task.kind == "pointer_trail" or task.spec.get("anchor") == "pointer":
+            self.refresh(task)
+        if task.kind in ("clock", "countdown", "stopwatch"):
+            if self.render_time(task, now):
+                self.refresh(task)
+                task.updated = self.wall()
