@@ -821,6 +821,25 @@ class QwenAgentTests(unittest.TestCase):
                         expected.append("finish_mouse_turn")
                     self.assertEqual(dispatched, expected)
 
+    def test_turn_metrics_count_dispatched_actions_and_only_failed_retries(self) -> None:
+        metrics = qwen_agent.TurnMetrics()
+        state = {"name": "desktop_state", "arguments": {}}
+        calls = [state, {"name": "screenshot_monitor", "arguments": {"monitor": 0}}, state, state,
+                 {"name": "run_python", "arguments": {"code": "print('private')"}}]
+        responses = iter([{"tool_calls": [{"id": "plan", "function": {"name": "run_tools",
+            "arguments": json.dumps({"mode": "sequential", "calls": calls})}}]}, {"content": "Done."}])
+        outcomes = iter([{"ok": False, "error": "busy"},
+                         {"ok": True, "image": "png", "monitor": 0, "region": {"x": 1, "y": 1},
+                          "width": 30, "height": 20}, {"ok": True}, {"ok": True},
+                         {"ok": True, "screenshot_pixels": 200}])
+        run_turn([], lambda messages, tools: next(responses), lambda name, args: next(outcomes),
+                 python_mode="observe", metrics=metrics)
+        totals = metrics.snapshot()
+        for field in ("model_seconds", "tool_seconds", "elapsed_seconds"):
+            self.assertGreaterEqual(totals.pop(field), 0)
+        self.assertEqual(totals, dict(model_requests=2, tool_calls=5, python_runs=1,
+                                      screenshot_pixels=800, failures=1, retries=1, cancelled=0))
+
     def test_invalid_batches_are_rejected_before_any_action_runs(self) -> None:
         valid = {"mode": "sequential", "calls": [{"name": "desktop_state", "arguments": {}}]}
         for changes in ({"delay_ms": -1}, {"delay_ms": 1001}, {"delay_ms": True}, {"mode": "invalid"},

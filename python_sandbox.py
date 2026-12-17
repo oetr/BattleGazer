@@ -75,10 +75,11 @@ class SandboxJob:
     def run_desktop(self, send: Callable[[dict], dict], allow_input: bool) -> dict:
         captures = {}
         capture_id = 0
+        screenshot_pixels = 0
         next_frame = 0.0
 
         def dispatch(name: str, arguments: dict) -> dict:
-            nonlocal capture_id, next_frame
+            nonlocal capture_id, screenshot_pixels, next_frame
             if name not in OBSERVATION_TOOLS and not (allow_input and name in INPUT_TOOLS):
                 return {"ok": False, "error": "Tool not permitted in this Python sandbox"}
             # One key chord is an atomic GUI operation, unlike chunked typing.
@@ -92,14 +93,20 @@ class SandboxJob:
             result = dispatch_action(name, arguments, send, captures)
             if name in CAPTURE_TOOLS and result.get("ok"):
                 capture_id += 1
-                return record_capture(result, captures, capture_id)
+                capture = record_capture(result, captures, capture_id)
+                if capture.get("ok"):
+                    screenshot_pixels += capture["width"] * capture["height"]
+                return capture
             delay = input_delay(name, arguments)
             if result.get("ok") and delay:
                 self.cancelled.wait(min(delay, self.deadline - time.monotonic()))
                 self.check()
             return result
 
-        return self.run(dispatch)
+        result = self.run(dispatch)
+        if screenshot_pixels:
+            result["screenshot_pixels"] = screenshot_pixels
+        return result
 
     def run(self, dispatch: Callable[[str, dict], dict]) -> dict:
         output = bytearray()

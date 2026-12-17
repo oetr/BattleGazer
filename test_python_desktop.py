@@ -117,6 +117,7 @@ bg.call('click_in_screenshot', capture_id=box['capture_id'], x=1, y=1, button='l
         self.assertTrue(result["ok"], result)
         self.assertEqual(result["output"], "(320, 480, 3) [255, 0, 0]\n(2, 3, 4) [255, 0, 0, 255] True\n")
         desktop._capture_region.assert_called_with(-625, 260, 3, 2)
+        self.assertEqual(result["screenshot_pixels"], 480 * 320 + 3 * 2)
         desktop._encode_pixmap.assert_not_called()
         desktop.overlay.flash_region.assert_not_called()
         desktop.move_pointer.assert_called_once_with(0, 16, 61)

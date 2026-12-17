@@ -7,7 +7,7 @@ import argparse
 import base64
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import ExitStack
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 import json
 import os
 import select
@@ -15,7 +15,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
-from threading import Event
+from threading import Event, Lock
 import time
 import urllib.error
 import urllib.parse
@@ -863,9 +863,65 @@ def local_model_name(server_url: str) -> str:
     return "Local model"
 
 
+@dataclass
+class TurnMetrics:
+    """Count model requests and dispatched desktop actions, not batch wrappers or UI updates."""
+
+    model_requests: int = 0
+    model_seconds: float = 0.0
+    tool_calls: int = 0
+    tool_seconds: float = 0.0
+    python_runs: int = 0
+    screenshot_pixels: int = 0
+    failures: int = 0
+    retries: int = 0
+    cancelled: int = 0
+
+    def __post_init__(self) -> None:
+        self._start = time.monotonic()
+        self._lock = Lock()
+        self._failed: set[int] = set()
+
+    def snapshot(self) -> dict:
+        return {**asdict(self), "elapsed_seconds": time.monotonic() - self._start}
+
+    def request(self, ask, messages, tools):
+        self.model_requests += 1
+        start = time.monotonic()
+        try:
+            return ask(messages, tools)
+        finally:
+            self.model_seconds += time.monotonic() - start
+
+    def record(self, name: str, arguments: dict, result: dict, seconds: float) -> None:
+        # A retry here means the same operation following an explicit tool failure,
+        # not a judgment about whether the application made progress.
+        public = {key: value for key, value in arguments.items() if not key.startswith("_")}
+        signature = hash((name, json.dumps(public, sort_keys=True)))
+        with self._lock:
+            self.tool_calls += 1
+            self.tool_seconds += seconds  # Sum of worker times; parallel actions overlap.
+            self.python_runs += name == "run_python"
+            if name == "run_python":
+                self.screenshot_pixels += result.get("screenshot_pixels", 0)
+            elif name.startswith("screenshot_") and result.get("ok"):
+                width, height = result.get("width"), result.get("height")
+                if type(width) is int and type(height) is int and min(width, height) > 0:
+                    self.screenshot_pixels += width * height
+            if result.get("cancelled"):
+                self.cancelled += 1
+                return
+            self.retries += signature in self._failed
+            if result.get("ok"):
+                self._failed.discard(signature)
+            else:
+                self._failed.add(signature)
+                self.failures += 1
+
+
 def compact_history(messages: list[dict[str, object]], ask: Callable[..., dict[str, object]],
                     token_count: Callable[[list[dict[str, object]]], int],
-                    compact_when: int, keep_recent: int = 2) -> bool:
+                    compact_when: int, keep_recent: int = 2, *, metrics: TurnMetrics | None = None) -> bool:
     global _last_unreducible_history
     if not messages:
         return False
@@ -1025,7 +1081,7 @@ def compact_history(messages: list[dict[str, object]], ask: Callable[..., dict[s
     ]
     try:
         after_tokens: int | None = None
-        response = ask(prompt, [])
+        response = metrics.request(ask, prompt, []) if metrics else ask(prompt, [])
         raw_memory = response.get("content")
         if not isinstance(raw_memory, str):
             raise ValueError("summary content is not text")
@@ -1100,7 +1156,7 @@ def maybe_compact(messages: list[dict[str, object]], server_url: str,
                   compact_when: int, api_key: str | None = None,
                   model: str | None = None,
                   on_usage: Callable[[dict[str, object]], None] | None = None,
-                  *, tools: list[dict[str, object]] | None = None) -> bool:
+                  *, tools: list[dict[str, object]] | None = None, metrics: TurnMetrics | None = None) -> bool:
     return compact_history(
         messages,
         lambda prompt, tools: chat(
@@ -1109,7 +1165,7 @@ def maybe_compact(messages: list[dict[str, object]], server_url: str,
             on_usage,
         ),
         lambda current: estimate_tokens(current, server_url, api_key, TOOLS if tools is None else tools),
-        compact_when,
+        compact_when, metrics=metrics,
     )
 
 
@@ -1133,12 +1189,12 @@ def maybe_compact_codex(messages: list[dict[str, object]], compact_when: int,
                        model: str,
                        on_usage: Callable[[dict[str, object]], None] | None = None,
                        *, session_id: str, tools: list[dict[str, object]] | None = None,
-                       effort: str | None = None) -> bool:
+                       effort: str | None = None, metrics: TurnMetrics | None = None) -> bool:
     return compact_history(
         messages, lambda prompt, tools: codex_chat(
             prompt, tools, model, on_usage, session_id=session_id, effort=effort,
         ),
-        lambda current: estimate_codex_tokens(current, tools), compact_when,
+        lambda current: estimate_codex_tokens(current, tools), compact_when, metrics=metrics,
     )
 
 
@@ -1402,7 +1458,10 @@ def run_turn(messages: list[dict[str, object]],
              on_conversation_event: Callable[[dict[str, object]], None] | None = None,
              take_typed_messages: Callable[[], list[dict[str, str]]] | None = None,
              check_running: Callable[[], None] = lambda: None,
-             profile: ToolProfile = ToolProfile.DESKTOP, python_mode: str | None = None) -> str | None:
+             profile: ToolProfile = ToolProfile.DESKTOP, python_mode: str | None = None,
+             metrics: TurnMetrics | None = None) -> str | None:
+    if metrics is None:
+        metrics = TurnMetrics()
     model_profile = select_profile(profile, python_mode)
     mouse_turn = time.monotonic_ns()
     mouse_cleanup = False
@@ -1556,7 +1615,7 @@ def run_turn(messages: list[dict[str, object]],
             reconsideration["content"] = [{"type": "text", "text": reconsideration["content"]}, *attachments]
         print("[reconsider] sending conversation + live input + candidate to LLM", flush=True)
         check_running()
-        response = ask([*messages, reconsideration], model_profile.tools)
+        response = metrics.request(ask, [*messages, reconsideration], model_profile.tools)
         check_running()
         returned_calls = list(response.get("tool_calls") or [])
         before_signature = [tool_call_signature(call) for call in unexecuted]
@@ -1691,6 +1750,14 @@ def run_turn(messages: list[dict[str, object]],
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
+    def timed_action(name: str, arguments: dict, cancelled: Event) -> dict:
+        start = time.monotonic()
+        result = perform(name, arguments, cancelled)
+        metrics.record(name, arguments, result, time.monotonic() - start)
+        if name == "run_python" and "screenshot_pixels" in result:
+            result = {key: value for key, value in result.items() if key != "screenshot_pixels"}
+        return result
+
     def stop_running() -> dict[str, object]:
         nonlocal desktop_paused
         for future, (_, _, cancelled) in running.items():
@@ -1756,7 +1823,7 @@ def run_turn(messages: list[dict[str, object]],
                     collect_input()
                     debug_voice(f"sending LLM request with {len(messages)} conversation messages")
                     check_running()
-                    pending_response = ask(messages, model_profile.tools)
+                    pending_response = metrics.request(ask, messages, model_profile.tools)
                     check_running()
                     pending_calls = response_calls(pending_response)
                     continue
@@ -1882,7 +1949,7 @@ def run_turn(messages: list[dict[str, object]],
                         if name == "move_mouse_relative" and arguments.get("duration"):
                             # A parallel release can reach the bridge before this worker even starts.
                             submitted["_motion_submitted"] = time.monotonic_ns()
-                    future = executor.submit(perform, name, submitted, cancelled)
+                    future = executor.submit(timed_action, name, submitted, cancelled)
                     running[future] = (call, arguments, cancelled)
                     result = None
                 if result is not None:
@@ -2033,9 +2100,9 @@ def main() -> None:
     def compact_before_ask(current: list[dict[str, object]]) -> None:
         compacted = maybe_compact_codex(
             current, args.compact_when, model, record_usage, session_id=session_id, tools=tools,
-            effort=args.effort,
+            effort=args.effort, metrics=metrics,
         ) if codex_backend else maybe_compact(
-            current, server_url, args.compact_when, api_key, model, record_usage, tools=tools,
+            current, server_url, args.compact_when, api_key, model, record_usage, tools=tools, metrics=metrics,
         )
         if compacted:
             retained = current[:-1] if current and current[-1].get("role") == "user" else current
@@ -2174,6 +2241,7 @@ def main() -> None:
             user = " ".join(event.text for event in speech)
         token_totals.update(context=0, input=0, cached=0, output=0)
         request_count = 0
+        metrics = TurnMetrics()
         show_status(user=user, agent="thinking", action="")
         try:
             answer = run_turn(
@@ -2198,6 +2266,7 @@ def main() -> None:
                 check_running=control.check,
                 profile=profile,
                 python_mode=python_mode,
+                metrics=metrics,
             )
         except AgentStopped:
             history.append({"role": "assistant", "content": "Stopped by the user. Pending work was cancelled."})
@@ -2214,6 +2283,9 @@ def main() -> None:
             print(f"AI error: {exc}", file=sys.stderr)
             show_status(agent="error", action=str(exc)[:72])
             continue
+        finally:
+            if profile is ToolProfile.DESKTOP:
+                print("[turn] " + json.dumps({**metrics.snapshot(), "tokens": token_totals}), flush=True)
         show_status(agent="ready", action="")
         if answer is not None:
             print(f"AI> {answer}")
