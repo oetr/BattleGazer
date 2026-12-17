@@ -2142,10 +2142,18 @@ class OverlayApplication:
         painter.end()
         return image
 
-    def _capture_clean_region(self, left: int, top: int, width: int, height: int) -> QPixmap:
+    def _capture_clean_region(self, left: int, top: int, width: int, height: int, *,
+                              reaction_expired: Callable[[], bool] | None = None) -> QPixmap:
         self.overlay.hide()
-        self.application.processEvents()
         try:
+            self.application.processEvents()
+            # Stop can clear the pin, or focus can switch back during the restoration pump.
+            if reaction_expired is not None:
+                if reaction_expired():
+                    raise InterruptedError("Screen reaction stopped")
+                self.key_hold.check_focus()
+                if reaction_expired():
+                    raise InterruptedError("Screen reaction stopped")
             return self._capture_region(left, top, width, height)
         finally:
             self.overlay.show()
@@ -2164,6 +2172,8 @@ class OverlayApplication:
             if (raw and not self.overlay.has_annotations and self.overlay.temporary_canvas is None
                     and self.overlay.gaze_point is None and self.overlay.flash_rect is None):
                 image = self._capture_region(*rect)
+            elif raw and self.key_hold.reaction_expired is not None:
+                image = self._capture_clean_region(*rect, reaction_expired=self.key_hold.reaction_expired)
             else:
                 image = self._capture_clean_region(*rect)
         captured_at = time.monotonic()

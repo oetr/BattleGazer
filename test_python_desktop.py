@@ -57,7 +57,7 @@ class PythonDesktopTests(unittest.TestCase):
         desktop = object.__new__(OverlayApplication)
         desktop.filtered_point = None
         desktop.control_bridge = self.bridge
-        desktop.timed_scroller, desktop.key_hold, desktop.mouse_hold = Mock(), Mock(), Mock()
+        desktop.timed_scroller, desktop.key_hold, desktop.mouse_hold = Mock(), Mock(reaction_expired=None), Mock()
         desktop.geometry = (-640, 200, 640, 480)
         desktop.screen_geometries = [desktop.geometry]
         desktop.application = Mock()
@@ -201,6 +201,37 @@ class PythonDesktopTests(unittest.TestCase):
                          ("cancelled", 0, 6))
         self.assertEqual(result["frames_captured"], 1)
         desktop.press_keys.assert_not_called()
+
+    def test_clean_reaction_rejects_focus_change_or_stop_before_grab(self):
+        desktop = self.reaction_desktop()
+        del desktop._capture_clean_region
+        desktop.overlay.has_annotations = True
+        desktop.conversation_window.isVisible.return_value = True
+        desktop.conversation_window.winId.return_value = 200
+        desktop.press_keys = Mock(return_value={})
+        args = dict(monitor=0, rules=[dict(region=[0, 0, 3, 2], color="red", press="k")], max_actions=1)
+
+        def pump():
+            if desktop.overlay.show.called:
+                self.focus.return_value = 100
+            elif stop:
+                self.request("stop_all_tools")
+                self.request("resume_tools")
+            else:
+                self.focus.return_value = 200
+
+        desktop.application.processEvents.side_effect = pump
+        for stop in (False, True):
+            with self.subTest(stop=stop):
+                desktop.overlay.reset_mock()
+                result = self.result(self.request("react_to_screen", arguments=args))
+                self.assertEqual(result["stop_reason"], "cancelled" if stop else "error")
+                self.assertEqual((result["actions"], result.get("screenshot_pixels", 0)), (0, 0))
+                desktop._capture_region.assert_not_called()
+                desktop.press_keys.assert_not_called()
+                desktop.overlay.show.assert_called_once()
+                desktop.overlay.raise_.assert_called_once()
+                self.assertEqual(self.focus.return_value, 100)
 
     def test_stop_during_clean_capture_counts_the_frame_without_delivering_a_tap(self):
         desktop = self.reaction_desktop()
