@@ -1007,6 +1007,8 @@ class QwenAgentTests(unittest.TestCase):
         reaction = dict(monitor=0, rules=[rule], max_actions=2, success=success, progress_region=[0, 0, 100, 50])
         for name, args, equivalent, different in (
             ("inspect_region", dict(crop, color="red"), {"tolerance": 32}, {"tolerance": 31}),
+            ("inspect_region", dict(crop, layers=["tasks", "desktop"]),
+             {"layers": ["desktop", "tasks"]}, {"region": [4, 2, 20, 10]}),
             ("watch_region", dict(crop, duration_ms=500), {"fps": 30, "min_pixels": 1}, {"fps": 20}),
             ("react_to_screen", reaction,
              dict(fps=30, timeout_ms=5000, stall_timeout_ms=750, progress_pixels=5,
@@ -1030,6 +1032,11 @@ class QwenAgentTests(unittest.TestCase):
             ("click", {"button": "left"}, {"_mouse_turn": 9, "count": 1, "duration": 0}, {"count": 2}),
             ("draw_overlay", {"monitor": 0, "z_index": 1}, {}, {"elements": []}),
             ("screenshot_monitor", {"monitor": 0}, {"mode": "desktop"}, {"monitor": 1}),
+            ("screenshot_monitor", {"monitor": 0}, {"layers": ["desktop"], "color_mode": "inherit"},
+             {"color_mode": "original"}),
+            ("screenshot_pointer", {"layers": ["tasks", "annotations"]},
+             {"layers": ["annotations", "tasks", "tasks"]}, {"layers": ["tasks"]}),
+            ("screenshot_gaze", {"layers": [{}]}, {}, {"layers": ["desktop"]}),
             ("run_python", {"code": "pass"}, {"purpose": "Checking", "timeout": qwen_agent.DEFAULT_SECONDS},
              {"code": "print(2)"}),
         ):

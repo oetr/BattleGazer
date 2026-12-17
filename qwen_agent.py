@@ -999,9 +999,14 @@ def _retry_signature(name: str, arguments: dict) -> int:
         request = {key: value for key, value in arguments.items() if not key.startswith("_") and key != "purpose"}
     if name == "run_python":
         request.setdefault("timeout", DEFAULT_SECONDS)
-    elif name in SCREEN_TOOLS:
+    elif name in CAPTURE_TOOLS or name in SCREEN_TOOLS:
         try:
-            request["arguments"], _ = screen_tools.validate_screen(name, request["arguments"])
+            if name in SCREEN_TOOLS:
+                request["arguments"], _ = screen_tools.validate_screen(name, request["arguments"])
+            options = request.get("arguments", request)
+            layers, color = capture_options(options)
+            options.pop("mode", None)
+            options.update(layers=sorted(layers), color_mode=color)
         except ValueError:
             pass  # Invalid calls have no effective plan; compare them as submitted.
     elif name == "press_keys":
