@@ -1485,6 +1485,53 @@ class QwenAgentTests(unittest.TestCase):
                 ))
                 self.assertEqual(messages, original)
 
+    def test_compaction_prioritizes_each_python_result_over_source_and_logs(self) -> None:
+        source = "# unnecessary source\n" * 500
+        calls = [{"name": "run_python", "arguments": {"code": source}}] * 2
+        results = [{**call, "result": {"ok": True, "output": "trace " * 200 + value}}
+                   for call, value in zip(calls, ("speed=13", "offset=-27"))]
+        messages = self._large_history()
+        messages[3:3] = [
+            {"role": "assistant", "tool_calls": [{"id": "measure", "function": {"name": "run_tools",
+                "arguments": json.dumps({"mode": "sequential", "calls": calls})}}]},
+            {"role": "tool", "name": "run_tools", "tool_call_id": "measure",
+             "content": json.dumps({"ok": True, "results": results})},
+        ]
+        metrics = qwen_agent.TurnMetrics()
+
+        def summarize(prompt, tools):
+            observations = prompt[-1]["content"]
+            self.assertNotIn("unnecessary source", observations)
+            self.assertIn("speed=13", observations)
+            self.assertIn("offset=-27", observations)
+            return {"content": json.dumps(dict(durable_additions=[], durable_updates=[],
+                    durable_removals=[], working_summary="Measured speed=13 and offset=-27."))}
+
+        self.assertTrue(compact_history(messages, summarize, self._context_size, 1, metrics=metrics))
+        self.assertIn("offset=-27", self._memory(messages)["working"])
+        self.assertEqual(metrics.model_requests, 1)
+
+    def test_active_multimodal_failure_survives_outside_recent_window(self) -> None:
+        messages = self._large_history()
+        messages.extend([
+            {"role": "assistant", "content": "Completed."},
+            {"role": "user", "content": "Find the destination."},
+            {"role": "assistant", "tool_calls": [{"id": "mixed", "function": {
+                "name": "run_tools", "arguments": "{}"}}]},
+            {"role": "tool", "name": "run_tools", "tool_call_id": "mixed", "content": [
+                {"type": "text", "text": json.dumps({"ok": False, "results": [
+                    {"name": "screenshot_monitor", "result": {"ok": True}},
+                    {"name": "click", "result": {"ok": False, "error": "target expired"}}]})},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,abc"}},
+            ]},
+            {"role": "user", "content": "Correction: the left panel, not the right."},
+        ])
+        active = messages[-4:]
+        self.assertTrue(compact_history(messages, lambda *_: {"content": json.dumps(dict(
+            durable_additions=[], durable_updates=[], durable_removals=[], working_summary="Old work done."))},
+            self._context_size, 1, keep_recent=1))
+        self.assertEqual(messages[-4:], active)
+
     def test_completed_failed_tool_interaction_is_summarized_with_diagnostic(self) -> None:
         messages = self._large_history()
         failure = [
