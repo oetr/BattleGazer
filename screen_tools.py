@@ -211,8 +211,8 @@ class RegionWatch:
 
 def validate_watcher(spec):
     kind = spec["kind"]
-    fields = {"monitor", "region", "fps"}
-    crop = {k: spec.get(k) for k in ("monitor", "region")}
+    fields = {"monitor", "region", "fps", *CAPTURE_FIELDS}
+    crop = {k: spec[k] for k in ("monitor", "region", *CAPTURE_FIELDS) if k in spec}
     if kind != "region_watcher":
         fields.update(("color", "tolerance"))
         if kind == "color_watcher" or "color" in spec:

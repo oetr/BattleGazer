@@ -235,6 +235,65 @@ class PythonDesktopTests(unittest.TestCase):
         self.assertEqual(desktop._capture_region.call_count, 3)
         self.assertTrue(overlay.isVisible())
 
+    def test_watchers_share_only_equivalent_views_and_can_react_to_art(self):
+        from gaze_overlay import paint_annotation
+        from task_layers import LayerTasks
+
+        desktop = self.frame_desktop()
+        desktop.overlay.task_layers = {}
+        tasks = desktop.tasks = LayerTasks(desktop, paint_annotation)
+        self.addCleanup(tasks.close)
+        desktop.conversation_window.clown_vision_enabled.return_value = True
+        target = (123, 456, "Player")
+        desktop.task_target = Mock(return_value=target)
+        desktop.task_tap = Mock()
+        desktop.capture_monitor = Mock(wraps=desktop.capture_monitor)
+        art = tasks.start(dict(kind="drawing", elements=[dict(type="line", color="blue", stroke_width=8,
+                                                               x1=0, y1=2, x2=20, y2=2)]))
+        layer = f"task:{art.id}"
+        crop = dict(kind="color_watcher", monitor=0, region=[0, 0, 3, 2], tolerance=0)
+        watchers = [tasks.start(dict(crop, color="red")),
+                    tasks.start(dict(crop, color="blue", layers=[layer, "desktop"])),
+                    tasks.start(dict(crop, color="blue", layers=["desktop", layer], color_mode="original")),
+                    tasks.start(dict(crop, color="#69ff00", layers=[layer, "desktop"], color_mode="inherit")),
+                    tasks.start(dict(crop, color="blue", layers=[layer])),
+                    tasks.start(dict(crop, color="blue", layers=[layer], press="x"))]
+        tap = watchers[-1]
+        tap.target = target
+        tasks.approve(tap.id, 1, target)
+        tasks.frame(None)
+        for task in watchers:
+            self.assertEqual(task.detector.measurements, {"coverage_pct": 100}, task.error)
+        self.assertEqual(desktop.capture_monitor.call_count, 5)
+        self.assertEqual(desktop._capture_region.call_count, 3)
+        self.assertEqual(tap.last_event["tap"], "sent")
+        desktop.task_tap.assert_called_once()
+        self.assertIsNone(tap.approved_at)
+        self.assertEqual(tap.describe(tasks.clock())["color_mode"], "original")
+
+    @unittest.skipUnless(Path("/usr/bin/bwrap").exists(), "needs Bubblewrap")
+    def test_on_frame_receives_only_selected_recolored_rgba(self):
+        from gaze_overlay import paint_annotation
+        from task_layers import LayerTasks
+
+        desktop = self.frame_desktop()
+        desktop.overlay.task_layers = {}
+        tasks = desktop.tasks = LayerTasks(desktop, paint_annotation)
+        self.addCleanup(tasks.close)
+        desktop.overlay.annotation_canvas.setPixelColor(2, 4, QColor("blue"))
+        spec = dict(kind="custom_python", monitor=0, hook="on_frame", region=[2, 4, 2, 1],
+                    layers=["annotations"], color_mode="clown",
+                    code="def on_frame(ctx): return {'state': {'row': ctx['frame'][0].tolist()}}")
+        with self.assertRaises(ValueError):
+            tasks.start(dict(spec, layers=["clown"]))
+        callback = tasks.start(spec)
+        tasks.frame(None)
+        tasks.inflight[callback.id][2].result(timeout=3)
+        tasks.collect_callbacks()
+        self.assertEqual(callback.state["row"][0], [105, 255, 0, 255])
+        self.assertEqual(callback.state["row"][1][3], 0)
+        desktop._capture_region.assert_not_called()
+
     def test_tap_requires_the_approved_window_at_capture_even_with_a_shared_crop(self):
         from task_layers import LayerTasks
 

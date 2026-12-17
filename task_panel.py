@@ -119,8 +119,12 @@ class TaskPanel(QWidget):
         self.approve.hide()
         if t:
             description = f"{t['kind']} · {t['delivery']}"
+            if "z_index" in t:
+                description += f" · z {t['z_index']}"
             if "region" in t:
+                layers = ", ".join(name[:13] for name in t["layers"])
                 description += f" · monitor {t['monitor']} {t['region']}"
+                description += f" · layers: {layers} · colors: {t['color_mode']}"
             if t["error"]:
                 description += f" · {t['error']}"
             if "requested_key" in t and enabled and t["status"] == "running":

@@ -307,8 +307,8 @@ CAPTURE_SCHEMA = {
     "layers": {"type": "array", "minItems": 1, "items": {"type": "string"},
                "description": "Select desktop, annotations, temporary, tasks (all drawings by tasks), or task:<id>. "
                               "Display order wins. Omit desktop for transparency. Hidden drawings contribute no pixels."},
-    "color_mode": {"type": "string", "enum": list(COLOR_MODES),
-                   "description": "After composition: inherit Clown Vision (default), original or clown."},
+    "color_mode": {"type": "string", "enum": list(COLOR_MODES), "default": "inherit",
+                   "description": "After composition: inherit Clown Vision, original or clown."},
 }
 ACTION_TOOLS = [
     tool("thinking_about", "Tell the user briefly what you are doing or what you will do next; share progress, not private reasoning.", {
@@ -459,12 +459,14 @@ def task_tools(profile, python_enabled=False):
                    "transition, batched after 10 events or 5 seconds. Restore is opt-in.")
     if desktop:
         kinds.extend(["pointer_trail", *screen_tools.WATCHERS])
+        fields.update(CAPTURE_SCHEMA, color_mode={**CAPTURE_SCHEMA["color_mode"], "default": "original"})
         fields.update(CONDITION_FIELDS, press={"type": "string", "description": "Color watcher only: request one letter, digit, arrow or space on next match. Requires local approval in Tasks for one tap within 30s; never assume approval."},
                       fps={"type": "integer", "minimum": 1, "maximum": 5},
                       delay_ms={"type": "integer", "minimum": 0, "maximum": 3000},
                       stall_ms={"type": "integer", "minimum": 1000}, min_pixels={"type": "integer", "minimum": 1})
         description += (" Trail delay_ms defaults to 340. Watchers require monitor and region [x,y,w,h], "
-                        "default 2 fps. Region: min_pixels; color: color and optional min_percent; progress: "
+                        "default 2 fps. Frame tasks accept mode or layers, and color_mode (default original). "
+                        "Region: min_pixels; color: color and optional min_percent; progress: "
                         "tight left-to-right fill crop, supply fill color or start partially filled, stall_ms default 30000.")
     if desktop and python_enabled:
         kinds.append("custom_python")

@@ -300,8 +300,9 @@ class LayerTasks(TaskManager):
         desktop = self.desktop
         monitor = task.spec["monitor"]
         x, y, w, h = task.spec["region"]
+        layers, color = task.capture
         # A shared observation has no proof of focus at the instant of capture.
-        key = monitor, x, y, w, h, task.id if "press" in task.spec else None
+        key = monitor, x, y, w, h, layers, color, task.id if "press" in task.spec else None
         grant = None
         bridge = desktop.control_bridge
         stopped = bridge.cancelled
@@ -321,7 +322,8 @@ class LayerTasks(TaskManager):
         if cancelled():
             return None
         if key not in self.captures:
-            request = dict(generation=bridge.generation, x=x, y=y, width=w, height=h)
+            request = dict(generation=bridge.generation, x=x, y=y, width=w, height=h,
+                           layers=sorted(layers), color_mode=color)
             try:
                 result = desktop.capture_monitor(monitor, request=request, raw=True, check_task=check_task)
             except InterruptedError:

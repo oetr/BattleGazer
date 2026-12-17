@@ -9,7 +9,7 @@ import math
 import time
 import uuid
 
-from desktop_control import TASK_Z, ToolProfile, validate_z_index
+from desktop_control import CAPTURE_FIELDS, TASK_Z, ToolProfile, capture_options, validate_z_index
 from screen_tools import TaskDetector, WATCHERS, validate_watcher
 from python_sandbox import validate_script
 from task_callbacks import HOOKS, validate_state
@@ -56,7 +56,7 @@ def validate_spec(spec, profile, python_enabled=False):
             raise ValueError("Expected on_tick, on_frame or on_event")
         if spec["hook"] == "on_frame":
             validate_watcher({**spec, "kind": "region_watcher"})
-            allowed.add("region")
+            allowed.update(("region", *CAPTURE_FIELDS))
         if spec["hook"] == "on_event":
             allowed.add("source_id")
             label(spec.get("source_id"), "source_id")
@@ -157,6 +157,10 @@ class Task:
     def z_index(self):
         return self.spec.get("z_index", TASK_Z)
 
+    @property
+    def capture(self):
+        return capture_options(self.spec, "original")
+
     def seconds(self, now):
         return self.elapsed + (now - self.since if self.status == "running" else 0)
 
@@ -175,7 +179,8 @@ class Task:
         if not self.detector:
             info["z_index"] = self.z_index
         if "region" in spec:
-            info.update(region=spec["region"])
+            layers, color = self.capture
+            info.update(region=spec["region"], layers=sorted(layers), color_mode=color)
         if self.detector:
             info.update(measurements=self.detector.measurements)
         if "press" in spec:

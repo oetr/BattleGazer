@@ -181,7 +181,8 @@ class LayerTests(unittest.TestCase):
         def capture(monitor, *, request, raw, check_task):
             check_task()
             self.assertTrue(raw)
-            self.assertEqual(request, dict(generation="current", x=8, y=12, width=100, height=4))
+            self.assertEqual(request, dict(generation="current", x=8, y=12, width=100, height=4,
+                                           layers=["desktop"], color_mode="original"))
             return dict(monitor=monitor, region=request, width=100, height=4, pixel_format="RGBA",
                         pixels=bar.tobytes(), captured_at=self.now)
 
