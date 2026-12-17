@@ -68,7 +68,7 @@ class PythonDesktopTests(unittest.TestCase):
         canvas = QImage(640, 480, QImage.Format.Format_ARGB32_Premultiplied)
         canvas.fill(Qt.GlobalColor.transparent)
         desktop.overlay = Mock(annotation_canvas=canvas, temporary_canvas=None, has_annotations=False,
-                               gaze_point=None, flash_rect=None)
+                               gaze_point=None, flash_rect=None, overlays_cover=Mock(return_value=False))
         def capture(x, y, width, height):
             frame = QImage(width, height, QImage.Format.Format_RGB32)
             frame.fill(QColor("red"))
@@ -91,6 +91,31 @@ class PythonDesktopTests(unittest.TestCase):
             frame = desktop.capture_monitor(0, request=dict(x=0, y=0, width=3, height=2), raw=True)
         self.assertEqual(frame["captured_at"], 0.101)
         desktop.overlay.show.assert_called_once()
+
+    def test_cleared_annotations_are_excluded_even_before_repaint(self):
+        desktop = self.frame_desktop()
+        overlay = desktop.overlay = GazeOverlay(self.app.primaryScreen(), desktop.geometry)
+        self.addCleanup(overlay.close)
+        overlay.show()
+        for temporary in (False, True):
+            with self.subTest(temporary=temporary):
+                desktop.draw_overlay(dict(monitor=0, elements=[dict(type="line", color="red", stroke_width=8,
+                                                                     x1=0, y1=2, x2=20, y2=2)]), temporary=temporary)
+                painted = overlay.grab().toImage()
+                self.assertEqual(painted.pixelColor(1, 1), QColor("red"))
+                desktop.clear_overlays(temporary=temporary)
+
+                def capture(x, y, width, height):
+                    pixels = painted.copy(0, 0, width, height)
+                    if not overlay.isVisible():
+                        pixels.fill(QColor("blue"))
+                    return pixels
+
+                desktop._capture_region = capture
+                frame = desktop.capture_monitor(0, request=dict(x=0, y=0, width=3, height=2), raw=True)
+                self.assertEqual(frame["pixels"], bytes([0, 0, 255, 255]) * 6)
+                overlay.grab()
+                self.assertFalse(overlay.overlays_cover(QRect(0, 0, 3, 2)))
 
     def test_removed_task_cannot_trigger_a_color_match_before_repaint(self):
         from gaze_overlay import paint_annotation

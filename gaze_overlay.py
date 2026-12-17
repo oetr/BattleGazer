@@ -1410,7 +1410,7 @@ class GazeOverlay(QWidget):
         self.annotation_canvas.fill(Qt.GlobalColor.transparent)
         self.temporary_canvas: QImage | None = None
         self.task_layers = {}
-        self.painted_tasks = QRegion()
+        self.painted_overlays = QRegion()
         self.protect_controls = False
         self.protected_window: QWidget | None = None
         self.has_annotations = False
@@ -1442,14 +1442,17 @@ class GazeOverlay(QWidget):
             for image, point, clip in parts:
                 yield QRect(point, image.size()).intersected(clip)
 
-    def tasks_cover(self, rect: QRect) -> bool:
-        # update() schedules painting. Moved or removed pixels can still be on screen.
-        return self.painted_tasks.intersects(rect) or any(rect.intersects(r) for r in self.task_rects())
+    def overlays_cover(self, rect: QRect) -> bool:
+        # update() schedules painting. Moved or cleared pixels may still be on screen.
+        return self.painted_overlays.intersects(rect) or any(rect.intersects(r) for r in self.task_rects())
 
     def paintEvent(self, event: object) -> None:
         painter = QPainter(self)
-        if not self.painted_tasks.isEmpty():
-            self.painted_tasks = self.painted_tasks.subtracted(event.region())
+        if (self.has_annotations or self.temporary_canvas is not None
+                or self.gaze_point is not None or self.flash_rect is not None):
+            self.painted_overlays = self.painted_overlays.united(event.region())
+        elif not self.painted_overlays.isEmpty():
+            self.painted_overlays = self.painted_overlays.subtracted(event.region())
         if not self.protect_controls:
             painter.drawImage(0, 0, self.annotation_canvas)
         if self.temporary_canvas is not None or self.task_layers or self.protect_controls:
@@ -1464,7 +1467,7 @@ class GazeOverlay(QWidget):
                 painter.drawImage(0, 0, self.temporary_canvas)
             paint_layers(painter, self.task_layers)
             for rect in self.task_rects():
-                self.painted_tasks = self.painted_tasks.united(rect)
+                self.painted_overlays = self.painted_overlays.united(rect)
             painter.restore()
         if self.gaze_point is not None:
             sx, sy, sw, sh = self.screen_bounds
@@ -2303,7 +2306,7 @@ class OverlayApplication:
             raise ValueError("Raw captures are limited to 4096*2160 pixels; request a smaller crop")
         layers = getattr(self, "tasks", None)
         layers = layers.layers if layers is not None else None
-        covered = raw and layers is not None and self.overlay.tasks_cover(QRect(*overlay_local_rect(rect, self.geometry)))
+        covered = raw and self.overlay.overlays_cover(QRect(*overlay_local_rect(rect, self.geometry)))
         if mode == "overlays":
             image = None
             captured_at = time.monotonic()
