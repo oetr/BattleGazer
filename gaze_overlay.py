@@ -555,10 +555,16 @@ class DesktopControlBridge(QObject):
                     self.buttons.stop(envelope["request"].get("mouse_turn"))
                     self.stop_inputs()
             self.controller.desktop.clear_overlays(temporary=True)
-        elif result.get("cancelled"):
-            result.update(stop_reason="cancelled", elapsed_ms=round((time.monotonic() - job.started) * 1000))
+        else:
+            # An atomic capture or tap can finish after the worker's deadline.
+            result["elapsed_ms"] = round((time.monotonic() - job.started) * 1000)
+            if result.get("cancelled"):
+                result["stop_reason"] = "cancelled"
+            if job.capture_id != result.get("frames_examined"):
+                result["frames_captured"] = job.capture_id
             if job.label == "react_to_screen":
-                result["actions"] = envelope.get("taps", 0)
+                keys = envelope.get("taps", [])
+                result.update(actions=len(keys), keys=keys)
         self.finish(envelope, job.with_capture_cost(result))
 
     def set_enabled(self, enabled: bool) -> None:
@@ -756,7 +762,7 @@ class DesktopControlBridge(QObject):
                     if command in CAPTURE_TOOLS:
                         response = job.register_frame(response)
                     elif command == "keys" and job.label == "react_to_screen":
-                        self.job_envelope["taps"] = self.job_envelope.get("taps", 0) + 1
+                        self.job_envelope.setdefault("taps", []).extend(request["keys"])
         except Exception as exc:
             response = {"ok": False, "error": str(exc)}
         self.finish(envelope, response)

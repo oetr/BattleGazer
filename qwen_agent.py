@@ -983,7 +983,7 @@ class TurnMetrics:
             self.tool_seconds += seconds  # Sum of worker times; parallel actions overlap.
             self.python_runs += name == "run_python"
             if name in SCREEN_TOOLS:
-                self.native_frames += result.get("frames_examined", 0)
+                self.native_frames += result.get("frames_captured", result.get("frames_examined", 0))
             if name == "react_to_screen":
                 self.reaction_taps += result.get("actions", 0)
             if name in JOB_TOOLS:
@@ -1421,9 +1421,10 @@ def tool_details(name: str, arguments: dict[str, object], result: dict[str, obje
         if result.get("error"):
             return str(result["error"])
         if name == "react_to_screen":
-            return f"{result.get('actions', 0)} taps · {result.get('stop_reason', 'stopped')}"
+            taps = result.get("actions", 0)
+            return f"{taps} tap{'s' if taps != 1 else ''} · {result.get('stop_reason', 'stopped')}"
         if name == "watch_region" and "change_count" in result:
-            return f"{result['change_count']} changes in {result['frames_examined']} frames"
+            return f"Changes: {result['change_count']} · frames: {result['frames_examined']}"
         return f"{name.replace('_', ' ')} · {monitor(arguments.get('monitor'))}"
     if name in ("screenshot_gaze", "screenshot_pointer"):
         center_name = "gaze" if name == "screenshot_gaze" else "pointer"

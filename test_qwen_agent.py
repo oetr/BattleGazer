@@ -839,7 +839,7 @@ class QwenAgentTests(unittest.TestCase):
                 def send(request):
                     sent.append(request)
                     if request["command"] == "react_to_screen":
-                        return dict(ok=False, cancelled=True, actions=1, screenshot_pixels=2400, frames_examined=2)
+                        return dict(ok=False, cancelled=True, actions=1, screenshot_pixels=2400, frames_captured=2)
                     return dict(ok=True, screenshot_pixels=1200, frames_examined=1)
 
                 run_turn(history, ask, lambda name, args: qwen_agent.call_desktop(name, args, send),

@@ -117,7 +117,23 @@ class PythonDesktopTests(unittest.TestCase):
         result = self.result(run)
         self.assertEqual((result["stop_reason"], result["actions"], result["screenshot_pixels"]),
                          ("cancelled", 0, 6))
+        self.assertEqual(result["frames_captured"], 1)
         desktop.press_keys.assert_not_called()
+
+    def test_completed_tap_is_counted_even_if_the_worker_times_out_during_delivery(self):
+        desktop = self.frame_desktop()
+
+        def slow_tap(*args, **kwargs):
+            time.sleep(0.3)
+            return {}
+
+        desktop.press_keys = Mock(side_effect=slow_tap)
+        args = dict(monitor=0, rules=[dict(region=[0, 0, 3, 2], color="red", press="k")],
+                    max_actions=2, stall_timeout_ms=200)
+        result = self.result(self.request("react_to_screen", arguments=args))
+        desktop.press_keys.assert_called_once()
+        self.assertEqual((result["stop_reason"], result["actions"], result["keys"]), ("stalled", 1, ["k"]))
+        self.assertGreaterEqual(result["elapsed_ms"], 300)
 
     def test_takeover_stops_reaction_and_rejects_late_work_from_the_turn(self):
         desktop = self.frame_desktop()
