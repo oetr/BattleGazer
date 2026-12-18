@@ -20,6 +20,7 @@ QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background:transp
 STYLE = SCROLL_STYLE + '''
 QWidget { background:#131b25; color:#e7edf5; }
 QFrame[role="card"] { background:#1c2734; border:1px solid #354555; border-radius:10px; }
+QFrame[role="actions"] { background:#192431; border-top:1px solid #354555; }
 QWidget[role="content"], QLabel, QCheckBox { background:transparent; }
 QCheckBox { spacing:8px; padding:4px 2px; border:1px solid transparent; border-radius:5px; }
 QCheckBox::indicator { width:18px; height:18px; }

@@ -4,7 +4,7 @@ from dataclasses import replace
 from itertools import groupby
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtWidgets import QCheckBox, QLineEdit, QPushButton, QSpinBox, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QCheckBox, QFrame, QHBoxLayout, QLineEdit, QPushButton, QSpinBox, QVBoxLayout, QWidget
 
 from conversation_panel import CheckBox, ConversationPanel, card, label, line, scale_type
 from permissions import AGENT, NAMES, WRITES, keyboard_keys
@@ -178,6 +178,8 @@ class PermissionPanel(ConversationPanel):
         self.page = None
         self.group = 'Recipient'
         self.deferred = set()
+        self.request_owner = None
+        self.footer = None
         self.drafts = {}
         self.detail = None
         self.version = None
@@ -203,6 +205,15 @@ class PermissionPanel(ConversationPanel):
         self.page, self.detail = page, detail
         self.refresh(force=True)
 
+    def action_bar(self):
+        self.footer = QFrame()
+        self.footer.setProperty('role', 'actions')
+        self.layout().addWidget(self.footer)
+        row = QHBoxLayout(self.footer)
+        row.setContentsMargins(12, 8, 12, 8)
+        row.setSpacing(8)
+        return row
+
     def button(self, row, text, action, role=''):
         button = QPushButton(text)
         button.setProperty('role', role)
@@ -211,7 +222,8 @@ class PermissionPanel(ConversationPanel):
         version = self.store.version
 
         def click():
-            if self.overlay.active is not self or not self.scroll.isAncestorOf(button) or version != self.store.version:
+            current = self.scroll.isAncestorOf(button) or (self.footer and self.footer.isAncestorOf(button))
+            if self.overlay.active is not self or not current or version != self.store.version:
                 self.refresh()
                 return
             try:
@@ -247,6 +259,11 @@ class PermissionPanel(ConversationPanel):
                 if draft.editors:
                     position = 0  # Show the new terms, not the previous approval position.
                 del self.drafts[key]
+        # Retire the action bar with its form; a held press must never change targets.
+        if self.footer is not None:
+            self.footer.hide()
+            self.footer.setParent(self.scroll.widget())
+            self.footer = None
         old = self.scroll.takeWidget()
         if old:
             old.setEnabled(False)
@@ -270,7 +287,7 @@ class PermissionPanel(ConversationPanel):
         layout.setContentsMargins(16, 10, 16, 10)
         self.error = label(layout, '', 'warning')
         self.error.hide()
-        if self.page:
+        if self.page == 'Overview':
             heading = line(layout)
             label(heading, 'Permissions', 'title')
             heading.addStretch()
@@ -278,8 +295,21 @@ class PermissionPanel(ConversationPanel):
         if page == 'Requests':
             if not requests:
                 label(layout, 'No pending requests.', 'muted')
-            for request in requests:
-                self.request(card(layout), request)
+            else:
+                index = next((i for i, r in enumerate(requests) if r.owner == self.request_owner), 0)
+                request = requests[index]
+                if self.request_owner != request.owner:
+                    position = 0
+                self.request_owner = request.owner
+                if len(requests) > 1:
+                    row = line(layout)
+                    label(row, f'Request {index + 1} of {len(requests)}', 'accent')
+                    row.addStretch()
+                    def advance():
+                        self.request_owner = requests[(index + 1) % len(requests)].owner
+                        self.refresh(force=True)
+                    self.button(row, 'Next request →', advance)
+                self.request(layout, request)
         elif page == 'History':
             for e in reversed(p.history):
                 if e['event'] == 'Pending':
@@ -292,10 +322,11 @@ class PermissionPanel(ConversationPanel):
             box = card(layout)
             label(box, 'Approved but paused  ·  ' + recipient(ready.request), 'warning')
             label(box, ready.terms.describe())
-            row = line(box)
-            self.start(row, ready)
+            row = self.action_bar()
             self.button(row, 'Later', lambda: self.defer(ready))
             self.button(row, 'Manage', lambda: self.show_page('Overview', ready))
+            row.addStretch()
+            self.start(row, ready)
         else:
             self.overview(layout)
         layout.addStretch()
@@ -329,7 +360,6 @@ class PermissionPanel(ConversationPanel):
             layout.addWidget(check)
             label(layout, t.describe().split(' · ', 1)[1], 'warning' if t.kind in WRITES else 'muted')
             options.append((check, t, limits(layout, t, draft)))
-        row = line(layout)
         def selected():
             return [get() for check, _, get in options if check.isChecked()]
         def decide(terms):
@@ -337,27 +367,23 @@ class PermissionPanel(ConversationPanel):
                 raise ValueError('Agent stopped')
             self.store.decide(req, terms)
             self.show_page(None)
+        row = self.action_bar()
+        self.button(row, 'Reject', lambda: decide([]))
+        row.addStretch()
+        self.button(row, 'Later', lambda: self.defer(req))
         approve = self.button(row, '', lambda: decide(selected()), 'approve')
         def title():
             chosen = [t for check, t, _ in options if check.isChecked()]
             approve.setEnabled(bool(chosen) and not self.bridge.stopped)
             names = [NAMES[t.kind] for t in chosen]
-            if not names:
-                approve.setText('Select a permission')
-            elif len(names) == 1 and chosen[0].kind == 'capture' and chosen[0].total == 1:
+            if len(names) == 1 and chosen[0].kind == 'capture' and chosen[0].total == 1:
                 approve.setText('Allow one screenshot')
-            elif len(names) == 1:
-                approve.setText('Allow ' + names[0])
             else:
-                approve.setText(f'Allow {len(names)} selected permissions')
+                approve.setText('Allow 1 permission' if len(names) == 1 else f'Allow {len(names)} permissions')
             approve.setToolTip(' · '.join(names))
         for check, _, _ in options:
             check.toggled.connect(title)
         title()
-        row = line(layout)
-        row.addStretch()
-        self.button(row, 'Later', lambda: self.defer(req))
-        self.button(row, 'Reject', lambda: decide([]), 'danger')
 
     def start(self, row, g):
         text = 'Start ' + START_TARGETS[g.terms.kind]

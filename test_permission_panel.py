@@ -38,6 +38,33 @@ class NativeConsent(unittest.TestCase):
     def editor(self, kind, name):
         return next(w for w in self.panel.findChildren(kind) if w.accessibleName() == name)
 
+    def approval(self):
+        return next(b for b in self.panel.findChildren(QPushButton) if b.text().startswith('Allow '))
+
+    def test_decisions_stay_reachable_and_cannot_follow_a_switch_to_another_request(self):
+        self.window.resize(480, 400)
+        self.p.current = lambda request: True
+        first = self.p.propose([self.tap, Terms('overlay'), Terms('microphone')])
+        second = self.p.propose([Terms('gaze')], owner='other', label='Watcher')
+        self.panel.refresh()
+        self.app.processEvents()
+        bar = self.panel.scroll.verticalScrollBar()
+        self.assertGreater(bar.maximum(), 0)
+        for position in (bar.maximum(), 0):
+            bar.setValue(position)
+            for b in (self.approval(), self.button('Reject'), self.button('Later')):
+                self.assertIs(self.window.childAt(b.mapTo(self.window, b.rect().center())), b)
+        self.editor(QCheckBox, 'Draw overlays').click()
+        held = self.approval()
+        QTest.mousePress(held, Qt.MouseButton.LeftButton)
+        self.button('Next request →').click()
+        QTest.mouseRelease(held, Qt.MouseButton.LeftButton)
+        self.assertFalse(self.p.grants)
+        self.assertEqual(list(self.p.pending.values()), [first, second])
+        self.button('Reject').click()
+        self.assertEqual(list(self.p.pending.values()), [first])
+        self.assertFalse(self.editor(QCheckBox, 'Draw overlays').isChecked())
+
     def test_expiry_during_approval_preserves_narrowed_contract(self):
         self.p.clock = lambda: 0
         old = Terms('gaze', seconds=1)
@@ -53,7 +80,7 @@ class NativeConsent(unittest.TestCase):
         self.p.clock = lambda: 2
         self.p.expire()
         self.panel.refresh()
-        self.button('Allow Press keys').click()
+        self.approval().click()
         grant, = self.p.grants.values()
         self.assertEqual(grant.terms, Terms.parse(dict(kind='keyboard_write', operations=['tap'],
                                                      keys=['x'], total=3)))
@@ -68,7 +95,7 @@ class NativeConsent(unittest.TestCase):
         self.editor(QSpinBox, 'total').setValue(2)
         self.p.propose([Terms('gaze')], owner='other')
         self.panel.refresh()
-        self.button('Allow Press keys').click()
+        self.approval().click()
         self.assertFalse(self.p.grants)
         self.assertEqual(self.editor(QLineEdit, 'Allowed keys').text(), '')
         self.app.processEvents()
@@ -111,7 +138,7 @@ class NativeConsent(unittest.TestCase):
         self.app.processEvents()
         self.assertTrue(self.editor(QSpinBox, 'total').hasFocus())
         QTest.keyClick(self.app.focusWidget(), Qt.Key.Key_1)
-        self.button('Allow Capture screen').click()
+        self.approval().click()
         self.assertEqual(self.p.require(AGENT, 'capture').terms.total, 1)
 
     def test_refresh_preserves_backward_selections_when_narrowing_limits(self):
@@ -135,7 +162,7 @@ class NativeConsent(unittest.TestCase):
             self.assertTrue(widget.hasFocus())
             QTest.keyClick(widget, Qt.Key.Key_Left, Qt.KeyboardModifier.ShiftModifier)
             QTest.keyClick(widget, Qt.Key.Key_Backspace)
-        self.button('Allow Press keys').click()
+        self.approval().click()
         grant, = self.p.grants.values()
         self.assertEqual((grant.terms.total, grant.terms.keys), (1, ('x',)))
 
@@ -166,7 +193,7 @@ class NativeConsent(unittest.TestCase):
         body = self.panel.scroll.widget()
         next(c for c in body.findChildren(QCheckBox) if c.accessibleName() == 'Draw overlays').click()
         next(c for c in body.findChildren(QSpinBox) if c.accessibleName() == 'rate').setValue(2)
-        self.button('Allow Press keys').click()
+        self.approval().click()
         self.assertIsNone(self.p.get(AGENT, 'keyboard_write'))
         self.button('Start keyboard control').click()
         grant, = self.p.grants.values()
@@ -259,7 +286,7 @@ class NativeConsent(unittest.TestCase):
         self.assertEqual(self.p.pending, {AGENT: first})
         self.assertFalse(self.p.grants)
         self.panel.toggle.click()
-        self.assertTrue(self.button('Allow Press keys').isEnabled())
+        self.assertTrue(self.approval().isEnabled())
 
     def test_select_keys_and_actions_without_widening_the_offer(self):
         self.p.propose([Terms.parse(dict(kind='keyboard_write', operations=['hold', 'tap'],
@@ -269,10 +296,10 @@ class NativeConsent(unittest.TestCase):
         next(c for c in body.findChildren(QCheckBox) if c.text() == 'hold').click()
         keys = next(k for k in body.findChildren(QLineEdit) if k.accessibleName() == 'Allowed keys')
         keys.setText('z')
-        self.button('Allow Press keys').click()
+        self.approval().click()
         self.assertFalse(self.p.grants)
         keys.setText('y')
-        self.button('Allow Press keys').click()
+        self.approval().click()
         grant, = self.p.grants.values()
         self.assertEqual((grant.terms.keys, grant.terms.operations, grant.terms.hold_ms), (('y',), ('tap',), 0))
         self.assertFalse(grant.enabled)
@@ -280,7 +307,7 @@ class NativeConsent(unittest.TestCase):
     def test_press_and_release_cannot_retarget(self):
         self.p.propose([self.tap])
         self.panel.refresh()
-        button = self.button('Allow Press keys')
+        button = self.approval()
         QTest.mousePress(button, Qt.MouseButton.LeftButton)
         self.p.invalidate()
         fresh = self.p.propose([Terms('gaze')])
