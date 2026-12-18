@@ -387,6 +387,29 @@ class TaskContracts(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.tasks.request_access(first.id, [])
 
+    def test_source_edit_prompts_for_only_uncovered_consumer_permissions(self):
+        self.enterContext(patch('live_tasks.LiveWorker'))
+        self.p.configure('custom', [Terms('task'), Terms('overlay')])
+        source = self.tasks.start(dict(kind='live', sources=[], monitor=0, code='def on_frame(ctx): pass'))
+        consumer = self.event_consumer(source)
+        for task in (source, consumer):
+            request = self.tasks.request_access(task.id, [])
+            self.p.decide(request, request.terms)
+        self.tasks.update(source.id, 1, dict(z_index=44))
+        self.assertFalse(self.p.pending)
+        self.tasks.execute('task_update', dict(id=source.id, revision=2, change=dict(
+            action='configure', code='def on_frame(ctx): return None')))
+        source_request = self.p.pending[source.id]
+        self.p.decide(source_request, source_request.terms)
+        self.assertTrue(consumer.waiting)
+        renewal = self.p.pending[consumer.id]
+        self.assertEqual([t.kind for t in renewal.terms], ['python'])
+        self.p.decide(renewal, renewal.terms)
+        self.assertTrue(self.tasks.permitted(consumer))
+        self.assertFalse(consumer.waiting)
+        self.tasks.update(source.id, 3, dict(action='remove'))
+        self.assertFalse(self.p.pending)
+
     def test_withdrawing_source_discards_pending_and_inflight_callback_output(self):
         source = self.stream(True).task
         consumer = self.event_consumer(source)

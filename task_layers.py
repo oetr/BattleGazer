@@ -366,8 +366,11 @@ class LayerTasks(TaskAccess, TaskManager):
             # Only bind new authority once both the revision and its stream manager are current.
             if not old or new.contract_revision != old.contract_revision:
                 self.cover_task(new)
-                for consumer in self.consumers(new):
-                    self.cover_task(consumer)
+                if old and not self.permissions.paused:
+                    # The source edit also replaced each consumer's contract.
+                    # Request only what saved access cannot cover for that revision.
+                    for consumer in self.consumers(new):
+                        self.request_access(consumer.id, [])
             elif (old.status != 'running' and new.status == 'running'
                   and new.id not in self.permissions.pending and not self.permissions.paused):
                 self.request_access(new.id, [])
