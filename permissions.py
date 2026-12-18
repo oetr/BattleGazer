@@ -367,7 +367,8 @@ class Permissions:
 
     @staticmethod
     def _check_pending(previous, revision, missing):
-        if previous and missing and (previous.revision != revision or previous.terms != missing):
+        # Resume appends to the native offer; a retry derives the same terms in task order.
+        if previous and missing and (previous.revision != revision or set(previous.terms) != set(missing)):
             raise ValueError('A request is already pending for this recipient')
 
     def cover(self, terms, owner=AGENT, revision=0, label='Main agent', *, native_watcher=False, pending=None):

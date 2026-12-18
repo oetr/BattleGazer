@@ -183,7 +183,8 @@ class LayerTasks(TaskAccess, TaskManager):
         return compact
 
     def execute(self, name, args):
-        existing = set(self.tasks) if name == 'task_start' else ()
+        # A source edit can advance a consumer's contract independently of its task revision.
+        previous = {key: t.contract_revision for key, t in self.tasks.items()}
         result = super().execute(name, args)
         for item in result.get('tasks', [result]):
             if not item.get('removed'):
@@ -194,7 +195,7 @@ class LayerTasks(TaskAccess, TaskManager):
         if name == 'task_start' or retarget or (name == 'task_update' and self.permissions.rules
                                                and not result.get('removed')):
             task = self.tasks[result['id']]
-            if task.id not in existing and task.contract_revision == task.revision:
+            if previous.get(task.id) != task.contract_revision:
                 self.request_access(task.id, [])
         if name != 'task_list' and (request := self.permissions.pending.get(result['id'])):
             result['pending'] = request.id

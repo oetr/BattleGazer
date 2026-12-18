@@ -170,6 +170,9 @@ class TaskContracts(unittest.TestCase):
         self.assertEqual(resumed.display_status, 'waiting')
         updated = self.p.pending[owner]
         self.assertEqual([t.kind for t in updated.terms], ['keyboard_read', 'python'])
+        version = self.p.version
+        self.assertIs(self.tasks.request_access(owner, []), updated)
+        self.assertEqual(self.p.version, version)
         with self.assertRaises(ValueError):
             self.p.decide(original, original.terms)
         workers.assert_called_once()
@@ -671,6 +674,28 @@ class TaskContracts(unittest.TestCase):
         self.assertFalse(consumer.waiting)
         self.tasks.update(source.id, 3, dict(action='remove'))
         self.assertFalse(self.p.pending)
+
+    def test_agent_resume_does_not_repropose_a_consumers_narrowed_request(self):
+        self.enterContext(patch('live_tasks.LiveWorker'))
+        self.p.configure('custom', [Terms('task'), Terms('overlay')])
+        source = self.tasks.start(dict(kind='live', sources=[], monitor=0, code='def on_frame(ctx): pass'))
+        owner = self.event_consumer(source).id
+        paused = self.tasks.update(owner, 1, dict(action='pause'))
+        for revision in (1, 2):
+            self.tasks.update(source.id, revision, dict(action='configure', code=f'def on_frame(ctx): return {revision}'))
+        self.p.decide(self.p.pending[owner], [])
+        narrow = self.tasks.request_access(owner, [Terms('python', total=2)])
+        self.p.revoke(owner, 'overlay')
+
+        result = self.tasks.execute('task_update', dict(id=owner, revision=paused.revision, change=dict(action='resume')))
+        updated = self.p.pending[owner]
+        self.assertEqual((result['revision'], result['status'], result['pending']), (3, 'waiting', updated.id))
+        self.assertEqual(updated.terms, (*narrow.terms, Terms('overlay', monitor=0)))
+        with self.assertRaises(ValueError):
+            self.p.decide(narrow, narrow.terms)
+        with self.assertRaisesRegex(ValueError, 'already pending'):
+            self.tasks.request_access(owner, [Terms('overlay'), Terms('python', total=3)])
+        self.assertIs(self.p.pending[owner], updated)
 
     def test_withdrawing_source_discards_pending_and_inflight_callback_output(self):
         source = self.stream(True).task
