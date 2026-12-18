@@ -6,7 +6,7 @@ from contextlib import closing
 
 import numpy as np
 from PySide6.QtCore import QRect, Qt
-from PySide6.QtGui import QImage, QPainter, QRegion
+from PySide6.QtGui import QBrush, QImage, QPainter, QRegion
 
 
 from live_spec import check_size, MAX_PIXELS
@@ -186,13 +186,13 @@ class XCapture:
             self.read_budget -= w*h
             if self.read_budget < 0:
                 raise ValueError('Live source read budget exceeded')
+        data = None
         if self.shm is not None:
             try:
                 depth, data = self.shm.read(pixmap.id, x, y, w, h)
             except OSError:
-                self.shm.close()
-                self.shm = None
-        if self.shm is None:
+                pass  # Only retire SHM if the same drawable can be read via Xlib.
+        if data is None:
             # Avoid python-xlib repeatedly growing one very large reply.
             rows = max(1, 1024**2 // w)
             parts = []
@@ -201,6 +201,9 @@ class XCapture:
                 depth = reply.depth
                 parts.append(reply.data)
             data = b''.join(parts)
+            if self.shm is not None:
+                self.shm.close()
+                self.shm = None
         if depth not in (24, 32) or depth not in self.depths or len(data) != 4*w*h:
             raise RuntimeError("Unsupported X11 live image layout")
         fmt = QImage.Format.Format_RGB32 if depth == 24 else QImage.Format.Format_ARGB32_Premultiplied
@@ -279,9 +282,16 @@ class XCapture:
                 if prop and len(prop.value):
                     wallpaper = self.display.create_resource_object("pixmap", int(prop.value[0]))
                     try:
-                        painter.drawImage(rect.topLeft(), self._read(wallpaper, rect))
+                        g = wallpaper.get_geometry()
+                        tile = QRect(0, 0, g.width, g.height)
+                        crop = QRect(rect.x() % g.width, rect.y() % g.height, rect.width(), rect.height())
+                        if tile.contains(crop):
+                            painter.drawImage(rect.topLeft(), self._read(wallpaper, crop))
+                        else:
+                            # The brush repeats in root coordinates, even for an offset monitor crop.
+                            painter.fillRect(rect, QBrush(self._read(wallpaper, tile)))
                     except error.XError:
-                        pass  # Wallpaper was replaced or tiled.
+                        pass  # The wallpaper was replaced during capture.
             for area, opacity, image in reversed(stack):
                 painter.setClipRegion(area)
                 painter.setOpacity(opacity)

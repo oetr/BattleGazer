@@ -117,6 +117,25 @@ class CaptureTests(unittest.TestCase):
         self.assertIsInstance(trap.get_error(), error.BadMatch)
         self.assertEqual(self.capture.grab(monitor, set())[0].pixelColor(0, 0), QColor('blue'))
 
+    def test_tiled_wallpaper_keeps_root_alignment_and_capture_transport(self):
+        from Xlib import Xatom
+
+        root = self.display.screen().root
+        tile = root.create_pixmap(2, 1, self.display.screen().root_depth)
+        gc = tile.create_gc(foreground=0x00ff00)
+        tile.fill_rectangle(gc, 0, 0, 1, 1)
+        gc.change(foreground=0x0000ff)
+        tile.fill_rectangle(gc, 1, 0, 1, 1)
+        gc.free()
+        root.change_property(self.display.intern_atom('_XROOTPMAP_ID'), Xatom.PIXMAP, 32, [tile.id])
+        self.display.sync()
+        shared = self.capture.shm
+        image = self.capture.desktop(QRect(151, 100, 5, 3), set())
+        self.assertEqual([image.pixelColor(x, 2).name() for x in range(5)],
+                         ['#0000ff', '#00ff00', '#0000ff', '#00ff00', '#0000ff'])
+        self.assertEqual(self.capture.window(self.app.id, self.pid).pixelColor(20, 20), QColor('red'))
+        self.assertIs(self.capture.shm, shared)
+
     def test_clean_crop_excludes_only_the_output_without_unmapping(self):
         crop = QRect(10, 6, 40, 30)
         image = self.capture.desktop(crop, set())
