@@ -33,6 +33,7 @@ from python_sandbox import (DEFAULT_SECONDS, MAX_OUTPUT, MAX_PYTHON_KEYS, MAX_SE
                             OBSERVATION_TOOLS, validate_script)
 import screen_tools
 import local_tasks
+from permissions import NAMES, OPERATIONS, Terms
 from conversation_window import ConversationHistory
 from voice_input import SpeechEvent
 
@@ -440,9 +441,61 @@ ACTION_TOOLS = [
 ]
 
 
+PERMISSION_INSTRUCTIONS = (
+    'No session permissions are granted by default. Typed chat and permission_status remain available. '
+    'Ask only for what the current step needs with request_permissions. Prefer a single scoped capture. '
+    'Explain the purpose in chat, never claim to authorize it. The native Permissions controls alone decide. '
+    'Pending is not approval: finish the turn and wait, do not poll or repeat requests. A decision is not a new '
+    'user instruction. Check permission_status before continuing. Continuous input also needs native Start. '
+    'The main agent and each background task have independent grants. Never replay actions blocked by user activity. '
+    'Sandbox jobs need python plus each capability they use. task_start proposes separate task grants. '
+    'Use permission_status(recipient=task id) for trusted usage, blocked attempts, held inputs and health.'
+)
+
+
+def permission_schema(kinds):
+    positive = {'type': 'integer', 'minimum': 1}
+    return {'type': 'array', 'maxItems': len(kinds), 'items': {
+        'type': 'object', 'additionalProperties': False, 'required': ['kind'], 'properties': {
+            'kind': {'type': 'string', 'enum': sorted(kinds)},
+            'seconds': {'type': 'integer', 'minimum': 0, 'maximum': 86400, 'description': '0 = session'},
+            'monitor': MONITOR_SCHEMA, 'region': REGION_SCHEMA, 'window': positive, 'pid': positive,
+            'keys': {'type': 'array', 'items': {'type': 'string'}, 'maxItems': 64},
+            'operations': {'type': 'array', 'items': {'type': 'string', 'enum': sorted(set.union(*OPERATIONS.values()))}},
+            'hold_ms': {**positive, 'maximum': 1000}, 'simultaneous': {'type': 'boolean', 'default': False},
+            'total': positive, 'rate': {**positive, 'maximum': 360}}}}
+
+
+def permission_tools(profile):
+    kinds = (NAMES if profile is ToolProfile.DESKTOP else ['microphone', 'overlay', 'task']
+             if profile is ToolProfile.COMPANION else ['microphone'])
+    who = {'recipient': {'type': 'string', 'description': 'agent (default) or exact task id'}}
+    help_text = ('Propose session contracts; no grant until a native decision. One entry per kind. For an existing '
+                 'task pass its recipient id and [] to request missing grants for the exact current definition.')
+    if profile is ToolProfile.DESKTOP:
+        help_text += (' Capture: monitor with optional region, or window AND pid; omit scope for desktop-wide. '
+                      'Request windows before task_list(windows=true). Input window+pid requires focus. Keyboard '
+                      'needs keys (e.g. ["left","right"], ["*"] only if necessary). operations required for '
+                      'keyboard_write: tap, hold, chord (combinations), type (all keys); mouse_write: click, hold, '
+                      'move (desktop scope), scroll; mouse_read: position, motion, buttons, scroll. hold requires '
+                      'hold_ms. Writes, capture and python default to rate=1/s total=1. Count individual presses. '
+                      'Never request simultaneous control unless explicitly asked.')
+    return [tool('request_permissions', help_text, {**who, 'permissions': permission_schema(kinds)}, ['permissions']),
+            tool('permission_status', 'Inspect recipient grants, pending requests, decisions and task health.', who),
+            tool('restrict_permission', 'Lower a grant rate or total, or restore user priority. Cannot grant or start.',
+                 {**who, 'id': {'type': 'string'}, 'rate': {'type': 'integer'}, 'total': {'type': 'integer'},
+                  'priority': {'type': 'boolean'}}, ['id'])]
+
+
+ACTION_TOOLS.extend([
+    tool('read_input', 'Read only permitted physical state and events since the previous read.',
+         {'device': {'type': 'string', 'enum': ['keyboard', 'mouse']}}, ['device']),
+    tool('screenshot_window', 'Capture only the granted X11 window and PID. No click coordinates.')])
+
+
 LIVE_FIELDS = {
     "output": {**REGION_SCHEMA, "description": "Canvas on destination monitor, [x,y,w,h]; omit for full monitor."},
-    "sources": {"type": "array", "minItems": 1, "maxItems": 16,
+    "sources": {"type": "array", "minItems": 0, "maxItems": 16,
                 "description": "Up to 256 MiB of RGBA inputs per task, 128 MiB per image. Reuse names in views.",
                 "items": {
         "type": "object", "properties": {
@@ -476,7 +529,7 @@ def task_tools(profile, python_enabled=False):
                   color=label, size={"type": "integer", "minimum": 1, "maximum": 128}, image=label,
                   elements={"type": "array", "items": {"type": "object"},
                             "description": "Use draw_overlay elements."})
-    description = ("Start an independent activity; return id and revision immediately. Optional retry key. "
+    description = ("Define an independent activity and propose its grants; waits for native approval. Optional retry key. "
                    "Clock uses strftime format; countdown requires duration_ms. Drawing requires elements; "
                    "picture needs a task_list image name. Delivery defaults to local; immediate wakes on a "
                    "transition, batched after 10 events or 5 seconds. Restore is opt-in.")
@@ -499,6 +552,14 @@ def task_tools(profile, python_enabled=False):
                         "tight left-to-right fill crop, supply fill color or start partially filled, stall_ms default 30000.")
     if desktop and python_enabled:
         kinds.append("custom_python")
+        fields.update(inputs=permission_schema(['keyboard_read', 'keyboard_write', 'mouse_read', 'mouse_write']),
+                      simulate={'type': 'boolean'})
+        description += (' Live: sources=[] for no screen. inputs lists exact input permission terms; simulate=true '
+                        'previews and counts actions without real writes. Actual actions require control mode and grants. '
+                        'ctx.keyboard and ctx.mouse: .is_pressed(name), .pressed, .events (name,value pairs); '
+                        'ctx.mouse.position. Per frame max 16 intents: ctx.keyboard.tap("x"), .set_keys(["left"]) '
+                        '(holds until changed or hold_ms; [] releases), .type(text); ctx.mouse.click("left"), '
+                        '.set_buttons([...]), .move(dx,dy), .scroll(dx,dy). No automatic retry of stale inputs.')
         description += (" For dynamic live compositions add code defining on_frame(ctx); views then optional. "
                         "Persistent isolated globals until edit/hide/pause/stop, NumPy/cv2, no desktop calls; 2s/frame. "
                         "ctx.elapsed_ms, ctx.captured_at (monotonic), s=ctx.sources['work'], s.size=(w,h), "
@@ -532,7 +593,8 @@ def task_tools(profile, python_enabled=False):
                  ["id", "revision", "change"])]
 
 
-ACTION_FUNCTIONS = {d["function"]["name"]: d["function"] for d in ACTION_TOOLS + task_tools(ToolProfile.DESKTOP)}
+ACTION_FUNCTIONS = {d['function']['name']: d['function'] for d in
+                    ACTION_TOOLS + task_tools(ToolProfile.DESKTOP) + permission_tools(ToolProfile.DESKTOP)}
 LISTEN_TOOL = tool("listen", "Wait briefly for newly finalized speech. A timeout is not a deadline for "
                    "the user to finish speaking.", {
                        "silence_timeout_ms": {"type": "integer", "minimum": 0, "maximum": 1000}},
@@ -1631,17 +1693,19 @@ def conversation_profile(profile: ToolProfile, instructions: str) -> ModelProfil
     return ModelProfile(
         "Help the user think things through and answer clear questions directly. You cannot inspect "
         "the live screen or operate other applications. Ask for a description if necessary. "
-        + instructions + "\n\n" + VOICE_INSTRUCTIONS,
+        + instructions + "\n\n" + VOICE_INSTRUCTIONS + "\n\n" + PERMISSION_INSTRUCTIONS,
         "Reconsider the pending response in light of the new user input. Respect corrections, do not "
         "repeat work already started, and do not act on an unfinished thought. You may listen or "
         "yield silently rather than interrupting.",
-        [LISTEN_TOOL, *task_tools(profile), *(item for item in ACTION_TOOLS if profile.allows_action(item["function"]["name"]))],
+        [LISTEN_TOOL, *permission_tools(profile), *task_tools(profile),
+         *(item for item in ACTION_TOOLS if profile.allows_action(item["function"]["name"]))],
     )
 
 
 MODEL_PROFILES = {
-    ToolProfile.DESKTOP: ModelProfile(SYSTEM_PROMPT, RECONSIDERATION_INSTRUCTION, TOOLS, ACTION_FUNCTIONS),
-    ToolProfile.CHAT: conversation_profile(ToolProfile.CHAT, "Your only tool is listening."),
+    ToolProfile.DESKTOP: ModelProfile(SYSTEM_PROMPT + '\n\n' + PERMISSION_INSTRUCTIONS,
+                                      RECONSIDERATION_INSTRUCTION, TOOLS, ACTION_FUNCTIONS),
+    ToolProfile.CHAT: conversation_profile(ToolProfile.CHAT, 'Only microphone permission can be requested.'),
     ToolProfile.COMPANION: conversation_profile(ToolProfile.COMPANION, TASK_INSTRUCTIONS +
         "You are a conversational companion. Sketch spontaneously on the overlay when a diagram "
         "would clarify the discussion. To mark a particular screen location, use known monitor-relative "
@@ -1719,6 +1783,15 @@ def batch_error(steps: list, actions: dict) -> str | None:
                 or not isinstance(step["arguments"], dict)
                 or not set(actions[step["name"]]["parameters"]["required"]).issubset(step["arguments"])):
             return "Each action needs a known name and its required arguments"
+        if step['name'] == 'request_permissions':
+            entries = step['arguments'].get('permissions')
+            if not isinstance(entries, list):
+                return 'Expected permission contracts'
+            try:
+                for entry in entries:
+                    Terms.parse(entry)
+            except ValueError as exc:
+                return str(exc)
         if step["name"] in CAPTURE_TOOLS:
             try:
                 capture_options(step["arguments"])
@@ -2034,7 +2107,7 @@ def run_turn(messages: list[dict[str, object]],
     def finish_call(call: dict[str, object], arguments: dict[str, object], result: dict[str, object]) -> None:
         name = call.get("function", {}).get("name", "")
         call_id = call.get("id", "")
-        if result.get("ok") and name.startswith("screenshot_"):
+        if result.get("ok") and name in CAPTURE_TOOLS:
             result = register_screenshot(result)
         details = tool_details(name, arguments, result)
         suffix = f" — {details}" if details else ""
@@ -2060,13 +2133,15 @@ def run_turn(messages: list[dict[str, object]],
                     f"use click_in_screenshot with capture_id={result.get('capture_id')} and image coordinates "
                     "without adding the region origin. This capture-time observation may become stale.",
                 )
+                if name == 'screenshot_window':
+                    screenshot['content'][0]['text'] = 'Approved window capture; no desktop click coordinates.'
                 if deepseek_screenshots:
                     tool_message["content"] = json.dumps(
                         {key: value for key, value in result.items() if key != "image"},
                         separators=(",", ":"),
                     )
                     screenshot["role"] = "user"
-                    screenshot["content"][0]["text"] = (
+                    screenshot["content"][0]["text"] = screenshot['content'][0]['text'] if name == 'screenshot_window' else (
                         f"Screenshot returned by {name}: monitor={result.get('monitor')}, "
                         f"monitor-relative region={result.get('region')}, capture_id={result.get('capture_id')}. "
                         "Use click_in_screenshot with image pixel positions without adding the region origin; "

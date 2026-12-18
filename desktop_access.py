@@ -73,6 +73,10 @@ class DesktopAccess:
                 self.desktop.clear_overlays(temporary=True)
         if owner != AGENT and b.tasks:
             b.tasks.permissions_changed(owner, kind, event)
+        if b.tasks and not b.stopped and not b.cancelled.is_set() and event in (
+                'Granted', 'Partially granted', 'Rejected', 'Started'):
+            b.tasks.events.push(time.monotonic(), 'immediate', dict(task=owner, event='permission_decision',
+                                decision=event, at=time.time()))
         if any(k in INPUT for _, k in p.grants):
             self.monitor.subscribe(p.grants.values())
         elif event != 'Replaced':

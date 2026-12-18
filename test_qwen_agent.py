@@ -48,6 +48,7 @@ class QwenAgentTests(unittest.TestCase):
                                      "clear_overlays", "set_status", "task_start", "task_list", "task_update"}),
             (ToolProfile.CHAT, {"listen"}),
         ):
+            expected.update({'request_permissions', 'permission_status', 'restrict_permission'})
             voice, requests, dispatched = FakeVoice(), [], []
 
             def call(name, arguments):
