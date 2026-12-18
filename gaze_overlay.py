@@ -521,6 +521,7 @@ class DesktopControlBridge(QObject):
         self.access.keys.clear()
         self.access.holders.clear()
         self.access.scroll = None
+        self.access.sandbox_timers.clear()
         self.finish_typing({"ok": False, "cancelled": True})
         self.finish_motion({"ok": False, "cancelled": True})
         self.controller.desktop.timed_scroller.stop()
@@ -875,7 +876,8 @@ class DesktopControlBridge(QObject):
             elif command == "mouse_down":
                 button = request.get("button")
                 try:
-                    self.buttons.down(button, turn, self.controller.desktop.assert_mouse_target_allowed)
+                    self.buttons.down(button, turn, self.controller.desktop.assert_mouse_target_allowed,
+                                      sandbox=job is not None)
                 except Exception:
                     # A queued drag must not move a button already held by the user.
                     self.mouse_cutoff = time.monotonic_ns()

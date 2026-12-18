@@ -20,6 +20,7 @@ class DesktopAccess:
         self.keys = {}
         self.timed_button = None
         self.scroll = None
+        self.sandbox_timers = set()
         self.updated = lambda owner, kind, event: None
         p.prepare = self.prepare
         p.changed = self.changed
@@ -52,6 +53,7 @@ class DesktopAccess:
         else:
             self.scroll = None
             self.timed_button = None
+            self.sandbox_timers.clear()
             b.finish_motion(dict(ok=False, cancelled=True))
             b.buttons.stop()
             self.desktop.mouse_hold.stop()
@@ -79,6 +81,16 @@ class DesktopAccess:
         if owner == AGENT and kind:
             if b.active_job and event != 'Consumed':
                 b.finish_job(b.active_job, dict(ok=False, cancelled=True))
+            if kind == 'python' and event != 'Consumed':
+                # Successful scripts may leave a turn-owned drag or a final timer tick.
+                b.buttons.stop_sandbox()
+                if 'click' in self.sandbox_timers:
+                    self.desktop.mouse_hold.stop()
+                    self.timed_button = None
+                if 'scroll' in self.sandbox_timers:
+                    self.desktop.timed_scroller.stop()
+                    self.scroll = None
+                self.sandbox_timers.clear()
             if kind == 'overlay':
                 self.desktop.clear_overlays()
                 self.desktop.clear_overlays(temporary=True)
@@ -304,11 +316,16 @@ class DesktopAccess:
                     self.sent(g, env['amount'])
                     for k in env.get('held_keys', ()):
                         self.keys[k] = time.monotonic() + env['request']['duration']
-                if env['request']['command'] == 'mouse_down':
-                    self.bridge.buttons.timers[env['request']['button']].start(g.terms.hold_ms)
-                elif env['request']['command'] == 'click':
-                    r = env['request']
-                    self.timed_button = r['button'] if r.get('duration') else None
+                r = env['request']
+                if r['command'] == 'mouse_down':
+                    self.bridge.buttons.timers[r['button']].start(g.terms.hold_ms)
+                elif r['command'] in ('click', 'scroll'):
+                    if env.get('job'):
+                        self.sandbox_timers.add(r['command'])
+                    else:
+                        self.sandbox_timers.discard(r['command'])
+                    if r['command'] == 'click':
+                        self.timed_button = r['button'] if r.get('duration') else None
         if g and not env.get('job'):
             if g.terms.kind not in WRITES or not self.busy(g.terms.kind.split('_')[0]):
                 self.store.finish(g)

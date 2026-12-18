@@ -68,6 +68,7 @@ class MouseHolds(QObject):
         super().__init__()
         self.interrupted = interrupted
         self.held: dict[str, int | None] = {}
+        self.sandbox: set[str] = set()
         self.retrying: set[str] = set()
         self.timers = {button: QTimer(self) for button in MOUSE_BUTTONS}
         for timer in self.timers.values():
@@ -124,7 +125,7 @@ class MouseHolds(QObject):
             except Exception as exc:
                 print(f"Could not close mouse display: {exc}", file=sys.stderr)
 
-    def down(self, button: str, turn: int | None, check_target: Callable[[int, int], None]) -> None:
+    def down(self, button: str, turn: int | None, check_target: Callable[[int, int], None], *, sandbox=False) -> None:
         number = button_number(button)
         if button in self.held:
             raise ValueError(f"{button} mouse button is already down")
@@ -136,6 +137,8 @@ class MouseHolds(QObject):
             check_released(button, pointer.mask)
             # Register cleanup first: XTEST can fail after submitting the press.
             self.held[button] = turn
+            if sandbox:
+                self.sandbox.add(button)
             self.timers[button].start(HOLD_TIMEOUT_MS)
             self.display.xtest_fake_input(X.ButtonPress, number)
             self._sync()
@@ -174,6 +177,7 @@ class MouseHolds(QObject):
                 self._close()
             raise
         self.retrying.discard(button)
+        self.sandbox.discard(button)
         del self.held[button]
         self.timers[button].stop()
         if not self.held:
@@ -197,6 +201,10 @@ class MouseHolds(QObject):
         finally:
             self.drain()
         return True
+
+    def stop_sandbox(self) -> None:
+        for button in list(self.sandbox):
+            self._try_release(button)
 
     def stop(self, turn: int | None = None) -> bool:
         for button, owner in list(self.held.items()):

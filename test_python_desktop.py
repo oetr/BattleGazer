@@ -869,6 +869,21 @@ bg.call('mouse_down', button='left')
         self.assertFalse(self.bridge.buttons.held)
         self.assertTrue(self.request("run_python", mouse_turn=turn, code=code)["response"]["cancelled"])
 
+    @unittest.skipUnless(Path('/usr/bin/bwrap').exists(), 'needs Bubblewrap')
+    def test_revoke_after_script_exit_only_releases_its_own_turn_holds(self):
+        from test_mouse_buttons import fake_pointer
+        fake_pointer(self)
+        self.desktop.assert_mouse_target_allowed = Mock()
+        self.bridge.python_mode = 'control'
+        turn = time.monotonic_ns()
+        code = "import battlegazer as bg\nbg.call('mouse_down', button='left')"
+        result = self.result(self.request('run_python', mouse_turn=turn, code=code))
+        self.assertTrue(result['ok'], result)
+        self.assertTrue(self.request('mouse_down', mouse_turn=turn, button='right')['response']['ok'])
+        self.assertEqual(set(self.bridge.buttons.held), {'left', 'right'})
+        self.bridge.permissions.revoke('agent', 'python')
+        self.assertEqual(list(self.bridge.buttons.held), ['right'])
+
     def test_requires_opt_in_desktop_profile_and_current_generation(self):
         self.assertFalse(self.script("print(1)", timeout=26)["response"]["ok"])
         self.assertFalse(self.request("run_python", generation="old", code="print(1)")["response"]["ok"])
