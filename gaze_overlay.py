@@ -550,7 +550,11 @@ class DesktopControlBridge(QObject):
             job = ScreenJob(name, request.get("arguments"))
         allow_input = self.input_job(name)
         if allow_input:
+            if any(g.request.owner != AGENT and self.access.busy(device)
+                   for device, g in self.access.holders.items()):
+                raise RuntimeError('A task owns active inputs')
             self.controller.desktop.key_hold.stop()
+            self.access.keys.clear()
 
         posted = envelope.get("posted", time.monotonic_ns())
 
@@ -609,6 +613,7 @@ class DesktopControlBridge(QObject):
             if self.python_mode == "control" and not result.get("cancelled"):
                 if result.get("ok"):
                     self.controller.desktop.key_hold.stop()
+                    self.access.keys.clear()
                 else:
                     self.buttons.stop(envelope["request"].get("mouse_turn"))
                     self.stop_inputs()

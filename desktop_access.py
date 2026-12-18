@@ -54,9 +54,15 @@ class DesktopAccess:
 
     def takeover(self, device):
         g = self.holders.get(device)
-        if g and not g.terms.simultaneous:
+        if g and not g.terms.simultaneous and self.busy(device):
             self.release(device)
             g.blocked['physical takeover'] += 1
+
+    def busy(self, device):
+        if device == 'keyboard':
+            return bool(self.keys or self.bridge.typing)
+        return bool(self.bridge.buttons.held or self.bridge.motion or self.desktop.mouse_hold.timer.isActive()
+                    or self.desktop.timed_scroller.timer.isActive())
 
     def changed(self, owner, kind, event):
         b, p = self.bridge, self.store
@@ -170,11 +176,8 @@ class DesktopAccess:
         self.priority(g, submitted)
         held = self.holders.get(device)
         active = self.held(owner)
-        if held and held is not g:
-            if (self.keys or self.bridge.typing) if device == 'keyboard' else (
-                    self.bridge.buttons.held or self.bridge.motion or self.desktop.mouse_hold.timer.isActive()
-                    or self.desktop.timed_scroller.timer.isActive()):
-                g.deny('input owned by another recipient')
+        if held and held is not g and self.busy(device):
+            g.deny('input owned by another recipient')
         duration = r.get('duration', 0)
         amount = 1
         if cmd == 'keys':
@@ -268,6 +271,9 @@ class DesktopAccess:
 
     def after(self, env, response):
         g = env.get('grant')
+        if g and g.terms.kind == 'capture' and (env['cancelled'].is_set() or env['expired'].is_set()
+                                                or self.bridge.generation != env['generation']):
+            response = dict(ok=False, cancelled=True)
         if response.get('ok'):
             for k in env.get('release_keys', ()):
                 self.keys.pop(k, None)
@@ -279,9 +285,9 @@ class DesktopAccess:
                         self.keys[k] = time.monotonic() + env['request']['duration']
                 if env['request']['command'] == 'mouse_down':
                     self.bridge.buttons.timers[env['request']['button']].start(g.terms.hold_ms)
-        if g and not (g.terms.kind in WRITES and (self.keys or self.bridge.buttons.held
-                     or env['request'].get('duration'))) and not env.get('job'):
-            self.store.finish(g)
+        if g and not env.get('job'):
+            if g.terms.kind not in WRITES or not self.busy(g.terms.kind.split('_')[0]):
+                self.store.finish(g)
         return self.filter(response)
 
     def sent(self, g, amount):
@@ -294,13 +300,13 @@ class DesktopAccess:
         self.store.expire()
         self.held(AGENT)
         for device, g in list(self.holders.items()):
+            if not self.busy(device):
+                self.holders.pop(device)
+                self.store.finish(g)
+                continue
             try:
                 focused = self.monitor.focused(g.terms, device == 'mouse')
             except Exception:
                 focused = False
             if not focused:
                 self.release(device)
-            elif device == 'keyboard' and not self.keys and not self.bridge.typing or (
-                    device == 'mouse' and not self.bridge.motion and not self.bridge.buttons.held and
-                    not self.desktop.mouse_hold.timer.isActive() and not self.desktop.timed_scroller.timer.isActive()):
-                self.store.finish(g)

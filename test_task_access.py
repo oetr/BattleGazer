@@ -5,6 +5,8 @@ import time
 from unittest.mock import Mock, patch
 
 from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import QRect
+from desktop_control import CANVAS_Z
 from gaze_overlay import DesktopController, DesktopControlBridge, paint_annotation
 from task_layers import LayerTasks
 from permissions import Permissions
@@ -72,6 +74,43 @@ class TaskContracts(unittest.TestCase):
         self.assertEqual(s.task.usage, {'simulated': 1})
         self.assertNotIn((s.task.id, 'keyboard_write'), self.p.grants)
         self.desktop.press_keys.assert_not_called()
+
+    @unittest.skipUnless(os.path.exists('/usr/bin/bwrap'), 'needs Bubblewrap')
+    def test_isolated_worker_observes_only_approved_keys_and_taps_after_start(self):
+        d = self.desktop
+        d.overlay.winId.return_value = 99
+        d.overlay.canvas_z = CANVAS_Z.copy()
+        d.overlay.temporary_canvas = d.overlay.annotation_canvas = None
+        d.application.screens.return_value = [Mock(geometry=lambda: QRect(*d.geometry), devicePixelRatio=lambda: 1)]
+        monitor = d.control_bridge.access.monitor
+        monitor.open = monitor.sync = Mock()
+        d.press_keys.return_value = {}
+        spec = dict(kind='live', sources=[], monitor=0, output=[0, 0, 80, 60], fps=30, inputs=[
+            dict(kind='keyboard_read', keys=['right']),
+            dict(kind='keyboard_write', operations=['tap'], keys=['x'], total=4, rate=2, simultaneous=True)],
+            code="""def on_frame(ctx):
+    if ctx.keyboard.is_pressed('right') and not ctx.keyboard.is_pressed('a'):
+        ctx.keyboard.tap('x')
+""")
+        owner = self.tasks.execute('task_start', dict(spec=spec))['id']
+        req = self.p.pending[owner]
+        self.p.decide(req, req.terms)
+        g = self.p.grants[owner, 'keyboard_write']
+        monitor.record('keyboard', 'a', True)
+        monitor.record('keyboard', 'right', True)
+        def wait(predicate):
+            end = time.monotonic() + 3
+            while not predicate() and time.monotonic() < end:
+                self.app.processEvents()
+                time.sleep(.002)
+            self.assertTrue(predicate(), self.tasks.tasks[owner].error)
+        wait(lambda: self.tasks.tasks[owner].usage.get('blocked'))
+        d.press_keys.assert_not_called()
+        self.p.manage(g, enabled=True)
+        wait(lambda: g.count)
+        self.assertEqual(d.press_keys.call_args.args[0], ['x'])
+        self.p.invalidate(owner)
+        self.assertFalse(self.tasks.live.streams)
 
     def test_restored_definition_has_no_active_layer(self):
         info = self.tasks.execute('task_start', dict(spec=dict(kind='clock', restore=True)))

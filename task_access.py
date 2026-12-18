@@ -60,7 +60,7 @@ class TaskAccess:
     def health(self, owner):
         task = self.tasks[owner]
         return dict(status='waiting' if task.waiting else task.status, revision=task.revision,
-                    contract_revision=task.contract_revision, metrics=task.metrics.copy(), error=task.error,
+                    contract_revision=task.contract_revision, metrics=task.metrics.copy(), failed=bool(task.error),
                     updated=task.updated, usage=task.usage.copy(), required=[t.describe() for t in contracts(task)])
 
     def request_access(self, owner, terms):
@@ -138,7 +138,9 @@ class TaskAccess:
                     return True
                 reason = result.get('error', 'cancelled')
             usage['blocked'] = usage.get('blocked', 0) + 1
-            usage['last_block'] = reason[:128]
+            usage['last_block'] = reason[:128] if reason in (
+                'stale frame', 'cancelled', 'user priority', 'outside approved focus', 'key outside allowlist',
+                'operation not approved', 'rate limit', 'total limit', 'hold limit') else 'input unavailable'
             return False
 
         for op, value in stream.intents:
