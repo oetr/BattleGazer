@@ -501,7 +501,6 @@ class InputMonitor(QObject):
             repeat = repeat or value and source in self.contacts.get((device, name), ())
             self.contact(device, name, value, source)
         self.until[device] = self.clock() + 1
-        self.takeover(device)
         for reader in self.readers.values():
             t = reader.grant.terms
             if t.kind != device + '_read':
@@ -519,6 +518,8 @@ class InputMonitor(QObject):
                 if value is True:
                     reader.contacts[source] = name
             reader.events.append((name, value))
+        # Cancelling a writer can synchronously drain later edges or focus changes.
+        self.takeover(device)
 
     def yielding(self, device, submitted):
         return bool(self.down[device]) or min(self.clock(), submitted) < self.until[device]

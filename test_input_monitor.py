@@ -56,7 +56,7 @@ class PhysicalInput(unittest.TestCase):
             self.now += 1
             self.assertFalse(self.m.yielding(device, self.now))
 
-    def test_scoped_retry_preserves_only_uninterrupted_verified_holds(self):
+    def scoped_readers(self):
         p = Permissions(ToolProfile.DESKTOP)
         terms = [Terms('keyboard_read', window=5, pid=8, keys=('right',)),
                  Terms('mouse_read', window=5, pid=8, operations=('buttons',))]
@@ -65,7 +65,27 @@ class PhysicalInput(unittest.TestCase):
         self.m.focused = lambda t, pointer: True
         self.m.subscribe(grants)
         self.m.delivery = SimpleNamespace(active=True, windows={5: 8})
+        return grants
 
+    def test_scoped_takeover_keeps_nested_release_and_focus_change_in_order(self):
+        keyboard, mouse = self.scoped_readers()
+
+        def release(device):
+            self.m.takeover = self.stops.append
+            self.m.record(device, 'right', False, (1, 2), delivered=5)
+
+        self.m.takeover = release
+        self.m.record('keyboard', 'right', True, (1, 2), delivered=5)
+        self.m.subscribe([], frozen={keyboard.id, mouse.id})
+        self.m.subscribe([keyboard, mouse])
+        self.assertEqual(self.m.read(keyboard), dict(pressed=[], events=[('right', True), ('right', False)]))
+
+        self.m.takeover = lambda device: self.m.boundary(5)
+        self.m.record('mouse', 'left', True, (1, 3))
+        self.assertEqual(self.m.read(mouse), dict(pressed=[], events=[]))
+
+    def test_scoped_retry_preserves_only_uninterrupted_verified_holds(self):
+        grants = self.scoped_readers()
         for g, device, key in zip(grants, ('keyboard', 'mouse'), ('right', 'left')):
             def edge(pressed):
                 self.m.record(device, key, pressed, (1, 2), delivered=5)
