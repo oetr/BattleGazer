@@ -5,11 +5,12 @@ from types import SimpleNamespace
 
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QCheckBox, QHBoxLayout, QLineEdit, QPushButton, QSpinBox, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (QApplication, QCheckBox, QHBoxLayout, QLabel, QLineEdit,
+                               QPushButton, QSpinBox, QVBoxLayout, QWidget)
 
 from conversation_panel import PanelOverlay
 from desktop_control import ToolProfile
-from permissions import AGENT, Permissions, Terms
+from permissions import AGENT, NAMES, Permissions, Terms
 from permission_panel import PermissionPanel
 
 
@@ -161,6 +162,28 @@ class NativeConsent(unittest.TestCase):
         self.button('Start mouse control').click()
         self.assertFalse(grant.enabled)
         self.assertFalse(self.button('Start mouse control').isEnabled())
+
+    def test_start_identifies_its_permission_without_the_group_heading(self):
+        self.window.resize(480, 400)
+        terms = [Terms('microphone'), Terms('gaze')]
+        self.p.decide(self.p.propose(terms), terms)
+        for grant in self.p.grants.values():
+            self.p.manage(grant, enabled=False)
+        self.panel.toggle.click()
+        self.button('Permission').click()
+        self.app.processEvents()
+        self.assertEqual(self.panel.scroll.horizontalScrollBar().maximum(), 0)
+        starts = [b for b in self.panel.findChildren(QPushButton) if b.text().startswith('Start')]
+        self.assertEqual(len(starts), 2)
+        targets = {}
+        for kind in ('microphone', 'gaze'):
+            button, = [b for b in starts if kind in b.text().lower()]
+            labels = button.parentWidget().findChildren(QLabel)
+            self.assertTrue(any(NAMES[kind] in label.text() for label in labels))
+            targets[kind] = button
+        targets['microphone'].click()
+        self.assertIsNotNone(self.p.get(AGENT, 'microphone'))
+        self.assertIsNone(self.p.get(AGENT, 'gaze'))
 
     def test_overview_press_cannot_start_a_replacement_grant(self):
         self.p.decide(self.p.propose([self.tap]), [self.tap])

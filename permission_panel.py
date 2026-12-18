@@ -10,6 +10,16 @@ from conversation_panel import ConversationPanel, card, label, line
 from permissions import AGENT, NAMES, WRITES, keyboard_keys
 
 
+# Short action labels keep Manage and Revoke on the same row at the minimum width.
+START_TARGETS = {
+    'keyboard_read': 'keyboard monitoring', 'keyboard_write': 'keyboard control',
+    'mouse_read': 'mouse monitoring', 'mouse_write': 'mouse control',
+    'capture': 'screen capture', 'overlay': 'overlay drawing', 'windows': 'window listing',
+    'python': 'sandboxed Python', 'task': 'background task',
+    'microphone': 'microphone transcription', 'gaze': 'camera gaze sharing',
+}
+
+
 def recipient(request):
     if request.owner == AGENT:
         return 'Main agent'
@@ -334,23 +344,22 @@ class PermissionPanel(ConversationPanel):
         self.button(row, 'Reject', lambda: decide([]), 'danger')
 
     def start(self, row, g):
-        text = 'Start ' + g.terms.kind.split('_')[0] + ' control' if g.terms.kind in WRITES else 'Start'
+        text = 'Start ' + START_TARGETS[g.terms.kind]
         def start():
             if not self.bridge.stopped:
                 self.store.manage(g, enabled=True)
-        self.button(row, text, start, 'approve').setEnabled(not self.bridge.stopped)
+        button = self.button(row, text, start, 'approve')
+        button.setAccessibleName(text + ' · ' + recipient(g.request))
+        button.setEnabled(not self.bridge.stopped)
 
     def grant_card(self, layout, g, *, managing=False):
         box = card(layout)
         heading = line(box)
-        name = NAMES[g.terms.kind]
-        title = recipient(g.request) if managing or self.group == 'Permission' else name
-        label(heading, title, 'heading')
+        label(heading, recipient(g.request), 'heading')
         heading.addStretch()
         state = label(heading, '●  Active' if g.enabled else 'Ⅱ  Paused', 'active' if g.enabled else 'warning')
         state.setWordWrap(False)
-        description = g.terms.describe()
-        label(box, description if managing else description.removeprefix(name + ' · '))
+        label(box, g.terms.describe())
         stats = label(box, usage(g.info(self.store.clock()), g.terms.total), 'muted')
         self.stats.append((stats, g))
         if managing:
