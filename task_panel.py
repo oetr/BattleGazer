@@ -58,6 +58,7 @@ class TaskPanel(ConversationPanel):
         self.remove = QPushButton("Remove")
         self.remove.setProperty('role', 'danger')
         self.restore = CheckBox("Restore on launch")
+        self.restore.setToolTip('Restore the task definition. Resume it individually after launch.')
         self.pictures = QPushButton("Pictures…")
         actions = line(self.controls)
         actions.addWidget(self.pause)
@@ -189,8 +190,8 @@ class TaskPanel(ConversationPanel):
         self.restore.setChecked(bool(t and t["restore"]))
         self.visibility.setEnabled(enabled and "draw" in t["permissions"])
         self.visibility.setText("Hide" if not t or t["visible"] else "Show")
-        self.pause.setEnabled(enabled and t["status"] not in ("finished", "waiting"))
-        self.pause.setText("Pause" if not t or t["status"] == "running" else "Resume")
+        self.pause.setEnabled(enabled and t["status"] != "finished")
+        self.pause.setText("Pause" if not t or t["status"] in ("running", "waiting") else "Resume")
         description = ''
         notices = []
         offer, offer_text = None, ""

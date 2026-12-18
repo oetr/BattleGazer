@@ -120,6 +120,19 @@ class TaskContracts(unittest.TestCase):
         self.assertEqual(workers.call_count, 2)
         self.assertIn(task.id, self.tasks.live.streams)
 
+    def test_saving_access_after_ask_restore_requires_individual_resume(self):
+        workers = self.enterContext(patch('live_tasks.LiveWorker'))
+        task = self.tasks.start(dict(kind='live', sources=[], monitor=0, code='def on_frame(ctx): pass', restore=True))
+        record, = self.tasks.snapshot()
+        self.tasks.update(task.id, 1, dict(action='remove'))
+        self.tasks.restore(record)
+        self.assertEqual(self.tasks.health(task.id)['status'], 'suspended')
+        self.p.configure('custom', [Terms('task'), Terms('overlay'), Terms('python')])
+        self.assertFalse(self.p.pending)
+        workers.assert_not_called()
+        self.tasks.update(task.id, 2, dict(action='resume'))
+        workers.assert_called_once()
+
     def test_saving_access_notifies_only_outstanding_requests_and_starts_once(self):
         workers = self.enterContext(patch('live_tasks.LiveWorker'))
         spec = dict(kind='live', sources=[], monitor=0, code='def on_frame(ctx): pass')
@@ -376,6 +389,12 @@ class TaskContracts(unittest.TestCase):
         self.assertFalse(self.p.grants)
         self.assertNotIn(identity, self.tasks.layers)
         self.assertTrue(self.tasks.tasks[identity].waiting)
+        self.assertFalse(self.p.pending)
+        resumed = self.tasks.update(identity, 2, dict(action='resume'))
+        self.assertEqual(resumed.display_status, 'waiting')
+        req = self.p.pending[identity]
+        self.p.decide(req, req.terms)
+        self.assertIn(identity, self.tasks.layers)
 
     def test_local_events_and_script_errors_stay_out_of_agent_reports(self):
         s = self.stream(True)

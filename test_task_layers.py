@@ -76,6 +76,8 @@ class LayerTests(unittest.TestCase):
         restored = LayerTasks(self.desktop, paint_annotation)
         self.addCleanup(restored.close)
         restored.open_store(QSettings(path, QSettings.Format.IniFormat), ["display"])
+        for task in list(restored.tasks.values()):
+            restored.update(task.id, task.revision, {"action": "resume"})
         self.assertEqual(top_color(), QColor("blue"))
         restored.update(blue.id, restored.tasks[blue.id].revision, {"action": "hide"})
         self.assertEqual(top_color(), QColor("red"))

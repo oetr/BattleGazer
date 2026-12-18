@@ -76,7 +76,7 @@ class TaskAccess:
 
     def health(self, owner):
         task = self.tasks[owner]
-        return dict(status='waiting' if task.waiting else task.status, revision=task.revision,
+        return dict(status=task.display_status, revision=task.revision,
                     contract_revision=task.contract_revision, metrics=task.metrics.copy(), failed=bool(task.error),
                     updated=task.updated, usage=task.usage.copy(), required=[t.describe() for t in task.requirements])
 

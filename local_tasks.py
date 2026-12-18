@@ -178,6 +178,10 @@ class Task:
     def seconds(self, now):
         return self.elapsed + (now - self.since if self.status == "running" and not self.waiting else 0)
 
+    @property
+    def display_status(self):
+        return 'waiting' if self.waiting and self.status == 'running' else self.status
+
     def describe(self, now, *, native=False):
         spec = self.spec
         permissions = ["crop"] if self.detector else ["draw"]
@@ -192,7 +196,7 @@ class Task:
         if delivery != "local":
             permissions.append("wake")
         info = dict(id=self.id, revision=self.revision, name=spec.get("name", self.kind), kind=self.kind,
-                    status=self.status, visible=self.visible, permissions=permissions, last_update=self.updated,
+                    status=self.display_status, visible=self.visible, permissions=permissions, last_update=self.updated,
                     delivery=delivery, failed=bool(self.error), restore=spec.get("restore", False))
         if native:
             info.update(last_event=self.last_event, error=self.error)
@@ -226,8 +230,6 @@ class Task:
             info["elapsed_ms"] = int(self.seconds(now) * 1000)
         if self.waiting:
             info['permissions'] = ['waiting for permission']
-            if self.status == 'running':
-                info['status'] = 'waiting'
         return info
 
 

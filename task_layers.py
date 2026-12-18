@@ -141,8 +141,8 @@ class LayerTasks(TaskAccess, TaskManager):
         self.next_save = self.clock() + 10
 
     def restore(self, record):
-        # Remembering access must not start previously running workers on launch.
-        if record['status'] == 'running' and (self.permissions.rules or self.permissions.paused):
+        # Access granted later must not start a restored job either.
+        if record['status'] == 'running':
             record = dict(record, status='suspended')
         super().restore(record)
 
@@ -196,8 +196,8 @@ class LayerTasks(TaskAccess, TaskManager):
             task = self.tasks[result['id']]
             if task.id not in existing and task.contract_revision == task.revision:
                 self.request_access(task.id, [])
-            if request := self.permissions.pending.get(task.id):
-                result['pending'] = request.id
+        if name != 'task_list' and (request := self.permissions.pending.get(result['id'])):
+            result['pending'] = request.id
         if name == "task_list":
             result["restore_errors"] = self.restore_errors
             if args.get("windows"):
@@ -367,6 +367,9 @@ class LayerTasks(TaskAccess, TaskManager):
                 self.cover_task(new)
                 for consumer in self.consumers(new):
                     self.cover_task(consumer)
+            elif (old.status != 'running' and new.status == 'running'
+                  and new.id not in self.permissions.pending and not self.permissions.paused):
+                self.request_access(new.id, [])
             self.refresh(new)
         else:
             self.layers.pop(old.id, None)

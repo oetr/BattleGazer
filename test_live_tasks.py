@@ -139,8 +139,9 @@ def on_frame(ctx):
         saved = self.manager.snapshot()[0]
         self.manager.update(one.id, 1, {'action':'remove'})
         self.manager.restore(saved)
-        self.wait(lambda: one.id in self.manager.layers)
         self.assertEqual(self.manager.tasks[one.id].revision, 2)
+        self.manager.update(one.id, 2, {'action':'resume'})
+        self.wait(lambda: one.id in self.manager.layers)
 
     def test_window_crops_share_a_bounded_read_with_client_local_coordinates(self):
         def capture(requests, excluded):
