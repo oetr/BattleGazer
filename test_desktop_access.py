@@ -125,3 +125,24 @@ class Access(unittest.TestCase):
         self.assertFalse(self.call('keys', keys=['x'], turn_start=old)['ok'])
         self.desktop.press_keys.assert_not_called()
         self.assertTrue(self.call('keys', keys=['x'])['ok'])
+
+    def test_typing_waits_for_rolling_capacity_including_earlier_taps(self):
+        self.p.clock = Mock(return_value=10.)
+        authorize(self.b, [dict(kind='keyboard_write', operations=['type', 'tap'], keys=['*'], rate=10, total=20)])
+        self.assertTrue(self.call('keys', keys=['x'])['ok'])
+        self.desktop.type_text.return_value = {}
+        env = dict(done=Event(), expired=Event(), cancelled=self.b.cancelled, generation=self.b.generation,
+                   request=dict(command='type', text='abcdefghijklmnop'))
+        self.b.execute(env)
+        g = self.p.get(AGENT, 'keyboard_write')
+        for now in (10.8, 10.9):
+            self.p.clock.return_value = now
+            self.b.type_tick()
+            self.assertEqual(g.count, 10)
+            self.assertFalse(env['done'].is_set())
+        self.assertGreaterEqual(self.b.type_timer.interval(), 100)
+        self.p.clock.return_value = 11.
+        self.b.type_tick()
+        self.assertEqual(env['response'], dict(ok=True, characters=16))
+        self.assertEqual(''.join(c.args[0] for c in self.desktop.type_text.call_args_list), 'abcdefghijklmnop')
+        self.assertFalse(g.blocked)

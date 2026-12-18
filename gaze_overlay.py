@@ -18,6 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, ExitStack
 import glob
 import json
+import math
 import os
 import re
 import socket
@@ -479,6 +480,8 @@ class DesktopControlBridge(QObject):
         self.typing: dict[str, object] | None = None
         self.characters = 0
         self.type_timer = QTimer(self)
+        self.type_timer.setSingleShot(True)
+        self.type_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self.type_timer.timeout.connect(self.type_tick)
         self.motion: dict[str, object] | None = None
         self.motion_window = 0
@@ -745,9 +748,18 @@ class DesktopControlBridge(QObject):
             return
         text = envelope["request"]["text"]
         g = envelope['grant']
-        chunk = text[self.characters:self.characters + min(8, g.terms.rate)]
         try:
-            self.access.priority(g, envelope['posted'])
+            self.access.priority(g, envelope['submitted'])
+            if self.typing is not envelope:
+                return
+            now = self.permissions.clock()
+            available = g.terms.rate - g.rate(now)
+            if available <= 0 and g.count < g.terms.total:
+                # Earlier taps and chunks share the same sliding one-second budget.
+                ready = g.recent[-g.terms.rate] + 1
+                self.type_timer.start(max(1, math.ceil((ready - now) * 1000)))
+                return
+            chunk = text[self.characters:self.characters + max(1, min(8, available))]
             self.permissions.check(g, len(chunk))
             result = self.controller.dispatch({"command": "type", "text": chunk})
             if result.get('ok'):
@@ -760,6 +772,8 @@ class DesktopControlBridge(QObject):
         self.characters += len(chunk)
         if self.characters == len(text):
             self.finish_typing({"ok": True})
+        else:
+            self.type_timer.start(22)  # Yield to Stop between chunks, even at 360/s.
 
     @Slot(object)
     def execute(self, envelope: dict[str, object]) -> None:
@@ -883,7 +897,6 @@ class DesktopControlBridge(QObject):
                 else:
                     self.typing = envelope
                     self.characters = 0
-                    self.type_timer.start(max(1, round(1000 * min(8, envelope['grant'].terms.rate) / envelope['grant'].terms.rate)))
                     self.type_tick()
                     return
             else:
