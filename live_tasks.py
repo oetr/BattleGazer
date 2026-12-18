@@ -382,6 +382,7 @@ class LiveEngine(QObject):
         task.asset = None
         self.manager.refresh(task)
         self.changed(task, None)
+        self.desktop.control_bridge.access.refresh_inputs()
 
     def _layout(self):
         screens = checked_screens(self.desktop)

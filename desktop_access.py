@@ -110,10 +110,18 @@ class DesktopAccess:
             if not replacing:
                 self.monitor.close()
             return
-        # A saved read grant outlives the stream. Its event queue must not.
         streams = tasks.live.streams if tasks and tasks.live else ()
-        self.monitor.subscribe(g for (owner, kind), g in p.grants.items()
-                               if (owner == AGENT or owner in streams) and p.get(owner, kind) is g)
+        active, frozen = [], set()
+        for (owner, kind), g in p.grants.items():
+            if kind not in ('keyboard_read', 'mouse_read') or p.get(owner, kind) is not g:
+                continue
+            if owner == AGENT or owner in streams:
+                active.append(g)
+            elif tasks and not self.bridge.cancelled.is_set():
+                task = tasks.tasks.get(owner)
+                if task and task.status == 'failed' and task.visible and not task.waiting:
+                    frozen.add(g.id)
+        self.monitor.subscribe(active, frozen=frozen)
 
     def decision(self, owner, event):
         b = self.bridge

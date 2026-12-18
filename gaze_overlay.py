@@ -502,6 +502,7 @@ class DesktopControlBridge(QObject):
         self.cancelled.set()
         if self.tasks is not None:
             self.tasks.suspend()
+            self.access.refresh_inputs()  # Failed streams aren't transitioned by suspend().
         released = self.buttons.stop()
         if self.active_job is not None:
             self.finish_job(self.active_job, {"ok": False, "cancelled": True})

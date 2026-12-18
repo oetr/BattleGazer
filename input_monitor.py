@@ -199,6 +199,7 @@ class Subscription:
     contacts: dict = field(default_factory=dict)
     epoch: int = 0
     grabbed: bool = False
+    frozen: bool = False
 
     def boundary(self):
         self.events.clear()
@@ -416,8 +417,16 @@ class InputMonitor(QObject):
             return False
         return True
 
-    def subscribe(self, grants):
+    def subscribe(self, grants, *, frozen=()):
         active = {g.id: g for g in grants if g.enabled and g.terms.kind in ('keyboard_read', 'mouse_read')}
+        # Retain only undelivered events under the original grant. Keep watching
+        # focus boundaries, but drain queued native input before a retry can read.
+        resuming = any(r.frozen and key in active for key, r in self.readers.items())
+        for key in frozen:
+            if reader := self.readers.get(key):
+                reader.frozen = True
+                reader.contacts.clear()
+                active[key] = reader.grant
         windows = {g.terms.window for g in active.values() if g.terms.window}
         keys = {g.terms.window: g.terms.pid for g in active.values()
                 if g.terms.window and g.terms.window not in self.destroyed and g.terms.kind == 'keyboard_read'}
@@ -444,9 +453,11 @@ class InputMonitor(QObject):
                 self.delivery = KeyDelivery(d, keys)
             except (PermissionError, error.XError):
                 pass  # Only scoped keyboard reads require this verification.
-        if d and (changed or active.keys() - self.readers.keys()):
+        if d and (changed or resuming or active.keys() - self.readers.keys()):
             self.sync()
         self.readers = {key: self.readers.get(key) or Subscription(g) for key, g in active.items()}
+        for key, reader in self.readers.items():
+            reader.frozen = key in frozen
 
     @staticmethod
     def allowed(t, name):
@@ -474,7 +485,7 @@ class InputMonitor(QObject):
         self.takeover(device)
         for reader in self.readers.values():
             t = reader.grant.terms
-            if t.kind != device + '_read' or not self.allowed(t, name):
+            if reader.frozen or t.kind != device + '_read' or not self.allowed(t, name):
                 continue
             if t.window:
                 if reader.grabbed or repeat or name == 'motion' and self.down['mouse']:
@@ -505,7 +516,7 @@ class InputMonitor(QObject):
             return 0
         self.sync()
         reader = self.readers.get(g.id)
-        if reader and self.in_scope(reader, reader.epoch, True):
+        if reader and not reader.frozen and self.in_scope(reader, reader.epoch, True):
             return reader.epoch
 
     def read(self, g, *, on_delivery=None):
@@ -513,7 +524,7 @@ class InputMonitor(QObject):
         t = g.terms
         device = t.kind.split('_')[0]
         reader = self.readers.get(g.id)
-        if reader is None:
+        if reader is None or reader.frozen:
             g.deny('input subscription inactive')
         if (t.window and device == 'keyboard' and (not self.delivery or not self.delivery.active
                                                   or self.delivery.windows.get(t.window) != t.pid)):

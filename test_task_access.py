@@ -312,10 +312,12 @@ class TaskContracts(unittest.TestCase):
         self.desktop.application.screens()[0].refreshRate.return_value = 60
         self.desktop.overlay.winId.return_value = 99
         self.desktop.overlay.temporary_canvas = self.desktop.overlay.annotation_canvas = None
-        stream = self.stream(True, dict(kind='keyboard_read', keys=['right']))
+        stream = self.stream(True, dict(kind='keyboard_read', keys=['right', 'left']))
         owner = stream.task.id
         stream.worker.submit.side_effect = RuntimeError('closed')
         access = self.desktop.control_bridge.access
+        read = Terms('keyboard_read', keys=('left',))
+        self.p.decide(self.p.propose([read]), [read])
         access.monitor.record('keyboard', 'right', True)
         engine = self.tasks.live
         engine.advance()
@@ -323,9 +325,18 @@ class TaskContracts(unittest.TestCase):
         engine.pending[0].result(timeout=2)
         engine.collect()
         stream.worker.submit.assert_called_once()
+        monitor = access.monitor
+        monitor.record('keyboard', 'left', True)
+        self.assertTrue(monitor.yielding('keyboard', time.monotonic()))
+        with self.assertRaises(PermissionError):
+            access.read(owner, 'keyboard')
+        self.p.enable_microphone()
         self.assertEqual(self.p.require(owner, 'python').count, 0)
         self.assertEqual(self.p.require(owner, 'keyboard_read').count, 0)
-        self.tasks.update(owner, stream.task.revision, dict(action='resume'))
+        with patch.object(monitor, 'display', Mock()), patch.object(
+                monitor, 'sync', side_effect=lambda: monitor.record('keyboard', 'left', False)):
+            self.tasks.update(owner, stream.task.revision, dict(action='resume'))
+        self.assertEqual(access.read('agent', 'keyboard')['events'], [('left', True), ('left', False)])
         worker = engine.streams[owner].worker
         worker.submit.side_effect = None
         worker.submit.return_value = Future()
@@ -336,6 +347,17 @@ class TaskContracts(unittest.TestCase):
         self.assertEqual(self.p.require(owner, 'python').count, 1)
         self.assertEqual(self.p.require(owner, 'keyboard_read').count, 1)
         self.assertFalse(access.read(owner, 'keyboard')['events'])
+
+    def test_stop_discards_undelivered_input_even_for_failed_tasks(self):
+        stream = self.stream(True, dict(kind='keyboard_read', keys=['right']))
+        bridge = self.desktop.control_bridge
+        bridge.access.monitor.record('keyboard', 'right', True)
+        self.tasks.live._failed(stream, RuntimeError('closed'))
+        bridge.set_enabled(False)
+        bridge.set_enabled(True)
+        task = stream.task
+        self.tasks.update(task.id, task.revision, dict(action='resume'))
+        self.assertEqual(bridge.access.read(task.id, 'keyboard')['events'], [])
 
     def test_last_callback_delivers_without_buying_another_frame(self):
         d = self.desktop
