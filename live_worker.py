@@ -18,9 +18,11 @@ from task_callbacks import validate_result
 
 
 class LiveWorker:
-    def __init__(self, code, timeout=2):
+    def __init__(self, code, timeout=2, *, monitors=None, origin=(0, 0)):
         validate_script(code, 1)
         self.code = code
+        self.monitors = monitors or {}
+        self.origin = origin
         self.timeout = timeout
         self.channel = None
         self.buffer = bytearray()
@@ -98,7 +100,8 @@ class LiveWorker:
             else:
                 os.killpg(self.process.pid, signal.SIGCONT)
             sources = {name: (frame.width(), frame.height()) for name, frame in frames.items()}
-            self._send(dict(size=size, sources=sources, elapsed_ms=elapsed_ms, captured_at=captured_at, inputs=inputs))
+            self._send(dict(size=size, origin=self.origin, monitors=self.monitors, sources=sources,
+                            elapsed_ms=elapsed_ms, captured_at=captured_at, inputs=inputs))
             unread = set(frames)
             while True:
                 message = self._request()
@@ -119,7 +122,7 @@ class LiveWorker:
             event, views = message['event'], message['views']
             if event is not None:
                 validate_result({'event': event})
-            validate_views(views, sources, dynamic=True)
+            validate_views(views, sources, dynamic=True, monitors=self.monitors)
             for view in views:
                 if 'type' not in view and 'array' in view:
                     view['array'] = self._array(*view['array'])

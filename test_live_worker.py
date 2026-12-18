@@ -9,8 +9,8 @@ from live_worker import LiveWorker
 
 @unittest.skipUnless(Path('/usr/bin/bwrap').exists(), 'needs Bubblewrap')
 class WorkerTests(unittest.TestCase):
-    def launch(self, code, timeout=2):
-        worker = LiveWorker(code, timeout)
+    def launch(self, code, timeout=2, **layout):
+        worker = LiveWorker(code, timeout, **layout)
         self.addCleanup(worker.close, wait=True)
         return worker
 
@@ -38,6 +38,34 @@ def on_frame(ctx):
             self.assertEqual(views[1]['array'].pixelColor(799, 599), QColor('blue'))
             self.assertEqual(views[2]['text'], str(number))
             self.assertEqual(event, 'second' if number == 2 else None)
+
+    def test_monitor_canvases_share_one_ordered_frame_and_binary_stream(self):
+        worker = self.launch('''
+import numpy as np
+def on_frame(ctx):
+    assert set(ctx.monitors) == {0, 2}
+    assert ctx.canvas.position == (-40, -5) and ctx.canvas.size == (120, 45)
+    assert ctx.monitors[2].position == (50, -5) and ctx.monitors[2].size == (30, 20)
+    ctx.monitors[2].draw_image(np.array([[[255, 0, 0, 255]]], np.uint8))
+    ctx.canvas.text(-20, 7, 'desktop')
+    ctx.monitors[0].draw_image(ctx.sources['video'])
+    ctx.canvas.draw_image(np.array([[[0, 0, 255, 255]]], np.uint8))
+''', monitors={0: (-40, 0, 40, 40), 2: (50, -5, 30, 20)}, origin=(-40, -5))
+        frame = QImage(1, 1, QImage.Format.Format_RGB32)
+        views, _, _ = worker.submit({'video': frame}, (120, 45), 0, 0).result(4)
+        self.assertEqual([v.get('monitor') for v in views], [2, None, 0, None])
+        self.assertEqual(views[0]['array'].pixelColor(0, 0), QColor('red'))
+        self.assertEqual(views[1]['x'], -20)
+        self.assertEqual(views[2]['source'], 'video')
+        self.assertEqual(views[3]['array'].pixelColor(0, 0), QColor('blue'))
+
+    def test_worker_cannot_add_a_destination(self):
+        worker = self.launch('''
+def on_frame(ctx):
+    ctx.canvas.draw(type='erase', monitor=1, x=0, y=0, width=1, height=1)
+''', monitors={0: (0, 0, 5, 5)})
+        with self.assertRaisesRegex(ValueError, 'outside live destinations'):
+            worker.submit({}, (5, 5), 0, 0).result(3)
 
     def test_forged_source_and_desktop_requests_are_rejected(self):
         for code in ("import bg; bg._write({'read': 'private'})", "import bg; bg.call('desktop_state')"):

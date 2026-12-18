@@ -92,10 +92,13 @@ class _Source:
 
 
 class _Canvas:
-    def __init__(self, size):
+    def __init__(self, size, position, *, parent=None, monitor=None):
         self.size = tuple(size)
-        self.views = []
-        self.arrays = []
+        self.position = tuple(position)
+        self._monitor = monitor
+        # The binary payloads follow the same order as the frame's drawing commands.
+        self.views = [] if parent is None else parent.views
+        self.arrays = [] if parent is None else parent.arrays
 
     def draw_image(self, image, rect=None, **options):
         if rect is not None:
@@ -108,9 +111,11 @@ class _Canvas:
                 raise ValueError('Expected uint8 HxWx4 RGBA pixels')
             options['array'] = [image.shape[1], image.shape[0]]
             self.arrays.append(np.ascontiguousarray(image))
-        self.views.append(options)
+        self.draw(**options)
 
     def draw(self, **element):
+        if self._monitor is not None:
+            element['monitor'] = self._monitor
         self.views.append(element)
 
     def text(self, x, y, text, **style):
@@ -156,7 +161,9 @@ class _Mouse(_Device):
 class _Context:
     def __init__(self, packet):
         self.sources = {name: _Source(name, size) for name, size in packet['sources'].items()}
-        self.canvas = _Canvas(packet['size'])
+        self.canvas = _Canvas(packet['size'], packet['origin'])
+        self.monitors = {int(i): _Canvas(rect[2:], rect[:2], parent=self.canvas, monitor=int(i))
+                         for i, rect in packet['monitors'].items()}
         self.elapsed_ms = packet['elapsed_ms']
         self.captured_at = packet['captured_at']
         self._intents = []

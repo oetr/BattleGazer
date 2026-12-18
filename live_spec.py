@@ -30,19 +30,23 @@ def index(value, field, minimum=0):
         raise ValueError(f"Invalid live {field}")
 
 
-def validate_views(views, names, *, dynamic=False):
+def validate_views(views, names, *, dynamic=False, monitors=()):
     if not isinstance(views, list) or len(views) > MAX_VIEWS:
         raise ValueError("Expected at most 100 live views")
     total = 0
     for view in views:
         if not isinstance(view, dict):
             raise ValueError("Expected live view objects")
+        if 'monitor' in view:
+            index(view['monitor'], 'view monitor')
+            if monitors != 'all' and view['monitor'] not in monitors:
+                raise ValueError('View monitor outside live destinations')
         if 'type' in view:
             if (view['type'] not in ('line', 'ellipse', 'rect', 'text', 'erase') or
                     len(str(view.get('text', ''))) > 512):
                 raise ValueError("Expected a live drawing primitive with at most 512 characters")
             continue
-        allowed = {'rect', 'crop', 'opacity', 'fit', 'rotate', 'flip_x', 'flip_y'}
+        allowed = {'monitor', 'rect', 'crop', 'opacity', 'fit', 'rotate', 'flip_x', 'flip_y'}
         if dynamic and 'array' in view:
             size = view['array']
             if not isinstance(size, list) or len(size) != 2 or any(type(v) is not int for v in size):
