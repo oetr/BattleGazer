@@ -322,32 +322,38 @@ class DesktopAccess:
         if g and g.terms.kind == 'capture' and (env['cancelled'].is_set() or env['expired'].is_set()
                                                 or self.bridge.generation != env['generation']):
             response = dict(ok=False, cancelled=True)
-        if response.get('ok'):
-            for k in env.get('release_keys', ()):
-                self.keys.pop(k, None)
-            if g:
-                if g.terms.kind == 'capture':
-                    env['request']['_check_access']()
-                else:
-                    self.live(g, env['posted'])
-                if 'amount' in env:
-                    self.sent(g, env['amount'])
-                    for k in env.get('held_keys', ()):
-                        self.keys[k] = time.monotonic() + env['request']['duration']
-                r = env['request']
-                if r['command'] == 'mouse_down':
-                    self.bridge.buttons.timers[r['button']].start(g.terms.hold_ms)
-                elif r['command'] in ('click', 'scroll'):
-                    if env.get('job'):
-                        self.sandbox_timers.add(r['command'])
-                    else:
-                        self.sandbox_timers.discard(r['command'])
-                    if r['command'] == 'click':
-                        self.timed_button = r['button'] if r.get('duration') else None
-        if g and not env.get('job'):
-            if g.terms.kind not in WRITES or not self.busy(g.terms.kind.split('_')[0]):
-                self.store.finish(g)
+        try:
+            if response.get('ok'):
+                self._delivered(env, g)
+        finally:
+            if g and not env.get('job'):
+                if g.terms.kind not in WRITES or not self.busy(g.terms.kind.split('_')[0]):
+                    self.store.finish(g)
         return self.filter(response, env.get('submitted'), env.get('owner', AGENT), env.get('pointer_scope'))
+
+    def _delivered(self, env, g):
+        for k in env.get('release_keys', ()):
+            self.keys.pop(k, None)
+        if not g:
+            return
+        r = env['request']
+        if g.terms.kind == 'capture':
+            r['_check_access']()
+            return
+        self.live(g, env['posted'])
+        if 'amount' in env:
+            self.sent(g, env['amount'])
+            for k in env.get('held_keys', ()):
+                self.keys[k] = time.monotonic() + r['duration']
+        if r['command'] == 'mouse_down':
+            self.bridge.buttons.timers[r['button']].start(g.terms.hold_ms)
+        elif r['command'] in ('click', 'scroll'):
+            if env.get('job'):
+                self.sandbox_timers.add(r['command'])
+            else:
+                self.sandbox_timers.discard(r['command'])
+            if r['command'] == 'click':
+                self.timed_button = r['button'] if r.get('duration') else None
 
     def sent(self, g, amount):
         self.store.sent(g, amount)

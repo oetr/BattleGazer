@@ -137,6 +137,21 @@ class Access(unittest.TestCase):
         self.assertEqual(self.call('screenshot_pointer')['pointer'], 'inside')
         self.assertEqual(grant.count, 1)
 
+    def test_late_pointer_denial_retires_spent_capture(self):
+        authorize(self.b, [dict(kind='mouse_read', window=12, pid=34, operations=['position']),
+                           dict(kind='capture')])
+        monitor = self.b.access.monitor
+        monitor.focused = Mock(return_value=True)
+        def capture(*args, **kwargs):
+            monitor.boundary(12, pointer=True)
+            return dict(image='pixels')
+        self.desktop.capture_crop.side_effect = capture
+        response = self.call('screenshot_pointer')
+        self.assertFalse(response['ok'])
+        self.assertNotIn('image', response)
+        self.assertNotIn((AGENT, 'capture'), self.p.grants)
+        self.assertEqual(self.p.history[-1]['usage']['total'], 1)
+
     def test_old_turn_cannot_observe_or_center_on_replacement_gaze(self):
         import time
         authorize(self.b, [dict(kind='gaze'), dict(kind='capture', total=5, rate=5)])
