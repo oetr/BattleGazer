@@ -13,7 +13,7 @@ import sys
 import cv2
 import numpy as np
 from PySide6.QtCore import QPoint, QRect, Qt
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QImage, QImageReader, QPainter
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QImage, QImageReader, QPainter, QRegion
 
 from desktop_control import CANVAS_Z, DRAWINGS, checked_screens
 from local_tasks import TaskManager, VISUAL
@@ -257,6 +257,9 @@ class LayerTasks(TaskAccess, TaskManager):
 
     def position(self, task):
         spec, image = task.spec, task.asset
+        if 'monitors' in spec:
+            return [(frame, self.screens[i].topLeft() - self.origin, self.screens[i].translated(-self.origin))
+                    for i, frame in image.items()]
         anchor = spec.get("anchor", "top_left")
         screen = self.screens[spec.get("monitor", 0)]
         if task.kind == "live":
@@ -309,7 +312,7 @@ class LayerTasks(TaskAccess, TaskManager):
             if inserted:
                 _restore_order(self.layers, self.tasks)
         if task.kind == 'live':
-            dirty = QRect()
+            dirty = QRegion() if 'monitors' in task.spec else QRect()
             for layer in (old, self.layers.get(task.id)):
                 if layer:
                     for image, point, clip in layer.parts:

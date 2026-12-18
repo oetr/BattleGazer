@@ -9,7 +9,7 @@ from PySide6.QtCore import QObject, QRect, Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QImage
 
 from desktop_control import capture_options, checked_screens
-from live_canvas import GLCanvas, compose
+from live_canvas import GLCanvas, compose, compose_monitors
 from live_capture import XCapture
 from live_spec import check_size, MAX_PIXELS
 from live_worker import LiveWorker
@@ -17,13 +17,6 @@ from permissions import WRITES
 
 
 MAX_SOURCE_PIXELS = 2 * MAX_PIXELS
-
-
-def _bounds(spec, screens):
-    if 'output' in spec:
-        return tuple(spec['output'][2:])
-    screen = screens[spec['monitor']]
-    return screen.width(), screen.height()
 
 
 def _region(src, screens):
@@ -39,9 +32,30 @@ def _region(src, screens):
     return region
 
 
+def _outputs(spec, screens):
+    if 'monitors' not in spec:
+        destination = dict(monitor=spec['monitor'])
+        if 'output' in spec:
+            destination['region'] = spec['output']
+        return {spec['monitor']: _region(destination, screens)}
+    selection = spec['monitors']
+    indices = range(len(screens)) if selection == 'all' else selection
+    return {i: _region(dict(monitor=i), screens) for i in indices}
+
+
 def validate_geometry(spec, screens):
-    _region(dict(monitor=spec['monitor'], **({'region': spec['output']} if 'output' in spec else {})), screens)
-    check_size(*_bounds(spec, screens))
+    outputs = _outputs(spec, screens)
+    if not outputs or any('monitor' in v and v['monitor'] not in outputs for v in spec.get('views', [])):
+        raise ValueError('Unknown live destination monitor')
+    total = 0
+    for rect in outputs.values():
+        check_size(rect.width(), rect.height())
+        total += rect.width() * rect.height()
+        # A shared desktop pixel cannot be hidden on just one of two overlapping screens.
+        if 'monitors' in spec and any(rect.intersects(s) for j, s in enumerate(screens) if j not in outputs):
+            raise ValueError('Live destination overlaps an unselected monitor')
+    if total > MAX_PIXELS:
+        raise ValueError('Combined live output exceeds 32 megapixels')
     _check_sources(spec['sources'], screens)
 
 
@@ -87,8 +101,16 @@ class Stream:
         self.callback_ready = callback_ready
         self.cancelled = False
         self.expires = math.inf
-        self.size = _bounds(task.spec, screens)
-        self.worker = LiveWorker(task.spec['code']) if 'code' in task.spec else None
+        self.outputs = _outputs(task.spec, screens)
+        self.bounds = QRect()
+        for rect in self.outputs.values():
+            self.bounds = self.bounds.united(rect)
+        x, y, width, height = self.bounds.getRect()
+        self.size = width, height
+        self.worker = None
+        if 'code' in task.spec:
+            monitors = {i: r.getRect() for i, r in self.outputs.items()} if 'monitors' in task.spec else {}
+            self.worker = LiveWorker(task.spec['code'], monitors=monitors, origin=(x, y) if monitors else (0, 0))
         self.pending = None
         self.sync_frames = None
         self.drawings = []
@@ -116,8 +138,10 @@ class Stream:
         self.submitted = self.pending_at
         if self.task.spec.get('simulate') and actions:
             preview = '  '.join(f'{op} {value}' for op, value in actions)
-            self.drawings.append(dict(type='text', x=8, y=22, size=16, color='#f7b955',
-                                      text='Simulation: ' + preview[:220]))
+            label = dict(type='text', x=8, y=22, size=16, color='#f7b955', text='Simulation: ' + preview[:220])
+            if 'monitors' in self.task.spec:
+                label['monitor'] = next(iter(self.outputs))
+            self.drawings.append(label)
         self.callbacks += 1
         if event:
             self.events.append(event)
@@ -138,6 +162,8 @@ class Stream:
         views = spec.get('views', []) + self.drawings
         if not views and not self.callbacks:
             return None
+        if 'monitors' in spec:
+            return compose_monitors(self.outputs, self.bounds, display, views, paint, gpu)
         return compose(self.size, display, views, paint, gpu)
 
 
@@ -403,7 +429,8 @@ class LiveEngine(QObject):
                 spec = stream.task.spec
                 rate = spec.get('fps', 'auto')
                 if rate == 'auto':
-                    rate = min(360, max(1, screens[spec['monitor']].refreshRate() or 60))
+                    fastest = max(screens[i].refreshRate() or 60 for i in stream.outputs)
+                    rate = min(360, max(1, fastest))
                 if stream.started is None:
                     stream.started = stream.due = now
                 skipped = int((now - stream.due) * rate)

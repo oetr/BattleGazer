@@ -200,6 +200,8 @@ class Task:
         if not self.detector:
             info["z_index"] = self.z_index
         if self.kind == "live":
+            if 'monitors' in spec:
+                info['monitors'] = spec['monitors']
             info.update(sources=spec["sources"], views=spec.get("views", []), output=spec.get("output"),
                         fps=spec.get("fps", "auto"), sync=spec.get("sync", False), metrics=self.metrics.copy())
         if "region" in spec:

@@ -13,7 +13,7 @@ from PySide6.QtGui import QImage, QColor
 from PySide6.QtWidgets import QApplication
 
 from desktop_control import CANVAS_Z, ToolProfile, monitor_layout
-from gaze_overlay import OverlayApplication, paint_annotation
+from gaze_overlay import OverlayApplication, paint_annotation, screenshot_image
 from task_layers import canvas
 from test_task_access import GrantedTasks as LayerTasks
 
@@ -22,13 +22,13 @@ class LiveTests(unittest.TestCase):
     def setUp(self):
         self.app = QApplication.instance() or QApplication([])
         desktop = self.desktop = object.__new__(OverlayApplication)
-        desktop.geometry = (-100, 0, 300, 100)
-        desktop.screen_geometries = [(-100, 0, 100, 100), (0, 0, 200, 100)]
+        desktop.geometry = (-100, 0, 400, 100)
+        desktop.screen_geometries = [(-100, 0, 100, 100), (0, 0, 200, 100), (200, 20, 100, 80)]
         desktop.application = Mock()
         desktop.application.screens.return_value = [Mock(geometry=Mock(return_value=QRect(*rect)),
             devicePixelRatio=Mock(return_value=1), refreshRate=Mock(return_value=120)) for rect in desktop.screen_geometries]
         desktop.monitor_layout = monitor_layout(desktop.application.screens())
-        desktop.overlay = SimpleNamespace(winId=lambda: 99, task_layers={}, annotation_canvas=canvas(300, 100),
+        desktop.overlay = SimpleNamespace(winId=lambda: 99, task_layers={}, annotation_canvas=canvas(400, 100),
                                           temporary_canvas=None, canvas_z=CANVAS_Z.copy(), update=Mock())
         desktop.control_bridge = SimpleNamespace(profile=ToolProfile.DESKTOP, python_mode='observe',
                                                  stopped=False, cancelled=Event())
@@ -58,6 +58,72 @@ class LiveTests(unittest.TestCase):
                 self.assertNotEqual(t.status, 'failed', t.error)
             time.sleep(.002)
         self.fail('Live task did not publish')
+
+    def displayed(self, task):
+        return screenshot_image({f'task:{task.id}'}, None, self.desktop.overlay.annotation_canvas,
+                                self.desktop.geometry, self.desktop.geometry, layers=self.manager.layers)
+
+    def test_selected_outputs_skip_gaps_share_capture_and_use_fastest_selected_rate(self):
+        for screen, hz in zip(self.desktop.application.screens(), (60, 240, 144)):
+            screen.refreshRate.return_value = hz
+        self.manager.clock = lambda: 10
+        spec = dict(kind='live', monitors=[0, 2], sources=self.spec['sources'], views=[
+            dict(source='work', fit='stretch'), dict(type='erase', monitor=2, x=0, y=0, width=5, height=5)])
+        with patch('live_tasks.MAX_PIXELS', 18000):  # Count surfaces, not the empty space between them.
+            task = self.manager.start(spec)
+        engine = self.manager.live
+        engine.advance()
+        self.assertAlmostEqual(engine.streams[task.id].due, 10 + 1/144)
+        engine.pending[0].result(timeout=2)
+        engine.collect()
+        self.backend.grab.assert_called_once()
+        image = self.displayed(task)
+        self.assertEqual(image.pixelColor(99, 50), QColor('red'))
+        self.assertEqual(image.pixelColor(150, 50).alpha(), 0)
+        self.assertEqual(image.pixelColor(301, 21).alpha(), 0)
+        self.assertEqual(image.pixelColor(301, 30), QColor('red'))
+        self.manager.permissions.revoke(task.id, 'overlay')
+        self.assertNotIn(task.id, self.manager.layers)
+        self.assertNotIn(task.id, engine.streams)
+
+    @unittest.skipUnless(Path('/usr/bin/bwrap').exists(), 'requires Bubblewrap')
+    def test_one_script_draws_across_the_pointer_seam_and_on_a_local_monitor_without_capture(self):
+        self.desktop.control_bridge.access.read.return_value = dict(position=[0, 50])
+        task = self.manager.start(dict(kind='live', monitors='all', sources=[], fps=30,
+            inputs=[dict(kind='mouse_read', operations=['position'])], code='''
+def on_frame(ctx):
+    assert ctx.canvas.position == (-100, 0) and ctx.canvas.size == (400, 100)
+    assert ctx.monitors[2].position == (200, 20)
+    x, y = ctx.mouse.position
+    ctx.canvas.draw(type='line', x1=x-5, y1=y, x2=x+5, y2=y, color='blue', stroke_width=4)
+    ctx.monitors[2].draw(type='line', x1=0, y1=5, x2=10, y2=5, color='red', stroke_width=4)
+'''))
+        engine = self.manager.live
+        engine.advance()
+        stream = engine.streams[task.id]
+        self.assertAlmostEqual(stream.due - stream.started, 1/30)
+        engine.pending[0].result(timeout=2)
+        engine.collect()
+        self.assertEqual(self.manager.permissions.require(task.id, 'python').count, 1)
+        self.wait(lambda: task.asset)
+        image = self.displayed(task)
+        for x in (98, 102):
+            self.assertEqual(image.pixelColor(x, 50), QColor('blue'))
+        self.assertEqual(image.pixelColor(305, 25), QColor('red'))
+        self.backend.grab.assert_not_called()
+        self.assertNotIn((task.id, 'capture'), self.manager.permissions.grants)
+
+    def test_invalid_multi_monitor_targets_and_combined_budget_fail_before_capture(self):
+        spec = dict(kind='live', monitors=[0, 2], sources=self.spec['sources'], views=self.spec['views'])
+        for change in (dict(monitor=1), dict(output=[0, 0, 1, 1]), dict(monitors=[]), dict(monitors=[True]),
+                       dict(monitors=[2, 2]), dict(monitors=[3]), dict(views=[dict(source='work', monitor=1)]),
+                       dict(monitors='all', views=[dict(source='work', monitor=3)])):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.manager.start(dict(spec, **change))
+        with patch('live_tasks.MAX_PIXELS', 17999), self.assertRaisesRegex(ValueError, 'Combined live output'):
+            self.manager.start(spec)
+        self.assertFalse(self.manager.tasks)
+        self.backend.grab.assert_not_called()
 
     def test_share_capture_without_sharing_selected_layers_and_reload(self):
         self.desktop.overlay.annotation_canvas.setPixelColor(2, 4, QColor('blue'))

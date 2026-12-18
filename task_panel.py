@@ -169,7 +169,11 @@ class TaskPanel(ConversationPanel):
                 inputs = [f"{s['name']}: " + (f"window {s['window']} / PID {s['pid']}" if 'window' in s
                           else f"monitor {s['monitor']}") + (f" {s['region']}" if 'region' in s else '')
                           for s in t['sources']]
-                description += f" · {', '.join(inputs)} → monitor {t['monitor']} {t['output'] or 'full'}"
+                if 'monitors' in t:
+                    target = 'all monitors' if t['monitors'] == 'all' else f"monitors {t['monitors']}"
+                else:
+                    target = f"monitor {t['monitor']} {t['output'] or 'full'}"
+                description += f" · {', '.join(inputs) or 'no capture'} → {target}"
                 if stats := t['metrics']:
                     description += (f" · {stats['fps']} fps · {stats['render_ms']} ms · {stats['skipped']} skipped"
                                     f" · {stats['callbacks']} callbacks")

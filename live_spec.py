@@ -76,9 +76,21 @@ def validate_views(views, names, *, dynamic=False, monitors=()):
 
 
 def validate_live(spec, python_enabled):
-    index(spec.get('monitor'), 'destination monitor')
-    if 'output' in spec:
-        box(spec['output'])
+    if 'monitors' in spec:
+        if 'monitor' in spec or 'output' in spec:
+            raise ValueError('Use monitors or a single monitor with optional output, not both')
+        selection = spec['monitors']
+        if selection != 'all':
+            if not isinstance(selection, list) or not selection:
+                raise ValueError('Expected all or a nonempty list of live monitors')
+            for i in selection:
+                index(i, 'destination monitor')
+            if len(set(selection)) != len(selection):
+                raise ValueError('Specify each live destination monitor once')
+    else:
+        index(spec.get('monitor'), 'destination monitor')
+        if 'output' in spec:
+            box(spec['output'])
     rate = spec.get('fps', 'auto')
     if rate != 'auto' and (type(rate) is not int or not 1 <= rate <= 360):
         raise ValueError("Expected auto or 1..360 live fps")
@@ -114,14 +126,14 @@ def validate_live(spec, python_enabled):
         capture_options(src, 'original')
         if set(src) - allowed:
             raise ValueError("Unknown or conflicting live source fields")
-    validate_views(spec.get('views', []), names)
+    validate_views(spec.get('views', []), names, monitors=spec.get('monitors', ()))
     if 'code' in spec:
         if not python_enabled:
             raise ValueError("Live code requires the Python sandbox")
         validate_script(spec['code'], 1)
     elif not spec.get('views'):
         raise ValueError("Live tasks require views or code")
-    return {'monitor', 'output', 'sources', 'views', 'code', 'fps', 'sync', 'inputs', 'simulate'}
+    return {'monitor', 'monitors', 'output', 'sources', 'views', 'code', 'fps', 'sync', 'inputs', 'simulate'}
 
 
 def validate_intents(intents):
