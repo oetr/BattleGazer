@@ -38,7 +38,7 @@ def _draw(painter, canvas, image, view):
         painter.restore()
 
 
-def paint_scene(device, size, frames, views, paint):
+def paint_scene(device, size, frames, views, paint, tile=None):
     painter = QPainter(device)
     if not painter.isActive():
         raise RuntimeError("Cannot paint live surface")
@@ -48,12 +48,25 @@ def paint_scene(device, size, frames, views, paint):
         painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
         painter.fillRect(canvas, Qt.GlobalColor.transparent)
         painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+        if tile is not None:
+            monitor, screen, desktop = tile
+            to_local = QTransform.fromTranslate(-screen.x(), -screen.y())
         for view in views:
+            target = canvas
+            if tile is not None:
+                # Keep the original order: a local erase can cut through a desktop image.
+                if 'monitor' in view:
+                    if view['monitor'] != monitor:
+                        continue
+                    painter.resetTransform()
+                else:
+                    painter.setTransform(to_local)
+                    target = desktop
             if 'type' in view:
                 paint(painter, (0, 0), {'elements': [view]})
             else:
                 image = view['array'] if 'array' in view else frames[view['source']]
-                _draw(painter, canvas, image, view)
+                _draw(painter, target, image, view)
     finally:
         painter.end()
 
@@ -101,7 +114,7 @@ class GLCanvas:
             self.context.doneCurrent()
             self.context = None
 
-    def render(self, size, frames, views, paint):
+    def render(self, size, frames, views, paint, tile=None):
         # Avoid upload/readback on small surfaces. The QWidget compositor consumes QImages.
         self.backend = 'raster'
         if self.enabled and size[0] * size[1] >= 512**2 and max(size) <= 8192:
@@ -112,7 +125,7 @@ class GLCanvas:
             if bound:
                 from PySide6.QtOpenGL import QOpenGLPaintDevice
                 try:
-                    paint_scene(QOpenGLPaintDevice(QSize(*size)), size, frames, views, paint)
+                    paint_scene(QOpenGLPaintDevice(QSize(*size)), size, frames, views, paint, tile)
                     image = self.buffer.toImage()
                     if not image.isNull():
                         self.backend = 'OpenGL'
@@ -122,19 +135,24 @@ class GLCanvas:
                     self.context.doneCurrent()
             self.close()
             self.enabled = False
-        return compose(size, frames, views, paint)
+        return compose(size, frames, views, paint, tile=tile)
 
 
-def compose(size, frames, views, paint, gpu=None):
+def compose(size, frames, views, paint, gpu=None, *, tile=None):
     check_size(*size)
-    if len(views) == 1 and set(views[0]) == {'source'}:
+    if tile is None and len(views) == 1 and set(views[0]) == {'source'}:
         source = frames[views[0]['source']]
         if size == (source.width(), source.height()):
             if gpu is not None:
                 gpu.backend = 'direct'
             return source
     if gpu is not None:
-        return gpu.render(size, frames, views, paint)
+        return gpu.render(size, frames, views, paint, tile)
     image = QImage(*size, QImage.Format.Format_ARGB32_Premultiplied)
-    paint_scene(image, size, frames, views, paint)
+    paint_scene(image, size, frames, views, paint, tile)
     return image
+
+
+def compose_monitors(monitors, desktop, frames, views, paint, gpu=None):
+    return {i: compose((screen.width(), screen.height()), frames, views, paint, gpu,
+                       tile=(i, screen, desktop)) for i, screen in monitors.items()}

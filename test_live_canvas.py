@@ -2,11 +2,12 @@ import os
 import unittest
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+from PySide6.QtCore import QRect
 from PySide6.QtGui import QColor, QImage
 from PySide6.QtWidgets import QApplication
 
 from gaze_overlay import paint_annotation
-from live_canvas import GLCanvas, compose
+from live_canvas import GLCanvas, compose, compose_monitors
 from live_spec import validate_live, validate_views
 
 
@@ -29,6 +30,31 @@ class CanvasTests(unittest.TestCase):
         self.assertEqual(out.pixelColor(0, 1).alpha(), 0)
         self.assertEqual(out.pixelColor(5, 1).alpha(), 0)
         self.assertAlmostEqual(out.pixelColor(1, 0).blue(), 128, delta=1)
+
+    def test_desktop_and_local_views_share_draw_order_and_clip_at_screen_edges(self):
+        monitors = {0: QRect(-4, -1, 4, 3), 2: QRect(0, -1, 4, 3)}
+        views = [dict(source='a', rect=[-2, -1, 4, 2]),
+                 dict(monitor=0, type='erase', x=3, y=0, width=3, height=2),
+                 dict(monitor=2, source='a', rect=[1, 0, 4, 2]),
+                 dict(type='erase', x=2, y=-1, width=1, height=1)]
+        images = compose_monitors(monitors, QRect(-4, -1, 8, 3), {'a': self.frame}, views, paint_annotation)
+        left, right = images[0], images[2]
+        self.assertEqual(left.pixelColor(2, 0), QColor('blue'))
+        self.assertEqual(left.pixelColor(3, 0).alpha(), 0)
+        self.assertEqual(right.pixelColor(0, 0), QColor('red'))
+        self.assertEqual(right.pixelColor(1, 0), QColor('blue'))
+        self.assertEqual(right.pixelColor(2, 0).alpha(), 0)
+
+    def test_default_image_fits_the_whole_desktop_even_on_raster_fallback(self):
+        from unittest.mock import patch
+        gpu = GLCanvas(None)
+        gpu.enabled = True
+        monitors = {0: QRect(-512, 0, 512, 512), 1: QRect(0, 0, 512, 512)}
+        with patch.object(gpu, '_bind', return_value=False):
+            images = compose_monitors(monitors, QRect(-512, 0, 1024, 512), {'a': self.frame},
+                                      [dict(source='a')], paint_annotation, gpu)
+        self.assertEqual(images[0].pixelColor(12, 12), QColor('blue'))
+        self.assertEqual(images[1].pixelColor(12, 12), QColor('red'))
 
     def test_diagonal_fit_preserves_source_or_covers_destination(self):
         def render(fit):
