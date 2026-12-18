@@ -41,6 +41,34 @@ class NativeConsent(unittest.TestCase):
     def approval(self):
         return next(b for b in self.panel.findChildren(QPushButton) if b.text().startswith('Allow '))
 
+    def expand(self, name='Press keys'):
+        self.editor(QPushButton, 'Edit limits: ' + name).click()
+        self.app.processEvents()
+
+    def test_selected_access_follows_edits_including_activation_and_deselection(self):
+        self.p.propose([self.tap, Terms('microphone')])
+        self.panel.refresh()
+        self.app.processEvents()
+        total = self.editor(QSpinBox, 'total')
+        self.assertFalse(total.isVisible())
+        self.expand()
+        self.assertTrue(total.isVisible())
+
+        def summary():
+            return [l.text() for l in self.panel.scroll.widget().findChildren(QLabel) if l.isVisible()]
+
+        self.assertTrue(any('Needs Start' in s for s in summary()))
+        total.setValue(1)
+        self.assertFalse(any('Needs Start' in s for s in summary()))
+        keys = self.editor(QLineEdit, 'Allowed keys')
+        keys.setText('not-requested')
+        self.assertFalse(self.approval().isEnabled())
+        QTest.mouseClick(self.editor(QCheckBox, 'Press keys'), Qt.MouseButton.LeftButton)
+        self.assertFalse(keys.isVisible())
+        self.assertTrue(self.approval().isEnabled())
+        self.approval().click()
+        self.assertEqual(list(self.p.grants), [(AGENT, 'microphone')])
+
     def test_decisions_stay_reachable_and_cannot_follow_a_switch_to_another_request(self):
         self.window.resize(480, 400)
         self.p.current = lambda request: True
@@ -91,6 +119,7 @@ class NativeConsent(unittest.TestCase):
         self.p.current = lambda request: True
         self.p.propose([self.tap])
         self.panel.toggle.click()
+        self.expand()
         self.editor(QLineEdit, 'Allowed keys').clear()
         self.editor(QSpinBox, 'total').setValue(2)
         self.p.propose([Terms('gaze')], owner='other')
@@ -126,6 +155,7 @@ class NativeConsent(unittest.TestCase):
         capture = Terms.parse(dict(kind='capture', total=1000))
         self.p.propose([capture])
         self.panel.refresh()
+        self.expand('Capture screen')
         self.window.activateWindow()
         self.app.processEvents()
         total = self.editor(QSpinBox, 'total')
@@ -146,6 +176,7 @@ class NativeConsent(unittest.TestCase):
         self.p.current = lambda request: True
         self.p.propose([keyboard])
         self.panel.refresh()
+        self.expand()
         self.window.activateWindow()
         self.app.processEvents()
         for kind, name, end, steps in [(QSpinBox, 'total', 4, 2), (QLineEdit, 'Allowed keys', 5, 3)]:
@@ -171,6 +202,7 @@ class NativeConsent(unittest.TestCase):
         self.p.propose([self.tap, Terms('overlay')])
         self.panel.refresh()
         self.window.activateWindow()
+        self.expand()
         QTest.qWait(30)
         seconds = self.editor(QSpinBox, 'seconds')
         seconds.setValue(1)
@@ -178,11 +210,13 @@ class NativeConsent(unittest.TestCase):
         for focus in (self.panel.close_button, seconds):
             focus.setFocus()
             bar.setValue(0)
+            self.panel.scroll.ensureWidgetVisible(seconds)
+            before = bar.value()
             point = seconds.mapTo(self.window, seconds.rect().center())
             self.assertIn(self.window.childAt(point), (seconds, seconds.lineEdit()))
             QTest.wheelEvent(self.window.windowHandle(), point, QPoint(0, -120))
             self.assertEqual(seconds.value(), 1)
-            self.assertGreater(bar.value(), 0)
+            self.assertGreater(bar.value(), before)
             self.assertTrue(focus.hasFocus())
         QTest.keyClick(seconds, Qt.Key.Key_Up)
         self.assertEqual(seconds.value(), 2)

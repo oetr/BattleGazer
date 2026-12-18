@@ -131,8 +131,8 @@ class Terms:
                        rate=self.rate, total=self.total, seconds=self.seconds,
                        hold_ms=self.hold_ms, simultaneous=self.simultaneous) == self
 
-    def describe(self):
-        parts = [NAMES[self.kind]]
+    def scope(self):
+        parts = []
         if self.keys:
             parts.append('ALL keys (including sensitive typing)' if self.keys == ('*',) else ', '.join(self.keys))
         if self.operations:
@@ -147,6 +147,10 @@ class Terms:
             parts.append('desktop-wide')
         if self.detail:
             parts.append(self.detail)
+        return parts
+
+    def describe(self):
+        parts = [NAMES[self.kind], *self.scope()]
         if self.hold_ms:
             parts.append(f'holds up to {self.hold_ms} ms')
         if self.total:

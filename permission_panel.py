@@ -4,7 +4,8 @@ from dataclasses import replace
 from itertools import groupby
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtWidgets import QCheckBox, QFrame, QHBoxLayout, QLineEdit, QPushButton, QSpinBox, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (QAbstractButton, QFormLayout, QFrame, QGridLayout, QHBoxLayout,
+                               QLineEdit, QPushButton, QSpinBox, QVBoxLayout, QWidget)
 
 from conversation_panel import CheckBox, ConversationPanel, card, label, line, scale_type
 from permissions import AGENT, NAMES, WRITES, keyboard_keys
@@ -12,18 +13,36 @@ from permissions import AGENT, NAMES, WRITES, keyboard_keys
 
 # Short action labels keep Manage and Revoke on the same row at the minimum width.
 START_TARGETS = {
-    'keyboard_read': 'keyboard monitoring', 'keyboard_write': 'keyboard control',
+    'keyboard_read': 'key monitoring', 'keyboard_write': 'keyboard control',
     'mouse_read': 'mouse monitoring', 'mouse_write': 'mouse control',
     'capture': 'screen capture', 'overlay': 'overlay drawing', 'windows': 'window listing',
     'python': 'sandboxed Python', 'task': 'background task',
-    'microphone': 'microphone transcription', 'gaze': 'camera gaze sharing',
+    'microphone': 'microphone sharing', 'gaze': 'gaze sharing',
 }
 
 
 def recipient(request):
     if request.owner == AGENT:
         return 'Main agent'
-    return f'Task {request.owner[:10]} · revision {request.revision} · {request.label}'
+    return f'{request.label}  ·  Task {request.owner[:10]} · revision {request.revision}'
+
+
+def access_text(terms):
+    parts = terms.scope() or [NAMES[terms.kind]]
+    if terms.hold_ms:
+        parts.append(f'hold up to {terms.hold_ms:,} ms')
+    if terms.kind in WRITES:
+        parts.append('simultaneous input' if terms.simultaneous else 'your input takes priority + 1 s')
+    return ' · '.join(parts)
+
+
+def limit_text(terms):
+    limits = [f'{terms.seconds:,} s or until exit' if terms.seconds else 'Until exit']
+    if terms.total == 1:
+        limits.append('One use')
+    elif terms.total:
+        limits.extend([f'{terms.rate}/s', f'{terms.total:,} total'])
+    return '   ·   '.join(limits)
 
 
 def usage(info, quota=None):
@@ -45,6 +64,7 @@ class LimitSpinBox(QSpinBox):
     def __init__(self):
         super().__init__()
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setButtonSymbols(QSpinBox.ButtonSymbols.PlusMinus)
 
     def wheelEvent(self, event):
         # Scrolling the panel must never change consent, even over the focused limit.
@@ -64,7 +84,7 @@ class LimitDraft:
         if field not in self.values:
             return
         value = self.values[field]
-        if isinstance(widget, QCheckBox):
+        if isinstance(widget, QAbstractButton):
             widget.setChecked(value)
         elif isinstance(widget, QSpinBox):
             widget.setValue(value)
@@ -74,7 +94,7 @@ class LimitDraft:
     def save(self):
         self.focus = None
         for field, widget in self.editors.items():
-            if isinstance(widget, QCheckBox):
+            if isinstance(widget, QAbstractButton):
                 self.values[field] = widget.isChecked()
             elif isinstance(widget, QSpinBox):
                 self.values[field] = widget.value()
@@ -106,43 +126,50 @@ class LimitDraft:
 
 
 def limits(layout, terms, draft, *, managing=False):
+    form = QFormLayout()
+    form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.FieldsStayAtSizeHint)
+    form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+    form.setSpacing(8)
+    layout.addLayout(form)
+    fields = {}
+    for field, title, suffix in [('seconds', 'Duration', ' s'), ('rate', 'Rate', ' / s'),
+                                 ('total', 'Total uses', ''), ('hold_ms', 'Maximum hold', ' ms')]:
+        value = getattr(terms, field)
+        if not value and field != 'seconds':
+            continue
+        edit = LimitSpinBox()
+        edit.setAccessibleName(field)
+        edit.setRange(int(bool(value)), value or 86400)
+        edit.setValue(value)
+        edit.setSuffix(suffix)
+        if not value:
+            edit.setSpecialValueText('Until exit')
+            edit.setToolTip('Set a duration in seconds, or zero for access until exit.')
+        draft.bind(field, edit)
+        fields[field] = edit
+        form.addRow(title, edit)
     if terms.keys:
-        row = line(layout)
-        label(row, 'Allowed keys · space-separated', 'muted')
+        label(layout, 'Allowed keys  ·  separate with spaces', 'muted')
         keys = QLineEdit(' '.join(terms.keys))
         keys.setAccessibleName('Allowed keys')
         draft.bind('keys', keys)
-        row.addWidget(keys, 1)
+        layout.addWidget(keys)
     operations = {}
     if len(terms.operations) > 1:
-        row = line(layout)
-        for op in terms.operations:
+        grid = QGridLayout()
+        layout.addLayout(grid)
+        for i, op in enumerate(terms.operations):
             check = CheckBox(op)
             check.setChecked(True)
             draft.bind(op, check)
             operations[op] = check
-            row.addWidget(check)
-        row.addStretch()
-    fields = {}
-    for field, title in [('rate', '/s'), ('total', ' total'), ('seconds', ' s'), ('hold_ms', ' ms hold')]:
-        value = getattr(terms, field)
-        if value or field == 'seconds':
-            if len(fields) % 2 == 0:
-                row = line(layout)
-            edit = LimitSpinBox()
-            edit.setAccessibleName(field)
-            edit.setRange(int(bool(value)), value or 86400)
-            edit.setValue(value)
-            edit.setSuffix(title)
-            if not value:
-                edit.setSpecialValueText('Until exit')
-            draft.bind(field, edit)
-            fields[field] = edit
-            row.addWidget(edit)
-    priority = CheckBox('My input takes priority during use and for 1s after')
-    if terms.kind in WRITES:
-        priority.setChecked(not managing or not terms.simultaneous)
-        priority.setEnabled(terms.simultaneous)
+            grid.addWidget(check, i // 2, i % 2)
+        if 'hold_ms' in fields:
+            fields['hold_ms'].setEnabled(operations['hold'].isChecked())
+            operations['hold'].toggled.connect(fields['hold_ms'].setEnabled)
+    if terms.simultaneous:
+        priority = CheckBox('Prioritise my input + 1 s')
+        priority.setChecked(not managing)
         draft.bind('priority', priority)
         layout.addWidget(priority)
 
@@ -159,8 +186,82 @@ def limits(layout, terms, draft, *, managing=False):
             values['operations'] = chosen
             if 'hold' not in chosen:
                 values['hold_ms'] = 0
-        return replace(terms, **values, simultaneous=terms.simultaneous and not priority.isChecked())
+        result = replace(terms, **values, simultaneous=terms.simultaneous and not priority.isChecked())
+        if not terms.permits(result):
+            raise ValueError('Choose only the requested keys and actions.')
+        return result
     return selected
+
+
+class PermissionChoice:
+    def __init__(self, layout, terms, draft):
+        self.terms = terms
+        self.draft = draft
+        box = card(layout)
+        row = line(box)
+        name = START_TARGETS[terms.kind]
+        self.check = CheckBox(name[:1].upper() + name[1:])
+        self.check.setProperty('role', 'permission')
+        scale_type(self.check, 1.1)
+        self.check.setAccessibleName(NAMES[terms.kind])
+        self.check.setChecked(True)
+        draft.bind('selected', self.check)
+        row.addWidget(self.check, 1)
+        self.edit = QPushButton()
+        self.edit.setCheckable(True)
+        self.edit.setProperty('role', 'disclosure')
+        self.edit.setAccessibleName('Edit limits: ' + NAMES[terms.kind])
+        draft.bind('expanded', self.edit)
+        row.addWidget(self.edit)
+        self.scope = label(box, '')
+        self.summary = label(box, '', 'accent')
+        self.problem = label(box, '', 'warning')
+        self.form = QWidget()
+        self.form.setProperty('role', 'content')
+        box.addWidget(self.form)
+        content = QVBoxLayout(self.form)
+        content.setContentsMargins(0, 4, 0, 4)
+        self.read = limits(content, terms, draft)
+        label(content, 'Requested: ' + terms.describe(), 'muted')
+
+    def on_change(self, callback):
+        for widget in self.draft.editors.values():
+            if isinstance(widget, QAbstractButton):
+                widget.toggled.connect(callback)
+            elif isinstance(widget, QSpinBox):
+                widget.valueChanged.connect(callback)
+            else:
+                widget.textChanged.connect(callback)
+
+    def preview(self):
+        selected = self.check.isChecked()
+        expanded = selected and self.edit.isChecked()
+        self.edit.setEnabled(selected)
+        self.edit.setText('Limits ▴' if expanded else 'Limits ▾')
+        self.form.setVisible(expanded)
+        self.problem.setVisible(False)
+        if not selected:
+            self.scope.setText(access_text(self.terms))
+            self.summary.setText('Not selected')
+            return None
+        try:
+            terms = self.read()
+        except ValueError as exc:
+            self.scope.setText(access_text(self.terms))
+            self.problem.setText(str(exc))
+            self.problem.show()
+            self.summary.setText('Check limits before allowing')
+            return None
+        self.scope.setText(access_text(terms))
+        if terms.simultaneous:
+            self.problem.setText('Control can continue while you are using the device.')
+            self.problem.show()
+        elif terms.keys == ('*',):
+            self.problem.setText('Includes sensitive typing.')
+            self.problem.show()
+        activation = 'Needs Start' if terms.continuous else 'Available on approval'
+        self.summary.setText(f'{activation}   ·   {limit_text(terms)}')
+        return terms
 
 
 class PermissionPanel(ConversationPanel):
@@ -345,23 +446,20 @@ class PermissionPanel(ConversationPanel):
         self.show_page(None)
 
     def request(self, layout, req):
-        label(layout, 'Permission requested  ·  ' + recipient(req), 'warning')
-        if any(t.continuous for t in req.terms):
-            label(layout, 'Continuous control stays paused until you press Start.', 'muted')
+        layout.setSpacing(12)
+        if req.owner == AGENT:
+            label(layout, 'Main agent requests access', 'title')
+        else:
+            label(layout, req.label, 'title')
+            label(layout, f'Task {req.owner[:10]} · revision {req.revision} requests access', 'muted')
         options = []
         for t in sorted(req.terms, key=lambda x: x.kind not in WRITES):
             draft = self.drafts.setdefault((req.id, t), LimitDraft())
-            check = CheckBox(NAMES[t.kind])
-            check.setProperty('role', 'permission')
-            scale_type(check, 1.1)
-            check.setAccessibleName(NAMES[t.kind])
-            check.setChecked(True)
-            draft.bind('selected', check)
-            layout.addWidget(check)
-            label(layout, t.describe().split(' · ', 1)[1], 'warning' if t.kind in WRITES else 'muted')
-            options.append((check, t, limits(layout, t, draft)))
+            options.append(PermissionChoice(layout, t, draft))
+
         def selected():
-            return [get() for check, _, get in options if check.isChecked()]
+            return [o.read() for o in options if o.check.isChecked()]
+
         def decide(terms):
             if self.bridge.stopped:
                 raise ValueError('Agent stopped')
@@ -372,18 +470,20 @@ class PermissionPanel(ConversationPanel):
         row.addStretch()
         self.button(row, 'Later', lambda: self.defer(req))
         approve = self.button(row, '', lambda: decide(selected()), 'approve')
-        def title():
-            chosen = [t for check, t, _ in options if check.isChecked()]
-            approve.setEnabled(bool(chosen) and not self.bridge.stopped)
-            names = [NAMES[t.kind] for t in chosen]
-            if len(names) == 1 and chosen[0].kind == 'capture' and chosen[0].total == 1:
+
+        def preview():
+            chosen = [t for option in options if (t := option.preview()) is not None]
+            count = sum(o.check.isChecked() for o in options)
+            approve.setEnabled(count > 0 and count == len(chosen) and not self.bridge.stopped)
+            if count == len(chosen) == 1 and chosen[0].kind == 'capture' and chosen[0].total == 1:
                 approve.setText('Allow one screenshot')
             else:
-                approve.setText('Allow 1 permission' if len(names) == 1 else f'Allow {len(names)} permissions')
-            approve.setToolTip(' · '.join(names))
-        for check, _, _ in options:
-            check.toggled.connect(title)
-        title()
+                approve.setText('Allow 1 permission' if count == 1 else f'Allow {count} permissions')
+            approve.setToolTip(' · '.join(NAMES[t.kind] for t in chosen))
+
+        for option in options:
+            option.on_change(preview)
+        preview()
 
     def start(self, row, g):
         text = 'Start ' + START_TARGETS[g.terms.kind]

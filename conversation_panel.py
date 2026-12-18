@@ -35,7 +35,7 @@ QPushButton, QSpinBox, QLineEdit { background:#293848; border:1px solid #45586b;
 QSpinBox, QLineEdit { background:#111923; border-color:#72889e; selection-background-color:#296f65; }
 QPushButton[role="approve"] { background:#81dfca; color:#092c28; border-color:#81dfca; font-weight:600; }
 QPushButton[role="approve"]:hover { background:#a1eddb; }
-QPushButton[role="tab"] { background:transparent; border-color:transparent; color:#b6c4d4; }
+QPushButton[role="tab"] { background:transparent; padding:6px; border-color:transparent; color:#b6c4d4; }
 QPushButton[role="tab"]:checked { background:#26394b; color:white; border-bottom:2px solid #85dfcc; }
 QPushButton[role="disclosure"] { background:transparent; color:#9ce3d6; border-color:transparent; padding:4px 6px; }
 QPushButton[role="pause"] { background:#4a3925; color:#ffd089; }
