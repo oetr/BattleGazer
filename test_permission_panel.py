@@ -125,6 +125,55 @@ class NativeConsent(unittest.TestCase):
         self.assertEqual(list(self.p.pending.values()), [first])
         self.assertFalse(self.editor(QCheckBox, 'Draw overlays').isChecked())
 
+    def test_reusable_shortcut_starts_empty_and_saves_only_chosen_actions(self):
+        self.window.resize(480, 400)
+        self.p.propose([Terms.parse(dict(kind='mouse_write', operations=['click'], window=2, pid=3)),
+                        Terms('overlay')])
+        self.panel.refresh()
+        self.button('Configure reusable access…').click()
+        self.assertFalse(self.button('Save custom access').isEnabled())
+        self.editor(QCheckBox, 'Control mouse').click()
+        self.editor(QCheckBox, 'Control mouse scroll').click()
+        self.editor(QCheckBox, 'Control mouse alongside').click()
+        self.editor(QSpinBox, 'Control mouse rate').setValue(0)
+        self.editor(QSpinBox, 'Control mouse total').setValue(40)
+        self.panel.refresh(force=True)
+        self.app.processEvents()
+        self.assertEqual(self.panel.scroll.horizontalScrollBar().maximum(), 0)
+        self.assertEqual(self.editor(QSpinBox, 'Control mouse rate').text(), 'Unlimited')
+        self.button('Save custom access').click()
+        self.assertEqual(self.p.mode, 'custom')
+        self.assertEqual(self.p.pending[AGENT].terms, (Terms('overlay'),))
+        self.assertEqual(self.p.require(AGENT, 'mouse_write').terms, Terms('mouse_write',
+                         operations=('click', 'scroll'), total=40, simultaneous=True))
+        self.button('Custom access').click()
+        self.editor(QSpinBox, 'Control mouse total').setValue(0)
+        self.editor(QSpinBox, 'Control mouse rate').setValue(3)
+        self.button('Save custom access').click()
+        rule = self.p.rules['mouse_write']
+        self.assertEqual((rule.rate, rule.total), (3, 0))
+
+    def test_full_requires_native_confirmation_and_ask_removes_saved_grants(self):
+        self.panel.toggle.click()
+        self.button('Full access').click()
+        old = self.button('Confirm full access')
+        self.assertFalse(self.p.grants or self.p.rules)
+        self.button('Cancel').click()
+        old.click()
+        self.assertFalse(self.p.grants or self.p.rules)
+        self.button('Full access').click()
+        self.button('Confirm full access').click()
+        self.assertEqual(self.p.mode, 'full')
+        self.assertNotIn('python', self.p.rules)
+        mouse = self.p.require(AGENT, 'mouse_write')
+        self.assertEqual((mouse.terms.rate, mouse.terms.total), (0, 0))
+        self.button(f'Active permissions · {len(self.p.grants)}').click()
+        self.assertTrue(self.button('Manage').isEnabled())
+        self.button('← Overview').click()
+        self.button('Ask as needed').click()
+        self.button('Use ask as needed').click()
+        self.assertFalse(self.p.grants or self.p.rules)
+
     def test_expiry_during_approval_preserves_narrowed_contract(self):
         self.p.clock = lambda: 0
         old = Terms('gaze', seconds=1)

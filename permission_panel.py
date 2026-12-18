@@ -8,7 +8,10 @@ from PySide6.QtWidgets import (QAbstractButton, QFormLayout, QFrame, QGridLayout
                                QLineEdit, QPushButton, QSpinBox, QVBoxLayout, QWidget)
 
 from conversation_panel import CheckBox, ConversationPanel, card, label, line, scale_type
-from permissions import AGENT, LIMITS, METERED, NAMES, WRITES, keyboard_keys
+from permissions import AGENT, LIMITS, METERED, NAMES, OPERATIONS, WRITES, Terms, keyboard_keys
+
+
+MODES = dict(ask='Ask as needed', custom='Custom access', full='Full access')
 
 
 # Short action labels keep Manage and Revoke on the same row at the minimum width.
@@ -66,6 +69,15 @@ def usage(info, quota=None):
     return ' · '.join(parts)
 
 
+def grant_usage(store, grant):
+    text = usage(grant.info(store.clock()), grant.terms.total)
+    kind = grant.terms.kind
+    if grant.automatic and store.rules[kind].total:
+        left = store.rules[kind].total - store.budgets[kind].count
+        text += f' · {left:,} shared uses left'
+    return text
+
+
 def history_events(records):
     previous = {}
     for event in records:
@@ -90,10 +102,18 @@ def history_events(records):
 
 
 class LimitSpinBox(QSpinBox):
-    def __init__(self):
+    def __init__(self, field, maximum, suffix, *, name=None):
         super().__init__()
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setButtonSymbols(QSpinBox.ButtonSymbols.PlusMinus)
+        self.setAccessibleName(name or field)
+        self.setRange(int(bool(maximum)), maximum or LIMITS[field])
+        self.setValue(maximum)
+        self.setSuffix(suffix)
+        if not maximum:
+            self.setSpecialValueText('Until exit' if field == 'seconds' else 'Unlimited')
+            self.setToolTip('Set a duration in seconds, or zero for access until exit.' if field == 'seconds'
+                            else 'Set zero for unlimited.')
 
     def wheelEvent(self, event):
         # Scrolling the panel must never change consent, even over the focused limit.
@@ -175,16 +195,7 @@ def limits(layout, terms, draft, *, managing=False):
         value = getattr(terms, field)
         if not value and field != 'seconds' and not (field in LIMITS and terms.kind in METERED):
             continue
-        edit = LimitSpinBox()
-        edit.setAccessibleName(field)
-        edit.setRange(int(bool(value)), value or LIMITS[field])
-        edit.setValue(value)
-        edit.setSuffix(suffix)
-        if not value and field != 'seconds':
-            edit.setSpecialValueText('Unlimited')
-        elif not value:
-            edit.setSpecialValueText('Until exit')
-            edit.setToolTip('Set a duration in seconds, or zero for access until exit.')
+        edit = LimitSpinBox(field, value, suffix)
         draft.bind(field, edit)
         fields[field] = edit
         form.addRow(title, edit)
@@ -291,6 +302,111 @@ class PermissionChoice:
         return terms
 
 
+class SavedChoice:
+    """Edit one desktop-wide rule. Never derive it from a one-off request."""
+
+    def __init__(self, layout, kind, rule, draft):
+        self.kind = kind
+        self.draft = draft
+        row = line(layout)
+        self.enabled = CheckBox(permission_name(kind))
+        self.enabled.setAccessibleName(NAMES[kind])
+        self.enabled.setChecked(rule is not None)
+        draft.bind('selected', self.enabled)
+        row.addWidget(self.enabled, 1)
+        self.state = label(row, '', 'muted')
+        self.state.setWordWrap(False)
+        self.edit = QPushButton()
+        self.edit.setProperty('role', 'disclosure')
+        self.edit.setCheckable(True)
+        self.edit.setAccessibleName('Configure ' + NAMES[kind])
+        draft.bind('expanded', self.edit)
+        row.addWidget(self.edit)
+        self.summary = label(layout, '', 'accent')
+        self.details = QWidget()
+        self.details.setProperty('role', 'content')
+        layout.addWidget(self.details)
+        form = QVBoxLayout(self.details)
+        form.setContentsMargins(12, 0, 0, 6)
+        label(form, NAMES[kind], 'muted')
+        if kind.startswith('keyboard'):
+            label(form, 'Separate keys with spaces. * includes all keys, even sensitive typing.', 'warning')
+            keys = QLineEdit(' '.join(rule.keys) if rule else '')
+            keys.setAccessibleName(NAMES[kind] + ' keys')
+            draft.bind('keys', keys)
+            form.addWidget(keys)
+        if kind in OPERATIONS:
+            defaults = {'mouse_write': 'click', 'mouse_read': 'position', 'keyboard_write': 'tap'}
+            grid = QGridLayout()
+            form.addLayout(grid)
+            for i, op in enumerate(sorted(OPERATIONS[kind])):
+                check = CheckBox(op)
+                check.setAccessibleName(NAMES[kind] + ' ' + op)
+                check.setChecked(op in rule.operations if rule else op == defaults[kind])
+                draft.bind(op, check)
+                grid.addWidget(check, i // 2, i % 2)
+        if kind in WRITES:
+            alongside = CheckBox('Alongside you instead of yielding for 1 s')
+            alongside.setAccessibleName(NAMES[kind] + ' alongside')
+            alongside.setChecked(bool(rule and rule.simultaneous))
+            draft.bind('simultaneous', alongside)
+            form.addWidget(alongside)
+        if kind in METERED:
+            numbers = QFormLayout()
+            numbers.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+            form.addLayout(numbers)
+            for field, title, suffix in [('rate', 'Rate', ' / s'), ('total', 'Total uses', ''),
+                                         ('hold_ms', 'Maximum hold', ' ms')]:
+                if field == 'hold_ms' and kind not in WRITES:
+                    continue
+                edit = LimitSpinBox(field, 1000 if field == 'hold_ms' else 0, suffix, name=NAMES[kind] + ' ' + field)
+                if field == 'hold_ms':
+                    edit.setValue(rule.hold_ms if rule and rule.hold_ms else 250)
+                else:
+                    edit.setValue(getattr(rule, field) if rule else int(field == 'rate'))
+                draft.bind(field, edit)
+                numbers.addRow(title, edit)
+            label(form, 'Zero means unlimited. Rate and total are independent.', 'muted')
+        self.enabled.toggled.connect(self.edit.setChecked)
+
+    def read(self):
+        widgets = self.draft.editors
+        kind = self.kind
+        data = dict(kind=kind)
+        if 'keys' in widgets:
+            data['keys'] = widgets['keys'].text().split()
+        if kind in OPERATIONS:
+            data['operations'] = [op for op in OPERATIONS[kind] if widgets[op].isChecked()]
+            if data['operations'] == ['chord']:
+                raise ValueError('Choose an action to use with chords')
+        if kind in WRITES:
+            data['simultaneous'] = widgets['simultaneous'].isChecked()
+            if widgets['hold'].isChecked():
+                data['hold_ms'] = widgets['hold_ms'].value()
+        if kind in METERED:
+            data.update(rate=widgets['rate'].value(), total=widgets['total'].value())
+        return Terms.parse(data)
+
+    def preview(self):
+        allowed = self.enabled.isChecked()
+        self.state.setText('Allowed' if allowed else 'Ask')
+        self.edit.setEnabled(allowed)
+        self.edit.setText('Less ▴' if self.edit.isChecked() else 'Details ▾')
+        self.details.setVisible(allowed and self.edit.isChecked())
+        self.summary.setVisible(allowed)
+        if not allowed:
+            return True
+        if self.kind in WRITES:
+            widgets = self.draft.editors
+            widgets['hold_ms'].setEnabled(widgets['hold'].isChecked())
+        try:
+            self.summary.setText(self.read().describe(saved=True))
+        except ValueError as exc:
+            self.summary.setText(str(exc))
+            return False
+        return True
+
+
 class PermissionPanel(ConversationPanel):
     def __init__(self, bridge, overlay):
         super().__init__(overlay, 'Permissions')
@@ -311,6 +427,8 @@ class PermissionPanel(ConversationPanel):
         self.history_limit = 40
         self.expanded_events = {}
         self.drafts = {}
+        self.rule_drafts = {}
+        self.edit_mode = None
         self.detail = None
         self.version = None
         self.stats = []
@@ -325,13 +443,17 @@ class PermissionPanel(ConversationPanel):
 
     def deactivate(self):
         super().deactivate()
+        self.rule_drafts.clear()
+        self.edit_mode = None
         self.page = self.detail = None
         self.stats.clear()
         # Closing or switching panels defers current prompts, not future requests.
         self.deferred.update(r.id for r in self.store.pending.values())
         self.deferred.update(g.id for g in self.store.grants.values() if not g.enabled)
 
-    def show_page(self, page, detail=None):
+    def show_page(self, page, detail=None, *, mode=None):
+        self.rule_drafts.clear()
+        self.edit_mode = mode
         self.page, self.detail = page, detail
         self.refresh(force=True)
 
@@ -371,7 +493,7 @@ class PermissionPanel(ConversationPanel):
         version = (p.version, self.bridge.stopped)
         if not force and version == self.version:
             for widget, grant in self.stats:
-                widget.setText(usage(grant.info(p.clock()), grant.terms.total))
+                widget.setText(grant_usage(p, grant))
             return
         self.version = version
         self.stats = []
@@ -382,6 +504,11 @@ class PermissionPanel(ConversationPanel):
         # Snapshot before hiding the body: focus loss can normalize a half-typed number.
         current = {(r.id, t) for r in p.pending.values() for t in r.terms}
         current.update((g.id, g.terms) for g in p.grants.values())
+        if p.paused or self.bridge.stopped:
+            self.edit_mode = None
+            self.rule_drafts.clear()
+        for draft in self.rule_drafts.values():
+            draft.save()
         for key, draft in list(self.drafts.items()):
             if key in current:
                 draft.save()
@@ -462,12 +589,12 @@ class PermissionPanel(ConversationPanel):
             self.overview(layout)
         layout.addStretch()
         for name, tab in self.tabs.items():
-            tab.setChecked(name == page)
+            tab.setChecked(name == ('Overview' if page == 'Active' else page))
         self.scroll.setWidget(body)
         self.scroll.updateGeometry()
         self.overlay.present(self)
         if not force:
-            for draft in self.drafts.values():
+            for draft in (*self.drafts.values(), *self.rule_drafts.values()):
                 draft.restore_focus()
         bar.setValue(position)
 
@@ -484,7 +611,11 @@ class PermissionPanel(ConversationPanel):
         pause.setEnabled(not self.bridge.stopped)
         pause.setToolTip('Keep chat and voice available without tools or desktop access')
         row.addStretch()
-        revoke = self.button(row, 'Revoke all', p.invalidate, 'danger')
+        def clear():
+            p.invalidate()
+            self.show_page('Overview')
+
+        revoke = self.button(row, 'Revoke all', clear, 'danger')
         revoke.setEnabled(bool(p.pending or p.grants or p.rules or p.settings is not None))
         revoke.setToolTip('Clear saved access in every profile, active grants and pending requests')
 
@@ -536,6 +667,8 @@ class PermissionPanel(ConversationPanel):
         else:
             label(layout, req.label, 'title')
             label(layout, f'Task {req.owner[:10]} · revision {req.revision} requests access', 'muted')
+        self.button(layout, 'Configure reusable access…',
+                    lambda: self.show_page('Overview', mode='custom'), 'disclosure')
         options = []
         for t in sorted(req.terms, key=lambda x: x.kind not in WRITES):
             draft = self.drafts.setdefault((req.id, t), LimitDraft())
@@ -590,7 +723,7 @@ class PermissionPanel(ConversationPanel):
             label(box, recipient(g.request), 'muted')
         label(box, access_text(g.terms))
         label(box, limit_text(g.terms), 'accent')
-        stats = label(box, usage(g.info(self.store.clock()), g.terms.total), 'muted')
+        stats = label(box, grant_usage(self.store, g), 'muted')
         self.stats.append((stats, g))
         if managing:
             draft = self.drafts.setdefault((g.id, g.terms), LimitDraft())
@@ -621,6 +754,72 @@ class PermissionPanel(ConversationPanel):
             self.button(row, 'Manage', lambda: self.show_page('Overview', g))
         self.button(row, 'Revoke', lambda: self.store.revoke(g.request.owner, g.terms.kind), 'danger')
 
+    def access_modes(self, layout):
+        p = self.store
+        row = line(layout)
+        for mode, title in MODES.items():
+            button = self.button(row, title, lambda m=mode: self.show_page('Overview', mode=m), 'tab')
+            button.setCheckable(True)
+            button.setChecked(mode == (self.edit_mode or p.mode))
+            button.setEnabled(not self.bridge.stopped)
+        if not self.edit_mode:
+            if p.mode == 'ask':
+                label(layout, 'Approve individual requests for this session.', 'muted')
+            else:
+                label(layout, f'{MODES[p.mode]} · until revoked', 'accent')
+                label(layout, 'Main agent and all jobs, including new scripts and revisions. '
+                      'Uncovered actions still ask.', 'muted')
+                if p.mode == 'custom':
+                    label(layout, 'Allowed: ' + ', '.join(permission_name(k) for k in p.rules))
+            return
+
+        mode = self.edit_mode
+        options = []
+        if mode == 'ask':
+            label(layout, 'Remove saved access for this profile and cancel its automatic grants. '
+                  'New requests will need your approval.')
+        else:
+            label(layout, 'Until revoked · including after restart', 'title')
+            scope = ('Desktop-wide for the main agent and all jobs, including new and revised scripts. '
+                     if 'task' in p.available else 'For the main agent. ')
+            label(layout, scope + 'Covered actions start without asking. Allowed devices can activate on request.',
+                  'warning')
+        if mode == 'full':
+            if 'keyboard_read' in p.available:
+                label(layout, 'Includes sensitive typing, screen capture and unlimited input alongside you. '
+                      'Your input will not take priority.', 'warning')
+            label(layout, 'All available capabilities in this profile: ' + ' · '.join(
+                NAMES[k] for k in NAMES if k in p.available))
+        elif mode == 'custom':
+            label(layout, 'Unchecked permissions still ask. Limits are shared across jobs. Changing a rule '
+                  'starts a new budget for that capability.', 'muted')
+            box = card(layout)
+            for kind in NAMES:
+                if kind in p.available:
+                    draft = self.rule_drafts.setdefault(kind, LimitDraft())
+                    options.append(SavedChoice(box, kind, p.rules.get(kind), draft))
+
+        def save():
+            if self.bridge.stopped or p.paused:
+                return
+            terms = ([Terms.unrestricted(k) for k in NAMES if k in p.available] if mode == 'full' else
+                     [o.read() for o in options if o.enabled.isChecked()])
+            p.configure(mode, terms)
+            self.show_page('Overview')
+
+        row = self.action_bar()
+        self.button(row, 'Cancel', lambda: self.show_page('Overview'))
+        row.addStretch()
+        title = dict(ask='Use ask as needed', full='Confirm full access', custom='Save custom access')[mode]
+        apply = self.button(row, title, save, 'approve')
+        if options:
+            def preview():
+                valid = [o.preview() for o in options]
+                apply.setEnabled(all(valid) and any(o.enabled.isChecked() for o in options))
+            for option in options:
+                option.draft.on_change(preview)
+            preview()
+
     def overview(self, layout):
         p = self.store
         if self.detail:
@@ -629,15 +828,24 @@ class PermissionPanel(ConversationPanel):
             back.addStretch()
             self.grant_card(layout, self.detail, managing=True)
             return
+        if self.page == 'Active':
+            self.button(layout, '← Overview', lambda: self.show_page('Overview'), 'disclosure')
+        else:
+            self.access_modes(layout)
+            if self.edit_mode:
+                return
+            if p.rules or len(p.grants) > 3:
+                self.button(layout, f'Active permissions · {len(p.grants)}', lambda: self.show_page('Active'))
+                return
         if not p.grants:
-            label(layout, 'No access granted. Typed chat is available.', 'muted')
+            label(layout, 'No active grants. Typed chat is available.', 'muted')
             return
         row = line(layout)
         label(row, 'Group by', 'muted')
         row.addStretch()
         def group(mode):
             self.group = mode
-            self.show_page('Overview')
+            self.show_page(self.page)
         for mode in ('Permission', 'Recipient'):
             option = self.button(row, mode, lambda mode=mode: group(mode), 'tab')
             option.setCheckable(True)
