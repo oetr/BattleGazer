@@ -383,6 +383,13 @@ class LiveEngine(QObject):
             raise RuntimeError('Live capture requires unchanged monitor layout and 1:1 Qt scaling')
         return screens
 
+    def layout_current(self):
+        try:
+            self._layout()
+        except (PermissionError, RuntimeError):
+            return False
+        return not self.closed
+
     @Slot()
     def callbacks(self):
         # Render owns the stream until collect. Actions must not wait for, or cost, another frame.

@@ -1,6 +1,7 @@
 """Small cached images positioned in desktop coordinates, independent of freehand annotations."""
 
 from collections import deque
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
@@ -57,6 +58,7 @@ def canvas(width, height):
 class Layer:
     z_index: int
     parts: list[tuple[QImage, QPoint, QRect | None]]
+    layout_current: Callable[[], bool] | None = None
 
 
 def _restore_order(items, identifiers):
@@ -73,6 +75,8 @@ def paint_layers(painter, annotations, temporary, layers, canvas_z, selected=DRA
     stack.extend(layer for identifier, layer in layers.items()
                  if "tasks" in selected or f"task:{identifier}" in selected)
     for layer in sorted(stack, key=lambda item: item.z_index):
+        if layer.layout_current and not layer.layout_current():
+            continue
         for image, position, clip in layer.parts:
             painter.save()
             if clip is not None:
@@ -302,8 +306,18 @@ class LayerTasks(TaskAccess, TaskManager):
                 parts.append((task.asset.scaled(size, size), point - self.origin + drift, screen.translated(-self.origin)))
         return parts
 
+    def check_live_layout(self):
+        # A paused task keeps its pixels but has no stream to notice a changed layout.
+        if self.live is not None and not self.live.layout_current():
+            for task in self.tasks.values():
+                if task.kind == 'live' and task.asset is not None:
+                    self.refresh(task)
+
     def refresh(self, task):
         old = self.layers.get(task.id)
+        layout_current = self.live.layout_current if task.kind == 'live' else None
+        if task.asset is not None and layout_current and not layout_current():
+            task.asset, task.metrics = None, {}
         if task.waiting or task.asset is None or not task.visible or task.status == "suspended":
             self.layers.pop(task.id, None)
         elif task.kind == "pointer_trail" and task.status == "paused" and task.id in self.layers:
@@ -312,7 +326,7 @@ class LayerTasks(TaskAccess, TaskManager):
         else:
             parts = self.trail(task, self.clock()) if task.kind == "pointer_trail" else self.position(task)
             inserted = task.id not in self.layers
-            self.layers[task.id] = Layer(task.z_index, parts)
+            self.layers[task.id] = Layer(task.z_index, parts, layout_current)
             if inserted:
                 _restore_order(self.layers, self.tasks)
         if task.kind == 'live':
@@ -351,6 +365,8 @@ class LayerTasks(TaskAccess, TaskManager):
         if not self.tasks and not self.inflight:
             self.positions.clear()
             return
+        if any(t.kind == 'live' and t.status == 'paused' and t.asset is not None for t in self.tasks.values()):
+            self.check_live_layout()
         self.pointer_moved = point != self.pointer
         self.pointer = point
         if any(t.kind == "pointer_trail" and t.visible and not t.waiting and t.status == "running" for t in self.tasks.values()):

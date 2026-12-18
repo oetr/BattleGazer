@@ -215,6 +215,34 @@ def on_frame(ctx):
         self.wait(lambda: restarted.status == 'failed')
         self.assertNotIn(task.id, self.manager.layers)
 
+    def test_showing_a_paused_frame_requires_the_original_layout(self):
+        task = self.manager.start(dict(kind='live', monitors=[0, 2], sources=self.spec['sources'],
+                                       views=[dict(source='work', monitor=2, fit='stretch')]))
+        self.wait(lambda: task.asset)
+        for action in ('pause', 'hide', 'show'):
+            task = self.manager.update(task.id, task.revision, dict(action=action))
+        self.assertEqual(self.displayed(task).pixelColor(320, 50), QColor('red'))
+        task = self.manager.update(task.id, task.revision, dict(action='hide'))
+        _, excluded, selected = self.desktop.application.screens()
+        excluded.geometry.return_value, selected.geometry.return_value = selected.geometry(), excluded.geometry()
+        task = self.manager.update(task.id, task.revision, dict(action='show'))
+        self.assertEqual(self.displayed(task).pixelColor(320, 50).alpha(), 0)
+        self.assertNotIn(task.id, self.manager.layers)
+        self.assertIsNone(task.asset)
+        self.assertFalse(self.manager.live.streams)
+
+    def test_visible_paused_frame_is_blocked_before_the_next_task_tick(self):
+        task = self.manager.start(self.spec)
+        self.wait(lambda: task.asset)
+        task = self.manager.update(task.id, task.revision, dict(action='pause'))
+        self.assertEqual(self.displayed(task).pixelColor(125, 5), QColor('red'))
+        self.desktop.application.screens()[1].serialNumber.return_value = 'replacement'
+        self.assertEqual(self.displayed(task).pixelColor(125, 5).alpha(), 0)
+        self.desktop.overlay.update.reset_mock()
+        self.manager.frame(None)
+        self.assertNotIn(task.id, self.manager.layers)
+        self.desktop.overlay.update.assert_called_once_with(QRect(120, 0, 100, 100))
+
     def test_completed_event_precedes_failure_of_next_capture(self):
         finished = Future()
         finished.set_result(([], 'finished', []))

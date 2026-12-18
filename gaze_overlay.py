@@ -1752,6 +1752,11 @@ class OverlayApplication:
         self.snapshot_timer.start(30)
         self.tasks = LayerTasks(self, paint_annotation)
         self.control_bridge.tasks = self.tasks
+        self.application.screenAdded.connect(self.tasks.check_live_layout)
+        self.application.screenRemoved.connect(self.tasks.check_live_layout)
+        self.application.primaryScreenChanged.connect(self.tasks.check_live_layout)
+        for screen in qt_screens:
+            screen.geometryChanged.connect(self.tasks.check_live_layout)
         if profile is not ToolProfile.CHAT:
             layout = [[name, serial, *rect] for _, name, serial, rect, _ in self.monitor_layout]
             self.tasks.open_store(self.conversation_settings, layout)
