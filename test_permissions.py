@@ -44,6 +44,26 @@ class Contracts(unittest.TestCase):
             self.p.charge(g)
         self.assertEqual(self.p.health(AGENT)['last_decision']['event'], 'Expired')
 
+    def test_unlimited_rate_and_total_can_be_narrowed_independently(self):
+        raw = dict(kind='mouse_write', operations=['click'], total=0, rate=0)
+        terms = Terms.parse(raw)
+        self.p.decide(self.p.propose([terms]), [terms])
+        g = self.p.grants[AGENT, 'mouse_write']
+        self.assertFalse(g.enabled)
+        self.p.manage(g, enabled=True)
+        self.p.charge(g, 500)
+        self.p.finish(g)
+        self.p.manage(g, rate=3)
+        with self.assertRaisesRegex(PermissionError, 'rate limit'):
+            self.p.charge(g)
+        self.now += 1
+        self.p.manage(g, total=501)
+        with self.assertRaises(ValueError):
+            self.p.manage(g, terms=terms)
+        self.p.charge(g)
+        self.p.finish(g)
+        self.assertFalse(self.p.grants)
+
     def test_unknown_fields_and_profile_escalation_fail_closed(self):
         for spec in (dict(kind='overlay', approved=True), dict(kind='capture', window=12),
                      dict(kind='keyboard_read', keys=[]), dict(kind='mouse_write', operations=['click'], rate=True)):

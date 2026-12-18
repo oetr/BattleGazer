@@ -467,7 +467,8 @@ def permission_schema(kinds):
             'keys': {'type': 'array', 'items': {'type': 'string'}, 'maxItems': 64},
             'operations': {'type': 'array', 'items': {'type': 'string', 'enum': sorted(set.union(*OPERATIONS.values()))}},
             'hold_ms': {**positive, 'maximum': 1000}, 'simultaneous': {'type': 'boolean', 'default': False},
-            'total': positive, 'rate': {**positive, 'maximum': 360}}}}
+            'total': {'type': 'integer', 'minimum': 0, 'description': '0 = unlimited uses'},
+            'rate': {'type': 'integer', 'minimum': 0, 'maximum': 360, 'description': '0 = unlimited rate'}}}}
 
 
 def permission_tools(profile):

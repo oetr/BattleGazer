@@ -759,8 +759,8 @@ class DesktopControlBridge(QObject):
             if self.typing is not envelope:
                 return
             now = self.permissions.clock()
-            available = g.terms.rate - g.rate(now)
-            if available <= 0 and g.count < g.terms.total:
+            available = g.terms.rate - g.rate(now) if g.terms.rate else 8
+            if available <= 0 and (not g.terms.total or g.count < g.terms.total):
                 # Earlier taps and chunks share the same sliding one-second budget.
                 ready = g.recent[-g.terms.rate] + 1
                 self.type_timer.start(max(1, math.ceil((ready - now) * 1000)))

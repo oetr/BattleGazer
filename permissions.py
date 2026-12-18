@@ -10,6 +10,8 @@ from desktop_control import ToolProfile, key_identity
 
 AGENT = 'agent'
 WRITES = {'keyboard_write', 'mouse_write'}
+METERED = WRITES | {'capture', 'python'}
+LIMITS = dict(rate=360, total=2**31 - 1, seconds=86400)
 INPUT = WRITES | {'keyboard_read', 'mouse_read'}
 NAMES = dict(keyboard_read='Read keyboard', keyboard_write='Press keys',
              mouse_read='Read mouse', mouse_write='Control mouse', capture='Capture screen',
@@ -86,10 +88,10 @@ class Terms:
             values['operations'] = choices(raw.get('operations'), 'operations', OPERATIONS[kind])
             if 'type' in values['operations'] and values['keys'] != ('*',):
                 raise ValueError('Typing requires all keys')
-        if kind in WRITES | {'capture', 'python'}:
+        if kind in METERED:
             fields.update(('rate', 'total'))
-            values.update(rate=number(raw.get('rate', 1), 'rate', 1, 360),
-                          total=number(raw.get('total', 1), 'total'))
+            for name in ('rate', 'total'):
+                values[name] = number(raw.get(name, 1), name, 0, LIMITS[name])
         if kind in WRITES:
             if 'hold' in values['operations']:
                 fields.add('hold_ms')
@@ -124,7 +126,8 @@ class Terms:
                 continue
             ceiling, value = getattr(self, field), getattr(selected, field)
             if value != ceiling:
-                number(value, field, 1, ceiling or (86400 if field == 'seconds' else 0))
+                maximum = LIMITS.get(field, 0) if field == 'seconds' or self.kind in METERED else 0
+                number(value, field, 1, ceiling or maximum)
         if selected.simultaneous and not self.simultaneous:
             return False
         return replace(selected, keys=self.keys, operations=self.operations,
@@ -153,8 +156,10 @@ class Terms:
         parts = [NAMES[self.kind], *self.scope()]
         if self.hold_ms:
             parts.append(f'holds up to {self.hold_ms} ms')
-        if self.total:
-            parts.append('once' if self.total == 1 else f'{self.rate}/s, {self.total} total')
+        if self.kind in METERED:
+            rate = f'{self.rate}/s' if self.rate else 'unlimited rate'
+            total = f'{self.total} total' if self.total else 'unlimited uses'
+            parts.append('once' if self.total == 1 else f'{rate}, {total}')
         if self.kind in WRITES:
             parts.append('alongside you' if self.simultaneous else 'yields to you + 1s')
         parts.append(f'{self.seconds}s or exit' if self.seconds else 'until exit')
@@ -324,10 +329,11 @@ class Permissions:
             if not t.permits(terms):
                 raise ValueError('Cannot expand an existing grant')
             t = terms
-        if rate is not None:
-            t = replace(t, rate=number(rate, 'rate', 1, t.rate))
-        if total is not None:
-            t = replace(t, total=number(total, 'total', 1, t.total))
+        for field, value in (('rate', rate), ('total', total)):
+            if value is not None:
+                if t.kind not in METERED:
+                    raise ValueError('This permission has no action limits')
+                t = replace(t, **{field: number(value, field, 1, getattr(t, field) or LIMITS[field])})
         if priority:
             t = replace(t, simultaneous=False)
         if enabled:

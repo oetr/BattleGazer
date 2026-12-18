@@ -411,7 +411,7 @@ class LiveEngine(QObject):
                     continue
                 for kind in ('python', 'capture'):
                     g = self.manager.permissions.get(task.id, kind)
-                    if g and g.count >= g.terms.total:
+                    if g and g.terms.total and g.count >= g.terms.total:
                         self._deliver_events(stream)
                         self.manager.permissions.finish(g)
             except Exception as exc:
@@ -447,7 +447,7 @@ class LiveEngine(QObject):
                 kinds = ('capture',) if spec['sources'] else ()
                 if stream.pending and spec['sources']:
                     capture = self.manager.permissions.get(stream.task.id, 'capture')
-                    if not capture or capture.count >= capture.terms.total:
+                    if not capture or capture.terms.total and capture.count >= capture.terms.total:
                         stream.skipped += 1
                         continue
                 preflight = kinds + (('python',) if submit else ())

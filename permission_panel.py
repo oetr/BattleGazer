@@ -8,7 +8,7 @@ from PySide6.QtWidgets import (QAbstractButton, QFormLayout, QFrame, QGridLayout
                                QLineEdit, QPushButton, QSpinBox, QVBoxLayout, QWidget)
 
 from conversation_panel import CheckBox, ConversationPanel, card, label, line, scale_type
-from permissions import AGENT, NAMES, WRITES, keyboard_keys
+from permissions import AGENT, LIMITS, METERED, NAMES, WRITES, keyboard_keys
 
 
 # Short action labels keep Manage and Revoke on the same row at the minimum width.
@@ -45,8 +45,9 @@ def limit_text(terms):
     limits = [f'{terms.seconds:,} s or until exit' if terms.seconds else 'Until exit']
     if terms.total == 1:
         limits.append('One use')
-    elif terms.total:
-        limits.extend([f'{terms.rate}/s', f'{terms.total:,} total'])
+    elif terms.kind in METERED:
+        limits.extend([f'{terms.rate}/s' if terms.rate else 'Unlimited rate',
+                       f'{terms.total:,} total' if terms.total else 'Unlimited uses'])
     return '   ·   '.join(limits)
 
 
@@ -172,14 +173,16 @@ def limits(layout, terms, draft, *, managing=False):
     for field, title, suffix in [('seconds', 'Duration', ' s'), ('rate', 'Rate', ' / s'),
                                  ('total', 'Total uses', ''), ('hold_ms', 'Maximum hold', ' ms')]:
         value = getattr(terms, field)
-        if not value and field != 'seconds':
+        if not value and field != 'seconds' and not (field in LIMITS and terms.kind in METERED):
             continue
         edit = LimitSpinBox()
         edit.setAccessibleName(field)
-        edit.setRange(int(bool(value)), value or 86400)
+        edit.setRange(int(bool(value)), value or LIMITS[field])
         edit.setValue(value)
         edit.setSuffix(suffix)
-        if not value:
+        if not value and field != 'seconds':
+            edit.setSpecialValueText('Unlimited')
+        elif not value:
             edit.setSpecialValueText('Until exit')
             edit.setToolTip('Set a duration in seconds, or zero for access until exit.')
         draft.bind(field, edit)
