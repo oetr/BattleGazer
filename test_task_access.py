@@ -80,6 +80,19 @@ class TaskContracts(unittest.TestCase):
         self.assertNotIn((s.task.id, 'keyboard_write'), self.p.grants)
         self.desktop.press_keys.assert_not_called()
 
+    def test_task_click_does_not_use_main_agent_position_permission(self):
+        from test_desktop_access import authorize
+        authorize(self.desktop.control_bridge, [dict(kind='mouse_read', operations=['position'])])
+        s = self.stream(False, dict(kind='mouse_write', operations=['click'], total=3))
+        mouse = self.p.grants[s.task.id, 'mouse_write']
+        self.p.manage(mouse, enabled=True)
+        self.desktop.click.return_value = dict(mouse=dict(x=1, y=2, monitor=0))
+        s.submitted = time.monotonic_ns()
+        s.intents = [['click', 'left']]
+        self.tasks.deliver(s)
+        self.assertEqual(mouse.count, 1)
+        self.assertEqual(self.p.get('agent', 'mouse_read').count, 0)
+
     def test_write_pause_is_device_local_and_restart_requires_a_fresh_intent(self):
         s = self.stream(False, dict(kind='mouse_write', operations=['click'], total=3))
         self.tasks.deliver(s)

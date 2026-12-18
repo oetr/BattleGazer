@@ -149,17 +149,18 @@ class DesktopAccess:
                 and self.monitor.focused(g.terms, True)):
             return g
 
-    def filter(self, result, submitted=None):
+    def filter(self, result, submitted=None, owner=AGENT):
         if 'events' in result and 'instance_id' in result:
             if not self.store.get(AGENT, 'microphone'):
                 result.update(events=[], muted=True, available=False)
             else:
                 for event in result['events']:
-                    self.filter(event, submitted)
-        if not self.store.get(AGENT, 'gaze') and 'gaze' in result:
+                    self.filter(event, submitted, owner)
+        if 'gaze' in result and (owner != AGENT or not self.store.get(AGENT, 'gaze')):
             result['gaze'] = None
         if 'mouse' in result or 'pointer' in result:
-            g = self.position(submitted)
+            # Task intents receive acknowledgments, not the main agent's observations.
+            g = self.position(submitted) if owner == AGENT else None
             if not g:
                 for name in ('mouse', 'pointer'):
                     if name in result:
@@ -311,7 +312,7 @@ class DesktopAccess:
         if g and not env.get('job'):
             if g.terms.kind not in WRITES or not self.busy(g.terms.kind.split('_')[0]):
                 self.store.finish(g)
-        return self.filter(response, env.get('submitted'))
+        return self.filter(response, env.get('submitted'), env.get('owner', AGENT))
 
     def sent(self, g, amount):
         self.store.sent(g, amount)
