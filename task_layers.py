@@ -140,6 +140,12 @@ class LayerTasks(TaskAccess, TaskManager):
         self.settings = settings
         self.next_save = self.clock() + 10
 
+    def restore(self, record):
+        # Remembering access must not start previously running workers on launch.
+        if record['status'] == 'running' and (self.permissions.rules or self.permissions.paused):
+            record = dict(record, status='suspended')
+        super().restore(record)
+
     def save(self, *, changed=False):
         if self.settings is None:
             return
@@ -185,9 +191,10 @@ class LayerTasks(TaskAccess, TaskManager):
                                        if who == item['id'] and self.permissions.get(who, kind)]
         retarget = (name == 'task_update' and result.get('kind') == 'live'
                     and {'monitor', 'monitors'}.intersection(args['change']))
-        if name == 'task_start' or retarget:
+        if name == 'task_start' or retarget or (name == 'task_update' and self.permissions.rules
+                                               and not result.get('removed')):
             task = self.tasks[result['id']]
-            if task.id not in existing and task.waiting and task.contract_revision == task.revision:
+            if task.id not in existing and task.contract_revision == task.revision:
                 self.request_access(task.id, [])
             if request := self.permissions.pending.get(task.id):
                 result['pending'] = request.id
@@ -355,6 +362,11 @@ class LayerTasks(TaskAccess, TaskManager):
                 self.live = LiveEngine(self)
             self.live.changed(old, new)
         if new is not None:
+            # Only bind new authority once both the revision and its stream manager are current.
+            if not old or new.contract_revision != old.contract_revision:
+                self.cover_task(new)
+                for consumer in self.consumers(new):
+                    self.cover_task(consumer)
             self.refresh(new)
         else:
             self.layers.pop(old.id, None)

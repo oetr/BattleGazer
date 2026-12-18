@@ -11,7 +11,7 @@ from PySide6.QtCore import QRect
 from desktop_control import CANVAS_Z, monitor_layout
 from gaze_overlay import DesktopController, DesktopControlBridge, paint_annotation
 from task_layers import LayerTasks
-from permissions import Permissions
+from permissions import Permissions, Terms
 
 
 class GrantedTasks(LayerTasks):
@@ -74,6 +74,51 @@ class TaskContracts(unittest.TestCase):
         self.desktop.key_hold.stop.assert_called_once()
         self.tasks.deliver(s)
         self.desktop.press_keys.assert_called_once()
+
+    def test_saved_access_renews_validated_scripts_and_requests_only_uncovered_input(self):
+        workers = self.enterContext(patch('live_tasks.LiveWorker'))
+        bridge = self.desktop.control_bridge
+        bridge.access.monitor.open = bridge.access.monitor.sync = Mock()
+        rule = Terms.parse(dict(kind='mouse_write', operations=['click'], rate=0, total=0))
+        self.p.configure('custom', [Terms('task'), Terms('overlay'), Terms('python'), rule])
+        spec = dict(kind='live', sources=[], monitor=0, code='def on_frame(ctx): pass',
+                    inputs=[rule.rule_data(), dict(kind='keyboard_read', keys=['left'])])
+        result = self.tasks.execute('task_start', dict(spec=spec))
+        owner = result['id']
+        self.assertEqual(result['status'], 'running')
+        self.assertEqual([t.kind for t in self.p.pending[owner].terms], ['keyboard_read'])
+        self.assertEqual(self.p.require(owner, 'mouse_write').terms, rule)
+        old = self.tasks.live.streams[owner]
+        consumer = self.event_consumer(old.task)
+        before = self.p.require(consumer.id, 'python')
+        script = self.p.require(owner, 'python')
+        self.assertEqual(workers.call_count, 1)
+        result = self.tasks.execute('task_update', dict(id=owner, revision=1, change=dict(
+            action='configure', code='def on_frame(ctx): return None', inputs=[rule.rule_data()])))
+        self.assertNotIn('pending', result)
+        self.assertTrue(old.cancelled)
+        self.assertEqual(workers.call_count, 2)
+        current = self.p.require(owner, 'python')
+        self.assertNotEqual(script.terms.detail, current.terms.detail)
+        self.assertEqual(current.request.revision, 2)
+        self.assertIsNot(before, self.p.require(consumer.id, 'python'))
+        self.assertTrue(self.tasks.permitted(consumer))
+        self.p.revoke(owner, 'mouse_write')
+        self.tasks.update(owner, 2, dict(action='configure', code=spec['code']))
+        self.assertIsNone(self.p.get(owner, 'mouse_write'))
+
+    def test_saved_access_restores_definition_but_does_not_run_worker(self):
+        workers = self.enterContext(patch('live_tasks.LiveWorker'))
+        self.p.configure('custom', [Terms('task'), Terms('overlay'), Terms('python')])
+        task = self.tasks.start(dict(kind='live', sources=[], monitor=0, code='def on_frame(ctx): pass', restore=True))
+        record, = self.tasks.snapshot()
+        self.tasks.update(task.id, 1, dict(action='remove'))
+        self.tasks.restore(record)
+        self.assertEqual(self.tasks.tasks[task.id].status, 'suspended')
+        self.assertFalse(self.tasks.live.streams)
+        self.tasks.update(task.id, 2, dict(action='resume'))
+        self.assertEqual(workers.call_count, 2)
+        self.assertIn(task.id, self.tasks.live.streams)
 
     def test_simulation_never_grants_write_or_uses_backend(self):
         s = self.stream(True)

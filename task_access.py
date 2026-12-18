@@ -41,10 +41,10 @@ def contracts(task):
         yield Terms('mouse_read', operations=('position',))
     sources = s.get('sources', [s] if 'region' in s else [])
     if sources:
-        yield Terms('capture', detail='; '.join(map(source_scope, sources)), rate=360, total=2**31-1)
+        yield Terms('capture', detail='; '.join(map(source_scope, sources)))
     if 'code' in s:
         digest = hashlib.sha256(s['code'].encode()).hexdigest()[:12]
-        yield Terms('python', detail=f"{s.get('hook', 'on_frame')} · script {digest}", rate=360, total=2**31-1)
+        yield Terms('python', detail=f"{s.get('hook', 'on_frame')} · script {digest}")
     for raw in s.get('inputs', []):
         term = Terms.parse(raw)
         if not (s.get('simulate') and term.kind in WRITES):
@@ -56,7 +56,17 @@ class TaskAccess:
         bridge = self.desktop.control_bridge
         self.permissions = bridge.permissions
         self.permissions.current = self.current_request
+        self.permissions.refresh_tasks = self.apply_saved_access
         bridge.tasks = self
+
+    def apply_saved_access(self):
+        for task in self.tasks.values():
+            self.cover_task(task)
+
+    def cover_task(self, task):
+        if self.permissions.rules and task.requirements:
+            self.permissions.cover(task.requirements, task.id, task.contract_revision,
+                                   task.spec.get('name', task.kind))
 
     def current_request(self, request):
         task = self.tasks.get(request.owner)
@@ -75,6 +85,8 @@ class TaskAccess:
         needed = {t.kind: t for t in task.requirements}
         if not terms:
             terms = [t for k, t in needed.items() if (owner, k) not in self.permissions.grants]
+            if not terms:
+                return None
         requested = []
         for term in terms:
             ceiling = needed.get(term.kind)
