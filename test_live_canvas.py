@@ -6,9 +6,10 @@ from PySide6.QtCore import QRect
 from PySide6.QtGui import QColor, QImage
 from PySide6.QtWidgets import QApplication
 
-from gaze_overlay import paint_annotation
+from gaze_overlay import paint_annotation, screenshot_image
 from live_canvas import GLCanvas, compose, compose_monitors
 from live_spec import validate_live, validate_views
+from task_layers import Layer, canvas
 
 
 class CanvasTests(unittest.TestCase):
@@ -44,6 +45,25 @@ class CanvasTests(unittest.TestCase):
         self.assertEqual(right.pixelColor(0, 0), QColor('red'))
         self.assertEqual(right.pixelColor(1, 0), QColor('blue'))
         self.assertEqual(right.pixelColor(2, 0).alpha(), 0)
+
+    def test_shared_desktop_pixels_receive_global_and_local_commands_once_in_draw_order(self):
+        left, right = QRect(-4, -1, 4, 4), QRect(-2, -1, 4, 4)
+        desktop = left.united(right)
+        frames = {'red': self.frame.copy(3, 0, 1, 1), 'blue': self.frame.copy(0, 0, 1, 1)}
+        views = [dict(source='red', fit='stretch', opacity=0.5),
+                 dict(monitor=0, source='red', rect=[0, 1, 4, 2], fit='stretch'),
+                 dict(monitor=2, source='blue', rect=[0, 1, 4, 1], fit='stretch'),
+                 dict(monitor=2, type='erase', x=-2, y=2, width=4, height=1)]
+        for monitors in ({0: left, 2: right}, {2: right, 0: left}):
+            images = compose_monitors(monitors, desktop, frames, views, paint_annotation)
+            parts = [(image, monitors[i].topLeft() - desktop.topLeft(), None) for i, image in images.items()]
+            out = screenshot_image({'tasks'}, None, canvas(6, 4), desktop.getRect(), desktop.getRect(),
+                                   layers={'live': Layer(0, parts)})
+            for x in (1, 2, 4):
+                self.assertAlmostEqual(out.pixelColor(x, 0).alpha(), 128, delta=1)
+            self.assertEqual(out.pixelColor(2, 1), QColor('blue'))
+            self.assertEqual(out.pixelColor(1, 2), QColor('red'))
+            self.assertEqual(out.pixelColor(2, 2).alpha(), 0)
 
     def test_default_image_fits_the_whole_desktop_even_on_raster_fallback(self):
         from unittest.mock import patch

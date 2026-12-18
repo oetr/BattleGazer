@@ -1,12 +1,26 @@
 """Ordered operations on a live task's own surface, shared by raster and GL painters."""
 
+from dataclasses import dataclass
+
 from PySide6.QtCore import QRect, QRectF, QSize, Qt
-from PySide6.QtGui import QGuiApplication, QImage, QOffscreenSurface, QOpenGLContext, QPainter, QTransform
+from PySide6.QtGui import QGuiApplication, QImage, QOffscreenSurface, QOpenGLContext, QPainter, QRegion, QTransform
 
 from live_spec import check_size
 
 
-def _draw(painter, canvas, image, view):
+@dataclass(frozen=True)
+class _Tile:
+    screen: QRect
+    region: QRegion
+    desktop: QRect
+    monitors: dict[int, QRect]
+
+
+def _draw(painter, canvas, frames, view, paint):
+    if 'type' in view:
+        paint(painter, (0, 0), {'elements': [view]})
+        return
+    image = view['array'] if 'array' in view else frames[view['source']]
     crop = QRect(*view['crop']) if 'crop' in view else image.rect()
     if not image.rect().contains(crop):
         raise ValueError("View crop outside the source image")
@@ -49,24 +63,23 @@ def paint_scene(device, size, frames, views, paint, tile=None):
         painter.fillRect(canvas, Qt.GlobalColor.transparent)
         painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
         if tile is not None:
-            monitor, screen, desktop = tile
-            to_local = QTransform.fromTranslate(-screen.x(), -screen.y())
+            canvas = tile.desktop
+            painter.translate(-tile.screen.topLeft())
+            painter.setClipRegion(tile.region)
         for view in views:
-            target = canvas
-            if tile is not None:
-                # Keep the original order: a local erase can cut through a desktop image.
-                if 'monitor' in view:
-                    if view['monitor'] != monitor:
-                        continue
-                    painter.resetTransform()
-                else:
-                    painter.setTransform(to_local)
-                    target = desktop
-            if 'type' in view:
-                paint(painter, (0, 0), {'elements': [view]})
-            else:
-                image = view['array'] if 'array' in view else frames[view['source']]
-                _draw(painter, target, image, view)
+            if tile is None or 'monitor' not in view:
+                _draw(painter, canvas, frames, view, paint)
+                continue
+            local = tile.monitors[view['monitor']]
+            if not tile.region.intersects(local):
+                continue
+            painter.save()
+            try:
+                painter.setClipRect(local, Qt.ClipOperation.IntersectClip)
+                painter.translate(local.topLeft())
+                _draw(painter, QRect(0, 0, local.width(), local.height()), frames, view, paint)
+            finally:
+                painter.restore()
     finally:
         painter.end()
 
@@ -154,5 +167,14 @@ def compose(size, frames, views, paint, gpu=None, *, tile=None):
 
 
 def compose_monitors(monitors, desktop, frames, views, paint, gpu=None):
-    return {i: compose((screen.width(), screen.height()), frames, views, paint, gpu,
-                       tile=(i, screen, desktop)) for i, screen in monitors.items()}
+    # Shared desktop pixels belong to one surface, but receive commands from every covering screen.
+    covered = QRegion()
+    images = {}
+    for i, screen in sorted(monitors.items()):
+        region = QRegion(screen).subtracted(covered)
+        if region.isEmpty():
+            continue
+        covered = covered.united(screen)
+        tile = _Tile(screen, region, desktop, monitors)
+        images[i] = compose((screen.width(), screen.height()), frames, views, paint, gpu, tile=tile)
+    return images
