@@ -344,6 +344,10 @@ class TaskManager:
             task.since, task.status, task.error = now, "running", ""
         else:
             raise ValueError("Invalid change for this task or status")
+        # A paused image is intentionally frozen. A restarted stream must publish fresh pixels.
+        if task.kind == "live" and (action in ("suspend", "resume") or
+                                    action == "hide" and task.status == "running"):
+            task.asset, task.metrics = None, {}
         self.changed(old, task)
         return task
 

@@ -130,6 +130,22 @@ class LiveTests(unittest.TestCase):
         self.assertIsNotNone(paused.asset)
         self.assertFalse(self.manager.live.streams)
 
+    def test_restart_never_republishes_unvalidated_pixels(self):
+        task = self.manager.start(self.spec)
+        self.wait(lambda: task.asset)
+        paused = self.manager.update(task.id, 1, dict(action='pause'))
+        self.assertIn(task.id, self.manager.layers)
+        resumed = self.manager.update(task.id, paused.revision, dict(action='resume'))
+        self.assertNotIn(task.id, self.manager.layers)
+        self.wait(lambda: resumed.asset)
+        self.manager.suspend()
+        self.backend.grab.side_effect = ValueError('source closed')
+        restarted = self.manager.update(task.id, self.manager.tasks[task.id].revision, dict(action='resume'))
+        self.assertNotIn(task.id, self.manager.layers)
+        self.assertFalse(restarted.metrics)
+        self.wait(lambda: restarted.status == 'failed')
+        self.assertNotIn(task.id, self.manager.layers)
+
     def test_completed_event_precedes_failure_of_next_capture(self):
         finished = Future()
         finished.set_result(([], 'finished'))
