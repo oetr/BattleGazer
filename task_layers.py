@@ -361,6 +361,7 @@ class LayerTasks(TaskAccess, TaskManager):
             if self.live is None:
                 self.live = LiveEngine(self)
             self.live.changed(old, new)
+            self.desktop.control_bridge.access.refresh_inputs()
         if new is not None:
             # Only bind new authority once both the revision and its stream manager are current.
             if not old or new.contract_revision != old.contract_revision:

@@ -512,7 +512,9 @@ class InputMonitor(QObject):
         self.sync()
         t = g.terms
         device = t.kind.split('_')[0]
-        reader = self.readers[g.id]
+        reader = self.readers.get(g.id)
+        if reader is None:
+            g.deny('input subscription inactive')
         if (t.window and device == 'keyboard' and (not self.delivery or not self.delivery.active
                                                   or self.delivery.windows.get(t.window) != t.pid)):
             g.deny('cannot verify keyboard delivery to approved window')

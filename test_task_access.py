@@ -212,6 +212,43 @@ class TaskContracts(unittest.TestCase):
         self.tasks.deliver(s)
         self.assertEqual(keyboard.count, 2)
 
+    def test_input_queues_follow_individual_resume_not_saved_grants(self):
+        self.enterContext(patch('live_tasks.LiveWorker'))
+        bridge = self.desktop.control_bridge
+        monitor = bridge.access.monitor
+        monitor.open = monitor.sync = Mock()
+        read = Terms.parse(dict(kind='keyboard_read', keys=['x']))
+        self.p.configure('custom', [Terms('task'), Terms('overlay'), Terms('python'), read])
+        task = self.tasks.start(dict(kind='live', sources=[], monitor=0, code='def on_frame(ctx): pass',
+                                     inputs=[read.rule_data()], restore=True))
+        owner = task.id
+        edges = [('x', True), ('x', False)]
+
+        def type_x():
+            for key, pressed in edges:
+                monitor.record('keyboard', key, pressed)
+
+        def resume():
+            type_x()
+            with self.assertRaises(PermissionError):
+                bridge.access.read(owner, 'keyboard')
+            self.tasks.update(owner, self.tasks.tasks[owner].revision, dict(action='resume'))
+            self.assertEqual(bridge.access.read(owner, 'keyboard')['events'], [])
+            type_x()
+            self.assertEqual(bridge.access.read(owner, 'keyboard')['events'], edges)
+
+        type_x()
+        self.tasks.update(owner, task.revision, dict(action='pause'))
+        resume()
+        self.assertEqual(bridge.access.read('agent', 'keyboard')['events'], edges * 3)
+        bridge.pause_permissions(True)
+        bridge.pause_permissions(False)
+        resume()
+        record, = self.tasks.snapshot()
+        self.tasks.update(owner, record['revision'], dict(action='remove'))
+        self.tasks.restore(record)
+        resume()
+
     def test_rejected_live_submission_preserves_quota_and_queued_input(self):
         self.desktop.application.screens()[0].refreshRate.return_value = 60
         self.desktop.overlay.winId.return_value = 99

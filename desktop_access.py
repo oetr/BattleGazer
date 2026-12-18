@@ -101,11 +101,19 @@ class DesktopAccess:
                 self.desktop.clear_overlays(temporary=True)
         if owner != AGENT and b.tasks:
             b.tasks.permissions_changed(owner, kind, event)
-        if not p.paused and any(k in INPUT and g.enabled for (_, k), g in p.grants.items()):
-            self.monitor.subscribe(p.grants.values())
-        elif event != 'Replaced':
-            self.monitor.close()
+        self.refresh_inputs(replacing=event == 'Replaced')
         self.updated(owner, kind, event)
+
+    def refresh_inputs(self, *, replacing=False):
+        p, tasks = self.store, self.bridge.tasks
+        if p.paused or not any(k in INPUT and g.enabled for (_, k), g in p.grants.items()):
+            if not replacing:
+                self.monitor.close()
+            return
+        # A saved read grant outlives the stream. Its event queue must not.
+        streams = tasks.live.streams if tasks and tasks.live else ()
+        self.monitor.subscribe(g for (owner, kind), g in p.grants.items()
+                               if (owner == AGENT or owner in streams) and p.get(owner, kind) is g)
 
     def decision(self, owner, event):
         b = self.bridge
