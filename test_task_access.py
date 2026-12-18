@@ -3,6 +3,7 @@ os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 import unittest
 import time
 from concurrent.futures import Future
+from contextlib import contextmanager
 from dataclasses import replace
 from threading import Event
 from unittest.mock import Mock, patch
@@ -263,6 +264,49 @@ class TaskContracts(unittest.TestCase):
         self.assertEqual(access.read('agent', 'mouse')['events'], [('scroll', 5)])
         reply = access.command('request_permissions', dict(permissions=[read.rule_data()]))
         self.assertEqual(reply['activated'], ['keyboard_read'])
+
+    @contextmanager
+    def failed_keyboard_validation(self):
+        monitor = self.desktop.control_bridge.access.monitor
+        display, notifier = Mock(), Mock()
+
+        def open_monitor():
+            monitor.display, monitor.reader = display, notifier
+
+        monitor.open = open_monitor
+        with patch('desktop_access.KeyDelivery.validate', side_effect=PermissionError('wrong PID')) as validate:
+            yield
+        validate.assert_called_once_with(display, 5, 8)
+        self.assertIsNone(monitor.display)
+        self.assertIsNone(monitor.reader)
+        self.assertFalse(monitor.readers)
+        display.close.assert_called_once()
+        notifier.setEnabled.assert_called_with(False)
+        notifier.deleteLater.assert_called_once()
+
+    def test_failed_automatic_preparation_closes_monitor_without_a_grant(self):
+        self.desktop.control_bridge.access.monitor.open = Mock(side_effect=ConnectionError('offline'))
+        self.p.configure('custom', [Terms('keyboard_read', keys=('left',))])
+        with self.failed_keyboard_validation():
+            task = self.tasks.start(dict(kind='live', sources=[], monitor=0, code='def on_frame(ctx): pass',
+                                         inputs=[dict(kind='keyboard_read', keys=['left'], window=5, pid=8)]))
+        self.assertFalse(self.p.grants)
+        self.assertEqual((self.p.history[-1]['owner'], self.p.history[-1]['event']), (task.id, 'Unavailable'))
+
+    def test_failed_native_start_closes_monitor_and_keeps_grant_paused(self):
+        monitor = self.desktop.control_bridge.access.monitor
+        monitor.open = monitor.sync = Mock()
+        read = Terms('keyboard_read', keys=('left',), window=5, pid=8)
+        with patch('desktop_access.KeyDelivery.validate'):
+            self.p.decide(self.p.propose([read]), [read])
+        grant = self.p.require('agent', 'keyboard_read')
+        self.p.manage(grant, enabled=False)
+        before = self.p.version, list(self.p.history), self.p.cutoff.copy()
+        with self.failed_keyboard_validation(), self.assertRaisesRegex(PermissionError, 'wrong PID'):
+            self.p.manage(grant, enabled=True)
+        self.assertIs(self.p.grants['agent', 'keyboard_read'], grant)
+        self.assertFalse(grant.enabled)
+        self.assertEqual((self.p.version, list(self.p.history), self.p.cutoff), before)
 
     def test_saving_access_notifies_only_outstanding_requests_and_starts_once(self):
         workers = self.enterContext(patch('live_tasks.LiveWorker'))
