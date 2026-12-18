@@ -389,8 +389,12 @@ class Permissions:
                 self._record(replace(req, terms=(selected.pop(kind),)), 'Unavailable')
         for t in selected.values():
             self._grant(req, t, automatic=True)
-        if selected:
-            self.changed(owner, 'keyboard_write' if native_watcher else None, 'Automatic')
+        if owner != AGENT and selected.keys() <= WRITES:
+            # Device-only changes leave the worker's observations valid.
+            for kind in selected:
+                self.changed(owner, kind, 'Automatic')
+        elif selected:
+            self.changed(owner, None, 'Automatic')
         return missing
 
     @staticmethod

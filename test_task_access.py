@@ -425,6 +425,39 @@ class TaskContracts(unittest.TestCase):
                          ['permission_decision', 'finished'])
         worker.submit.assert_called_once()
 
+    def test_automatic_write_renewal_keeps_last_callback_but_rejects_its_stale_tap(self):
+        d = self.desktop
+        d.overlay.winId.return_value = 99
+        d.overlay.temporary_canvas = d.overlay.annotation_canvas = None
+        access = d.control_bridge.access
+        access.monitor.open = access.monitor.sync = Mock()
+        worker = self.enterContext(patch('live_tasks.LiveWorker')).return_value
+        callback = worker.submit.return_value = Future()
+        tap = Terms.parse(dict(kind='keyboard_write', operations=['tap'], keys=['x']))
+        self.p.configure('custom', [Terms('task'), Terms('overlay'), Terms('python', total=1),
+                                    replace(tap, total=0, rate=0)])
+        task = self.tasks.start(dict(kind='live', sources=[], monitor=0, fps=1, inputs=[tap.rule_data()],
+                                     delivery='immediate', code='def on_frame(ctx): pass'))
+        engine = self.tasks.live
+        stream = engine.streams[task.id]
+        first = self.p.require(task.id, tap.kind)
+        self.p.charge(first)
+        self.p.finish(first)
+        engine.advance()
+        engine.pending[0].result(timeout=2)
+        engine.collect()
+        reply = access.command('request_permissions', dict(recipient=task.id, permissions=[]))
+        self.assertEqual(reply['activated'], [tap.kind])
+        self.assertEqual([t.kind for t in self.p.pending[task.id].terms], ['python'])
+        self.assertIs(engine.streams[task.id], stream)
+        callback.set_result(([], 'finished', [['tap', ['x']]]))
+        self.app.processEvents()
+        self.assertEqual([e['event'] for e in self.tasks.events.take(time.monotonic())['events']], ['finished'])
+        self.assertEqual(task.usage['last_block'], 'stale operation')
+        self.assertEqual(self.p.require(task.id, tap.kind).count, 0)
+        d.press_keys.assert_not_called()
+        worker.submit.assert_called_once()
+
     @unittest.skipUnless(os.path.exists('/usr/bin/bwrap'), 'needs Bubblewrap')
     def test_isolated_worker_observes_only_approved_keys_and_taps_after_start(self):
         d = self.desktop
