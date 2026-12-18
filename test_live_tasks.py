@@ -99,6 +99,7 @@ class LiveTests(unittest.TestCase):
         source = dict(name='work', monitor=0, layers=[f'task:{ink.id}'])
         task = self.manager.start(dict(self.spec, sources=[source]))
         self.wait(lambda: task.asset and task.asset.pixelColor(5, 5) == QColor('blue'))
+        self.assertGreater(self.manager.permissions.require(task.id, 'capture').count, 0)
         self.manager.update(ink.id, 1, dict(action='hide'))
         self.wait(lambda: task.asset and task.asset.pixelColor(5, 5).alpha() == 0)
         self.manager.update(ink.id, 2, dict(action='show'))
@@ -230,6 +231,43 @@ def on_frame(ctx):
         self.assertEqual(saved['spec'], self.spec)
         self.wait(lambda: task.metrics['frames'] > count)
         self.assertEqual(task.asset.pixelColor(5, 5), QColor('red'))
+
+    def test_cancelled_queued_batch_preserves_other_streams_only_capture(self):
+        first = self.manager.start(self.spec)
+        engine, store = self.manager.live, self.manager.permissions
+        gate = Event()
+        self.addCleanup(gate.set)
+        engine.pool.submit(gate.wait, 4)
+        second = self.manager.start(self.spec)
+        capture = store.require(second.id, 'capture')
+        store.manage(capture, total=1)
+        engine.advance()
+        store.revoke(first.id, 'capture')
+        gate.set()
+        engine.pending[0].result(timeout=2)
+        engine.collect()
+        self.backend.grab.assert_not_called()
+        self.assertEqual(capture.count, 0)
+        engine.streams[second.id].due = 0
+        engine.advance()
+        engine.pending[0].result(timeout=2)
+        engine.collect()
+        self.backend.grab.assert_called_once()
+        self.assertEqual(capture.count, 1)
+        self.assertIsNotNone(second.asset)
+
+    def test_late_acquisition_does_not_charge_replacement_grant(self):
+        task = self.manager.start(self.spec)
+        engine, store = self.manager.live, self.manager.permissions
+        original = store.require(task.id, 'capture')
+        engine.advance()
+        engine.pending[0].result(timeout=2)
+        request = self.manager.request_access(task.id, [original.terms])
+        store.decide(request, request.terms)
+        engine.collect()
+        self.assertEqual(original.count, 1)
+        self.assertEqual(store.require(task.id, 'capture').count, 0)
+        self.assertIsNone(task.asset)
 
     def test_replacement_during_capture_never_reaches_script_or_layer(self):
         worker = self.enterContext(patch('live_tasks.LiveWorker')).return_value

@@ -141,18 +141,24 @@ class Stream:
         return compose(self.size, display, views, paint, gpu)
 
 
+def _desktop_key(src):
+    if 'window' in src:
+        return src['window'], src['pid']
+    if 'desktop' in capture_options(src)[0]:
+        return src['monitor']
+
+
 def _requests(streams, screens):
     requests = {}
     for stream in streams:
         for src in stream.task.spec['sources']:
-            if 'window' in src:
-                key = src['window'], src['pid']
-                region = QRect(*src['region']) if 'region' in src else None
-            elif 'desktop' in capture_options(src)[0]:
-                key = src['monitor']
-                region = _region(src, screens)
-            else:
+            key = _desktop_key(src)
+            if key is None:
                 continue
+            if 'window' in src:
+                region = QRect(*src['region']) if 'region' in src else None
+            else:
+                region = _region(src, screens)
             # A whole client has no fixed size and subsumes any crops of that client.
             previous = requests.get(key, QRect())
             requests[key] = None if previous is None or region is None else previous.united(region)
@@ -168,6 +174,14 @@ class FrameBatch:
         self.requests = _requests((s for s, _ in streams), screens)
         self.images = {}
         self.cache = {}
+        self.acquired = set()
+
+    def grab(self, capture):
+        self.images = capture.grab(self.requests, self.scene.excluded)
+        surfaces = {key for key, image in self.images.items() if not isinstance(image, Exception)}
+        for stream, _ in self.streams:
+            if any(_desktop_key(src) in surfaces for src in stream.task.spec['sources']):
+                self.acquired.add(stream)
 
     def source(self, src, desktop):
         layers, color = capture_options(src, 'original')
@@ -288,7 +302,7 @@ class LiveEngine(QObject):
         if batch.requests:
             if self.capture is None:
                 self.capture = XCapture()
-            batch.images = self.capture.grab(batch.requests, batch.scene.excluded)
+            batch.grab(self.capture)
         captured_at = time.monotonic()
         results = []
         for stream, elapsed in batch.streams:
@@ -298,7 +312,10 @@ class LiveEngine(QObject):
                     continue
                 sources = stream.task.spec['sources']
                 _check_sources(sources, batch.screens, batch.images)
-                frames = {s['name']: batch.source(s, self.desktop) for s in sources}
+                frames = {}
+                for src in sources:
+                    frames[src['name']] = batch.source(src, self.desktop)
+                    batch.acquired.add(stream)  # Includes layer-only sources without an X11 grab.
                 result = stream.render(frames, self.manager.paint, self.gpu)
                 if stream.worker and stream.pending is None:
                     submission = frames, elapsed, captured_at
@@ -381,6 +398,7 @@ class LiveEngine(QObject):
         try:
             screens = self._layout()
             active = []
+            captures = {}
             for stream, elapsed in due:
                 spec = stream.task.spec
                 rate = spec.get('fps', 'auto')
@@ -398,8 +416,10 @@ class LiveEngine(QObject):
                     if not capture or capture.count >= capture.terms.total:
                         stream.skipped += 1
                         continue
-                preflight = ('python',) if submit else ()
-                if stream.needs_frame() and self.manager.reserve(stream.task, *kinds, check_only=preflight):
+                preflight = kinds + (('python',) if submit else ())
+                if stream.needs_frame() and self.manager.reserve(stream.task, check_only=preflight):
+                    if spec['sources']:
+                        captures[stream] = self.manager.permissions.require(stream.task.id, 'capture')
                     stream.observed_at = time.monotonic_ns()
                     stream.expires = min((g.since + g.terms.seconds
                                           for (owner, kind), g in self.manager.permissions.grants.items()
@@ -413,7 +433,7 @@ class LiveEngine(QObject):
                 return
             batch = FrameBatch(active, self.manager.screens, self._scene(active))
             future = self.pool.submit(self._produce, batch)
-            self.pending = future, active, bridge.cancelled, now
+            self.pending = future, batch, captures, bridge.cancelled, now
             future.add_done_callback(lambda _: self.ready.emit())
         except Exception as exc:
             for stream, _ in due:
@@ -424,13 +444,20 @@ class LiveEngine(QObject):
     def collect(self):
         if self.closed or self.pending is None:
             return
-        future, due, token, start = self.pending
+        future, batch, captures, token, start = self.pending
+        if not future.done():
+            return
         self.pending = None
+        # A single batch is in flight. Settle its original grants before any
+        # layout or delivery rejection, never against a replacement stream.
+        store = self.manager.permissions
+        for stream in batch.acquired:
+            store.sent(captures[stream])
         try:
             self._layout()
             results = future.result()
         except Exception as exc:
-            results = [(s, exc, None) for s, _ in due]
+            results = [(s, exc, None) for s, _ in batch.streams]
         now = self.manager.clock()
         for stream, result, submission in results:
             task = stream.task
@@ -447,7 +474,6 @@ class LiveEngine(QObject):
                     inputs = self.manager.observations(task, on_delivery)
                     if stream.cancelled or token.is_set() or time.monotonic() >= stream.expires:
                         continue
-                    store = self.manager.permissions
                     python = store.require(task.id, 'python')
                     store.check(python)
                     stream.submit(*submission, inputs)
@@ -468,5 +494,8 @@ class LiveEngine(QObject):
             task.updated = self.manager.wall()
             self.manager.refresh(task)
             self._deliver_events(stream)
+        for stream in batch.acquired:
+            if stream.cancelled or token.is_set() or time.monotonic() >= stream.expires:
+                store.finish(captures[stream])
         self.callbacks()
         self._schedule()
