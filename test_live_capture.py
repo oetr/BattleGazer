@@ -102,6 +102,75 @@ class CaptureTests(unittest.TestCase):
         self.assertIn('keyboard', seen)
         self.assertGreaterEqual(seen.count('mouse'), 2)
 
+    def test_scoped_reads_drop_outside_edges_and_holds_without_stealing_client_input(self):
+        from unittest.mock import patch
+        from PySide6.QtWidgets import QApplication
+        from Xlib import X, XK, Xatom
+        from desktop_control import ToolProfile
+        from input_monitor import InputMonitor
+        from permissions import Permissions, Terms
+
+        qt = QApplication.instance() or QApplication([])
+        self.enterContext(patch.dict(os.environ, DISPLAY=self.name, XDG_SESSION_TYPE='x11'))
+        d, w = self.display, self.app
+        root = d.screen().root
+        active = d.intern_atom('_NET_ACTIVE_WINDOW')
+        root.change_property(active, Xatom.WINDOW, 32, [w.id])
+        w.change_attributes(event_mask=X.KeyPressMask | X.KeyReleaseMask | X.ButtonPressMask | X.ButtonReleaseMask)
+        w.raise_window()
+        w.set_input_focus(X.RevertToParent, X.CurrentTime)
+        d.xtest_fake_input(X.MotionNotify, x=25, y=15)
+        d.sync()
+        monitor = self.enterContext(closing(InputMonitor(lambda _: None, self.fail)))
+        monitor.open()
+        monitor.sources = dict.fromkeys(monitor.sources, False)
+        scope = dict(window=w.id, pid=self.pid)
+        store = Permissions(ToolProfile.DESKTOP)
+        terms = [Terms.parse(dict(kind='keyboard_read', keys=['right'], **scope)),
+                 Terms.parse(dict(kind='mouse_read', operations=['buttons', 'motion'], **scope))]
+        store.decide(store.propose(terms), terms)
+        keyboard, mouse = store.grants.values()
+        monitor.subscribe([keyboard, mouse])
+        key = d.keysym_to_keycode(XK.XK_Right)
+        empty = dict(pressed=[], events=[])
+
+        # Core keyboard focus moves even though the window manager property stays put.
+        self.cover.set_input_focus(X.RevertToParent, X.CurrentTime)
+        d.xtest_fake_input(X.KeyPress, key)
+        d.xtest_fake_input(X.KeyRelease, key)
+        d.xtest_fake_input(X.KeyPress, key)
+        w.set_input_focus(X.RevertToParent, X.CurrentTime)
+        d.sync()
+        self.assertEqual(monitor.read(keyboard), empty)
+        self.assertEqual(monitor.down['keyboard'], {'right'})
+        d.xtest_fake_input(X.KeyRelease, key)
+        d.sync()
+        self.assertEqual(monitor.read(keyboard), empty)
+
+        d.xtest_fake_input(X.MotionNotify, x=110, y=15)
+        d.xtest_fake_input(X.ButtonPress, 1)
+        d.xtest_fake_input(X.ButtonRelease, 1)
+        d.xtest_fake_input(X.MotionNotify, x=25, y=15)
+        d.sync()
+        self.assertEqual(monitor.read(mouse), empty)
+
+        while d.pending_events():
+            d.next_event()
+        d.xtest_fake_input(X.KeyPress, key)
+        d.xtest_fake_input(X.ButtonPress, 1)
+        d.xtest_fake_input(X.ButtonRelease, 1)
+        d.sync()
+        self.assertEqual(monitor.read(keyboard), dict(pressed=['right'], events=[('right', True)]))
+        self.assertEqual(monitor.read(mouse)['events'], [('left', True), ('left', False)])
+        self.assertIn(X.KeyPress, [d.next_event().type for _ in range(d.pending_events())])
+
+        root.change_property(active, Xatom.WINDOW, 32, [self.cover.id])
+        d.xtest_fake_input(X.KeyRelease, key)
+        root.change_property(active, Xatom.WINDOW, 32, [w.id])
+        d.sync()
+        self.assertEqual(monitor.read(keyboard), empty)
+        monitor.subscribe([])
+
     def test_covered_client_follows_resize_and_rejects_retargeting(self):
         self.assertEqual(list_windows(self.name), [dict(window=self.app.id, pid=self.pid, title='Movie',
                                                        width=80, height=60)])

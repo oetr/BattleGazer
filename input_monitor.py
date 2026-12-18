@@ -1,6 +1,7 @@
 """Desktop-thread input state. Raw events never leave the process unfiltered."""
 
 from collections import deque
+from dataclasses import dataclass, field
 import os
 import struct
 import time
@@ -13,6 +14,7 @@ from Xlib.protocol import rq
 from desktop_control import key_identity
 from live_capture import _pid
 from mouse_buttons import pointer_sources, MOUSE_BUTTONS
+from permissions import Grant
 
 
 def key_name(symbol):
@@ -76,6 +78,20 @@ def motion(data):
     return tuple(deltas)
 
 
+@dataclass
+class Subscription:
+    grant: Grant
+    events: deque = field(default_factory=lambda: deque(maxlen=64))
+    contacts: dict = field(default_factory=dict)
+    epoch: int = 0
+    grabbed: bool = False
+
+    def boundary(self):
+        self.events.clear()
+        self.contacts.clear()
+        self.epoch += 1
+
+
 class InputMonitor(QObject):
     def __init__(self, takeover, failed, clock=time.monotonic):
         super().__init__()
@@ -85,7 +101,8 @@ class InputMonitor(QObject):
         self.contacts = {}
         self.until = dict(keyboard=0, mouse=0)
         self.readers = {}
-        self.queues = {}
+        self.windows = set()
+        self.destroyed = set()
 
     def open(self):
         from Xlib.display import Display
@@ -108,6 +125,8 @@ class InputMonitor(QObject):
                 if not any(self.sources.get(v.deviceid) is False and v.attachment == master for v in devices):
                     raise RuntimeError('Missing physical input source')
             root = d.screen().root
+            self.active_atom = d.intern_atom('_NET_ACTIVE_WINDOW')
+            self.pid_atom = d.intern_atom('_NET_WM_PID')
             root.xinput_select_events([(xi.AllMasterDevices, xi.RawKeyPressMask | xi.RawKeyReleaseMask |
                                         xi.RawButtonPressMask | xi.RawButtonReleaseMask | xi.RawMotionMask),
                                        (xi.AllDevices, xi.HierarchyChangedMask)])
@@ -136,7 +155,8 @@ class InputMonitor(QObject):
             self.reader = None
         d, self.display = self.display, None
         self.readers.clear()
-        self.queues.clear()
+        self.windows.clear()
+        self.destroyed.clear()
         self.contacts.clear()
         for held in self.down.values():
             held.clear()
@@ -168,15 +188,31 @@ class InputMonitor(QObject):
                             raise RuntimeError('Keyboard mapping changed')
                     elif e.request == X.MappingPointer and tuple(d.get_pointer_mapping()[:3]) != (1, 2, 3):
                         raise RuntimeError('Pointer mapping changed')
-                if e.type != ge.GenericEventCode or e.send_event or e.extension != self.opcode:
+                if e.send_event:
+                    continue
+                if e.type != ge.GenericEventCode:
+                    if self.windows:
+                        self.window_event(e)
+                    continue
+                if e.extension != self.opcode:
                     continue
                 if e.evtype == xi.HierarchyChanged:
                     raise RuntimeError('Input devices changed')
+                if e.evtype in (xi.Enter, xi.Leave):
+                    # xXIEnterEvent.event, including crossings during a core grab.
+                    window, = struct.unpack_from('=I', e.data, 14)
+                    self.boundary(window, pointer=True)
+                    continue
                 master, _, code, source = struct.unpack_from('=HIIH', e.data)
+                if e.evtype == xi.RawMotion and self.down['mouse']:
+                    # Some implicit grabs suppress crossings entirely during a drag.
+                    self.boundary(pointer=True)
                 if self.sources[source]:
                     continue
                 if master == self.keyboard:
-                    self.record('keyboard', self.names[code], e.evtype == xi.RawKeyPress, (source, code))
+                    flags, = struct.unpack_from('=I', e.data, 14)
+                    self.record('keyboard', self.names[code], e.evtype == xi.RawKeyPress, (source, code),
+                                repeat=bool(flags & xi.KeyRepeat))
                 elif master == self.pointer:
                     if e.evtype == xi.RawMotion:
                         self.record('mouse', 'motion', motion(e.data))
@@ -191,14 +227,51 @@ class InputMonitor(QObject):
             finally:
                 self.failed()
 
+    def boundary(self, window=None, *, pointer=False, mode=None):
+        for reader in self.readers.values():
+            t = reader.grant.terms
+            if not t.window or window is not None and t.window != window:
+                continue
+            if pointer and t.kind != 'mouse_read':
+                continue
+            reader.boundary()
+            if mode in (X.NotifyGrab, X.NotifyUngrab):
+                reader.grabbed = mode == X.NotifyGrab
+
+    def window_event(self, event):
+        if event.type == X.PropertyNotify:
+            if event.atom == self.active_atom and event.window == self.display.screen().root:
+                self.boundary()
+            elif event.atom == self.pid_atom:
+                self.boundary(event.window.id)
+        elif event.type in (X.FocusIn, X.FocusOut):
+            self.boundary(event.window.id, mode=event.mode)
+        elif event.type in (X.EnterNotify, X.LeaveNotify):
+            self.boundary(event.window.id, pointer=True, mode=event.mode)
+        elif event.type in (X.DestroyNotify, X.UnmapNotify, X.MapNotify, X.ReparentNotify, X.ConfigureNotify):
+            if event.type == X.DestroyNotify:
+                self.destroyed.add(event.window.id)
+            self.boundary(event.window.id)
+
     def focused(self, t, pointer=False):
         if not t.window:
             return True
         from gaze_overlay import active_x11_window_id
 
         d = self.display
+        if not d or t.window in self.destroyed:
+            return False
         w = d.create_resource_object('window', t.window)
         if active_x11_window_id(d) != t.window or t.pid == os.getpid() or _pid(d, w) != t.pid:
+            return False
+        focus = d.get_input_focus().focus
+        for _ in range(16):
+            if focus == w:
+                break
+            if not focus or focus == X.PointerRoot or focus == d.screen().root:
+                return False
+            focus = focus.query_tree().parent
+        else:
             return False
         if pointer:
             point, size = w.query_pointer(), w.get_geometry()
@@ -215,8 +288,26 @@ class InputMonitor(QObject):
         return True
 
     def subscribe(self, grants):
-        self.readers = {g.id: g for g in grants if g.enabled and g.terms.kind in ('keyboard_read', 'mouse_read')}
-        self.queues = {k: self.queues.get(k, deque(maxlen=64)) for k in self.readers}
+        active = {g.id: g for g in grants if g.enabled and g.terms.kind in ('keyboard_read', 'mouse_read')}
+        windows = {g.terms.window for g in active.values() if g.terms.window}
+        d = self.display
+        if d and windows != self.windows:
+            # Passive boundaries share the raw stream's server ordering. Selecting routed XI2
+            # keys/buttons on a client window can steal its normal core input delivery.
+            root = d.screen().root
+            root.change_attributes(event_mask=X.PropertyChangeMask if windows else 0)
+            mask = X.PropertyChangeMask | X.FocusChangeMask | X.EnterWindowMask | X.LeaveWindowMask | X.StructureNotifyMask
+            for identifier in (windows ^ self.windows) - self.destroyed:
+                w = d.create_resource_object('window', identifier)
+                enabled = identifier in windows
+                w.change_attributes(event_mask=mask if enabled else 0)
+                w.xinput_select_events([(xi.AllMasterDevices, xi.EnterMask | xi.LeaveMask if enabled else 0)])
+            self.windows = windows
+            self.destroyed.intersection_update(windows)
+            self.sync()
+        elif d and active.keys() - self.readers.keys():
+            self.sync()
+        self.readers = {key: self.readers.get(key) or Subscription(g) for key, g in active.items()}
 
     @staticmethod
     def allowed(t, name):
@@ -236,17 +327,24 @@ class InputMonitor(QObject):
                 del self.contacts[device, name]
                 self.down[device].discard(name)
 
-    def record(self, device, name, value, source=None):
+    def record(self, device, name, value, source=None, *, repeat=False):
         if isinstance(value, bool):
+            repeat = repeat or value and source in self.contacts.get((device, name), ())
             self.contact(device, name, value, source)
         self.until[device] = self.clock() + 1
         self.takeover(device)
-        for key, g in list(self.readers.items()):
-            if g.terms.kind == device + '_read' and self.allowed(g.terms, name):
-                if self.focused(g.terms, device == 'mouse'):
-                    self.queues[key].append((name, value))
-                else:
-                    self.queues[key].clear()
+        for reader in self.readers.values():
+            t = reader.grant.terms
+            if t.kind != device + '_read' or not self.allowed(t, name):
+                continue
+            if t.window:
+                if reader.grabbed or repeat or name == 'motion' and self.down['mouse']:
+                    continue
+                if value is True:
+                    reader.contacts[source] = name
+                elif value is False and reader.contacts.pop(source, None) != name:
+                    continue
+            reader.events.append((name, value))
 
     def yielding(self, device, submitted):
         return bool(self.down[device]) or min(self.clock(), submitted) < self.until[device]
@@ -255,14 +353,23 @@ class InputMonitor(QObject):
         self.sync()
         t = g.terms
         device = t.kind.split('_')[0]
-        queue = self.queues[g.id]
-        if not self.focused(t, device == 'mouse'):
-            queue.clear()
-            g.deny('outside approved focus')
-        result = dict(pressed=sorted(k for k in self.down[device] if self.allowed(t, k)),
-                      events=[event for event in queue if self.allowed(t, event[0])])
-        queue.clear()
+        reader = self.readers[g.id]
+        epoch = reader.epoch
+        held = set(reader.contacts.values()) if t.window else self.down[device]
+        result = dict(pressed=sorted(k for k in held if self.allowed(t, k)),
+                      events=[event for event in reader.events if self.allowed(t, event[0])])
+        reader.events.clear()
         if 'position' in t.operations:
             p = self.display.screen().root.query_pointer()
             result['position'] = [p.root_x, p.root_y]
+        if t.window:
+            try:
+                valid = not reader.grabbed and self.focused(t, device == 'mouse')
+            except (RuntimeError, error.XError):
+                valid = False
+            # Do not publish provisional events if focus changed during the queries.
+            self.sync()
+            if not valid or epoch != reader.epoch or self.readers.get(g.id) is not reader:
+                reader.boundary()
+                g.deny('outside approved focus')
         return result
