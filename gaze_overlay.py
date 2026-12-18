@@ -610,7 +610,7 @@ class DesktopControlBridge(QObject):
             return
         self.active_job = self.job_envelope = None
         if isinstance(job, SandboxJob):
-            if self.python_mode == "control" and not result.get("cancelled"):
+            if self.python_mode == "control":
                 if result.get("ok"):
                     self.controller.desktop.key_hold.stop()
                     self.access.keys.clear()

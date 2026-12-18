@@ -18,6 +18,7 @@ class DesktopAccess:
         self.monitor = InputMonitor(self.takeover, self.lost)
         self.holders = {}
         self.keys = {}
+        self.timed_button = None
         self.scroll = None
         self.updated = lambda owner, kind, event: None
         p.prepare = self.prepare
@@ -47,6 +48,7 @@ class DesktopAccess:
             self.keys.clear()
         else:
             self.scroll = None
+            self.timed_button = None
             b.finish_motion(dict(ok=False, cancelled=True))
             b.buttons.stop()
             self.desktop.mouse_hold.stop()
@@ -131,7 +133,10 @@ class DesktopAccess:
 
     def held(self, owner):
         self.keys = {k: end for k, end in self.keys.items() if end > time.monotonic()}
-        return {device: list(self.keys if device == 'keyboard' else self.bridge.buttons.held)
+        buttons = list(self.bridge.buttons.held)
+        if self.timed_button and self.desktop.mouse_hold.timer.isActive():
+            buttons.append(self.timed_button)
+        return {device: list(self.keys) if device == 'keyboard' else buttons
                 for device, g in self.holders.items() if g.request.owner == owner}
 
     def position(self):
@@ -287,6 +292,9 @@ class DesktopAccess:
                         self.keys[k] = time.monotonic() + env['request']['duration']
                 if env['request']['command'] == 'mouse_down':
                     self.bridge.buttons.timers[env['request']['button']].start(g.terms.hold_ms)
+                elif env['request']['command'] == 'click':
+                    r = env['request']
+                    self.timed_button = r['button'] if r.get('duration') else None
         if g and not env.get('job'):
             if g.terms.kind not in WRITES or not self.busy(g.terms.kind.split('_')[0]):
                 self.store.finish(g)

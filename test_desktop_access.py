@@ -85,6 +85,16 @@ class Access(unittest.TestCase):
         self.assertFalse(self.call('keys', keys=['x'])['ok'])
         self.assertTrue(self.p.get(AGENT, 'mouse_write'))
 
+    def test_timed_click_appears_in_health_until_release(self):
+        authorize(self.b)
+        self.desktop.click.return_value = {}
+        active = self.desktop.mouse_hold.timer.isActive
+        active.return_value = True
+        self.assertTrue(self.call('click', button='left', duration=.8)['ok'])
+        self.assertEqual(self.call('permission_status')['held']['mouse'], ['left'])
+        active.return_value = False
+        self.assertEqual(self.call('permission_status')['held']['mouse'], [])
+
     def test_batch_from_before_regrant_cannot_use_replacement(self):
         import time
         authorize(self.b)

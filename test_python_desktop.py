@@ -877,6 +877,31 @@ bg.call('mouse_down', button='left')
             self.assertNotIn("python_sandbox", self.request("agent_state")["response"])
             self.assertFalse(self.script("print(1)")["response"]["ok"])
 
+    @unittest.skipUnless(Path('/usr/bin/bwrap').exists(), 'needs Bubblewrap')
+    def test_revoking_python_stops_held_keys_and_pending_scroll(self):
+        from gaze_overlay import TimedDeltas
+        self.bridge.python_mode = 'control'
+        d = self.desktop
+        d.press_keys.return_value = {}
+        d.timed_scroller = TimedDeltas(Mock())
+        def scroll(dx, dy, duration):
+            d.timed_scroller.start(dx, dy, duration)
+            return {}
+        d.scroll.side_effect = scroll
+        run = self.script("""
+bg.call('press_keys', keys=['x'], action='hold', duration=1)
+bg.call('scroll', dy=800, duration=5)
+while True: pass
+""")
+        self.wait(lambda: d.timed_scroller.timer.isActive() or run['done'].is_set())
+        self.assertTrue(d.timed_scroller.timer.isActive(), run.get('response'))
+        d.key_hold.stop.reset_mock()
+        self.bridge.permissions.revoke('agent', 'python')
+        self.assertTrue(self.result(run)['cancelled'])
+        d.key_hold.stop.assert_called_once()
+        self.assertFalse(d.timed_scroller.timer.isActive())
+        self.assertFalse(self.bridge.access.held('agent'))
+
     @unittest.skipUnless(Path("/usr/bin/bwrap").exists(), "needs Bubblewrap")
     def test_gui_stop_reaps_busy_worker_and_invalidates_old_generation(self):
         processes = []
