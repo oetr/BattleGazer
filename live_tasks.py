@@ -88,6 +88,7 @@ class Stream:
         self.pending = None
         self.sync_frames = None
         self.drawings = []
+        self.events = []
         self.due = 0
         self.started = None
         self.count = self.skipped = self.callbacks = 0
@@ -100,27 +101,32 @@ class Stream:
         return not spec.get('sync') and any('source' in view and 'type' not in view
                                             for view in spec.get('views', []) + self.drawings)
 
+    def finish_callback(self):
+        if self.pending is None or not self.pending.done():
+            return False
+        future, self.pending = self.pending, None
+        self.drawings, event = future.result()
+        self.callbacks += 1
+        if event:
+            self.events.append(event)
+        return True
+
     def render(self, frames, paint, elapsed, captured_at, gpu):
         spec = self.task.spec
-        event = None
         display = frames
         if self.worker:
-            if self.pending and self.pending.done():
-                self.drawings, event = self.pending.result()
-                self.pending = None
-                self.callbacks += 1
-                if self.sync_frames is not None:
-                    display = self.sync_frames
+            if self.finish_callback() and self.sync_frames is not None:
+                display = self.sync_frames
             if self.pending is None:
                 self.pending = self.worker.submit(frames, self.size, elapsed, captured_at)
                 if spec.get('sync'):
                     self.sync_frames = frames
             if spec.get('sync') and display is frames:
-                return None, None
+                return None
         views = spec.get('views', []) + self.drawings
         if not views and not self.callbacks:
-            return None, None
-        return compose(self.size, display, views, paint, gpu), event
+            return None
+        return compose(self.size, display, views, paint, gpu)
 
 
 def _requests(streams, screens):
@@ -279,8 +285,18 @@ class LiveEngine(QObject):
             delay = min(s.due for s in self.streams.values()) - self.manager.clock()
             self.timer.start(max(0, math.ceil(1000 * delay)))
 
+    def _deliver_events(self, stream):
+        for event in stream.events:
+            self.manager.emit(stream.task, event)
+        stream.events.clear()
+
     def _failed(self, stream, exc):
         task = stream.task
+        # A failed acquisition can bypass render even though the previous frame finished.
+        future = stream.pending
+        if future and future.done() and not future.cancelled() and future.exception() is None:
+            stream.finish_callback()
+        self._deliver_events(stream)
         self.manager.fail(task, exc)
         task.asset = None
         self.manager.refresh(task)
@@ -351,17 +367,15 @@ class LiveEngine(QObject):
             if isinstance(result, Exception):
                 self._failed(stream, result)
                 continue
-            image, event = result
-            if image is None:
+            if result is None:
                 continue
             stream.count += 1
             elapsed = max(0.001, now - stream.started)
             task.metrics = dict(frames=stream.count, fps=round((stream.count - 1)/elapsed, 1),
                                 skipped=stream.skipped, render_ms=round((now - start)*1000, 1),
                                 callbacks=stream.callbacks, renderer=stream.renderer, capture=stream.transport)
-            task.asset = image
+            task.asset = result
             task.updated = self.manager.wall()
             self.manager.refresh(task)
-            if event:
-                self.manager.emit(task, event)
+            self._deliver_events(stream)
         self._schedule()

@@ -112,6 +112,20 @@ class LiveTests(unittest.TestCase):
         self.assertIsNotNone(paused.asset)
         self.assertFalse(self.manager.live.streams)
 
+    def test_completed_event_precedes_failure_of_next_capture(self):
+        finished = Future()
+        finished.set_result(([], 'finished'))
+        worker = self.enterContext(patch('live_tasks.LiveWorker')).return_value
+        worker.submit.return_value = finished
+        source = dict(name='work', window=42, pid=80)
+        self.backend.grab.side_effect = [{(42, 80): canvas(10, 10)}, {(42, 80): ValueError('closed')}]
+        task = self.manager.start(dict(self.spec, sources=[source], code='def on_frame(ctx): pass',
+                                       sync=True, delivery='immediate'))
+        self.wait(lambda: task.status == 'failed')
+        events = self.manager.events.take(self.manager.clock())['events']
+        self.assertEqual([(e['event'], e['count']) for e in events], [('finished', 1), ('failed', 1)])
+        self.assertIsNone(task.asset)
+
     def test_slow_scripts_only_refresh_unsynchronized_source_views(self):
         def scripted(result):
             first = Future()
