@@ -13,6 +13,7 @@ from PySide6.QtGui import QImage, QColor
 from PySide6.QtWidgets import QApplication
 
 from desktop_control import CANVAS_Z, ToolProfile, monitor_layout
+from permissions import AGENT, Terms
 from gaze_overlay import OverlayApplication, paint_annotation, screenshot_image
 from task_layers import canvas
 from test_task_access import GrantedTasks as LayerTasks
@@ -349,6 +350,21 @@ def on_frame(ctx):
         self.backend.grab.assert_called_once()
         self.assertEqual(capture.count, 1)
         self.assertIsNotNone(second.asset)
+
+    def test_inflight_frame_reserves_last_shared_capture_across_jobs_and_agent(self):
+        store = self.manager.permissions
+        store.configure('custom', [Terms('task'), Terms('overlay'), Terms('capture', total=1)])
+        first = self.manager.start(self.spec)
+        second = self.manager.start(self.spec)
+        engine = self.manager.live
+        engine.advance()
+        with self.assertRaisesRegex(PermissionError, 'total limit'):
+            store.charge(store.require(AGENT, 'capture'))
+        engine.pending[0].result(timeout=2)
+        engine.collect()
+        self.assertIsNotNone(first.asset)
+        self.assertIsNone(second.asset)
+        self.assertEqual(store.health(AGENT)['shared_remaining'], {'capture': 0})
 
     def test_late_acquisition_does_not_charge_replacement_grant(self):
         task = self.manager.start(self.spec)

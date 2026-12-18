@@ -206,6 +206,7 @@ class Request:
 class Usage:
     count: int = 0
     recent: deque = field(default_factory=deque)
+    reserved: int = 0
 
     def rate(self, now):
         while self.recent and self.recent[0] <= now - 1:
@@ -545,14 +546,20 @@ class Permissions:
             raise PermissionError(f'{kind} permission required or paused for {owner}')
         return grant
 
-    def capacity(self, g, field, now):
-        """Remaining uses under both the recipient and shared limits, or None if unlimited."""
-        limits = [(g.terms, g)]
+    def limits(self, g):
+        yield g.terms, g
         if g.automatic:
             kind = g.terms.kind
-            limits.append((self.rules[kind], self.budgets[kind]))
-        return min((getattr(t, field) - (u.rate(now) if field == 'rate' else u.count)
-                    for t, u in limits if getattr(t, field)), default=None)
+            yield self.rules[kind], self.budgets[kind]
+
+    def capacity(self, g, field, now):
+        """Remaining uses under both the recipient and shared limits, or None if unlimited."""
+        return min((getattr(t, field) - u.reserved - (u.rate(now) if field == 'rate' else u.count)
+                    for t, u in self.limits(g) if getattr(t, field)), default=None)
+
+    def rate_ready(self, g, now):
+        return max((u.recent[-t.rate] + 1 for t, u in self.limits(g)
+                    if t.rate and u.rate(now) >= t.rate), default=now)
 
     def check(self, g, amount=1):
         if self.require(g.request.owner, g.terms.kind) is not g:
@@ -567,19 +574,38 @@ class Permissions:
         self.check(g, amount)
         self.sent(g, amount)
 
-    def sent(self, g, amount=1):
+    def reserve_capture(self, g):
+        # A live frame can be in flight while another recipient requests the last use.
+        if g.automatic:
+            pool = self.budgets['capture']
+            pool.reserved += 1
+            return pool
+
+    def settle_capture(self, g, pool, acquired):
+        if pool is not None:
+            pool.reserved -= 1
+        if acquired:
+            self.sent(g, pool=pool)
+
+    def sent(self, g, amount=1, *, pool=None):
         now = self.clock()
         g.add(now, amount)
-        if g.automatic and self.grants.get((g.request.owner, g.terms.kind)) is g:
-            self.budgets[g.terms.kind].add(now, amount)
-            if self.rules[g.terms.kind].total:
+        kind = g.terms.kind
+        if pool is None and g.automatic and self.grants.get((g.request.owner, kind)) is g:
+            pool = self.budgets[kind]
+        if pool is not None:
+            pool.add(now, amount)
+            if pool is self.budgets.get(kind) and self.rules[kind].total:
                 self.save_rules()
 
+    def consumed(self, g):
+        return bool(g and g.terms.total and self.grants.get((g.request.owner, g.terms.kind)) is g
+                    and (g.count >= g.terms.total or g.automatic and self.rules[g.terms.kind].total
+                         and self.budgets[g.terms.kind].count >= self.rules[g.terms.kind].total))
+
     def finish(self, g):
-        if g and g.terms.total:
-            key = g.request.owner, g.terms.kind
-            if self.grants.get(key) is g and self.capacity(g, 'total', self.clock()) == 0:
-                self.revoke(*key, 'Consumed')
+        if self.consumed(g):
+            self.revoke(g.request.owner, g.terms.kind, 'Consumed')
 
     def health(self, owner):
         self.expire()

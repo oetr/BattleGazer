@@ -411,7 +411,7 @@ class LiveEngine(QObject):
                     continue
                 for kind in ('python', 'capture'):
                     g = self.manager.permissions.get(task.id, kind)
-                    if g and g.terms.total and g.count >= g.terms.total:
+                    if self.manager.permissions.consumed(g):
                         self._deliver_events(stream)
                         self.manager.permissions.finish(g)
             except Exception as exc:
@@ -428,10 +428,11 @@ class LiveEngine(QObject):
         if not due:
             self._schedule()
             return
+        store = self.manager.permissions
+        captures = {}
         try:
             screens = self._layout()
             active = []
-            captures = {}
             for stream, elapsed in due:
                 spec = stream.task.spec
                 rate = spec.get('fps', 'auto')
@@ -447,13 +448,14 @@ class LiveEngine(QObject):
                 kinds = ('capture',) if spec['sources'] else ()
                 if stream.pending and spec['sources']:
                     capture = self.manager.permissions.get(stream.task.id, 'capture')
-                    if not capture or capture.terms.total and capture.count >= capture.terms.total:
+                    if not capture or store.consumed(capture):
                         stream.skipped += 1
                         continue
                 preflight = kinds + (('python',) if submit else ())
                 if stream.needs_frame() and self.manager.reserve(stream.task, check_only=preflight):
                     if spec['sources']:
-                        captures[stream] = self.manager.permissions.require(stream.task.id, 'capture')
+                        grant = store.require(stream.task.id, 'capture')
+                        captures[stream] = grant, store.reserve_capture(grant)
                     stream.observed_at = time.monotonic_ns()
                     stream.expires = min((g.since + g.terms.seconds
                                           for (owner, kind), g in self.manager.permissions.grants.items()
@@ -470,6 +472,8 @@ class LiveEngine(QObject):
             self.pending = future, batch, captures, bridge.cancelled, now
             future.add_done_callback(lambda _: self.ready.emit())
         except Exception as exc:
+            for grant, pool in captures.values():
+                store.settle_capture(grant, pool, False)
             for stream, _ in due:
                 self._failed(stream, exc)
             self._schedule()
@@ -485,8 +489,8 @@ class LiveEngine(QObject):
         # A single batch is in flight. Settle its original grants before any
         # layout or delivery rejection, never against a replacement stream.
         store = self.manager.permissions
-        for stream in batch.acquired:
-            store.sent(captures[stream])
+        for stream, (grant, pool) in captures.items():
+            store.settle_capture(grant, pool, stream in batch.acquired)
         try:
             self._layout()
             results = future.result()
@@ -503,13 +507,15 @@ class LiveEngine(QObject):
                 continue
             # Only the GUI thread can validate the current QScreens before disclosing pixels.
             if submission:
+                if not self.manager.reserve(task, check_only=('python',)):
+                    stream.skipped += 1
+                    continue
                 try:
                     on_delivery = []
                     inputs = self.manager.observations(task, on_delivery)
                     if stream.cancelled or token.is_set() or time.monotonic() >= stream.expires:
                         continue
                     python = store.require(task.id, 'python')
-                    store.check(python)
                     stream.submit(*submission, inputs)
                     store.sent(python)
                     for commit in on_delivery:
@@ -530,6 +536,6 @@ class LiveEngine(QObject):
             self._deliver_events(stream)
         for stream in batch.acquired:
             if stream.cancelled or token.is_set() or time.monotonic() >= stream.expires:
-                store.finish(captures[stream])
+                store.finish(captures[stream][0])
         self.callbacks()
         self._schedule()

@@ -794,13 +794,12 @@ class DesktopControlBridge(QObject):
             if self.typing is not envelope:
                 return
             now = self.permissions.clock()
-            available = g.terms.rate - g.rate(now) if g.terms.rate else 8
-            if available <= 0 and (not g.terms.total or g.count < g.terms.total):
-                # Earlier taps and chunks share the same sliding one-second budget.
-                ready = g.recent[-g.terms.rate] + 1
+            available = self.permissions.capacity(g, 'rate', now)
+            if available is not None and available <= 0 and not self.permissions.consumed(g):
+                ready = self.permissions.rate_ready(g, now)
                 self.type_timer.start(max(1, math.ceil((ready - now) * 1000)))
                 return
-            chunk = text[self.characters:self.characters + max(1, min(8, available))]
+            chunk = text[self.characters:self.characters + max(1, min(8, available or 8))]
             self.permissions.check(g, len(chunk))
             result = self.controller.dispatch({"command": "type", "text": chunk})
             if result.get('ok'):
