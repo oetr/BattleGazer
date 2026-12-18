@@ -25,6 +25,7 @@ class DesktopAccess:
         self.updated = lambda owner, kind, event: None
         p.prepare = self.prepare
         p.changed = self.changed
+        p.decision = self.decision
 
     @property
     def desktop(self):
@@ -99,15 +100,17 @@ class DesktopAccess:
                 self.desktop.clear_overlays(temporary=True)
         if owner != AGENT and b.tasks:
             b.tasks.permissions_changed(owner, kind, event)
-        if b.tasks and not p.paused and not b.stopped and not b.cancelled.is_set() and event in (
-                'Granted', 'Partially granted', 'Rejected', 'Started'):
-            b.tasks.events.push(time.monotonic(), 'immediate', dict(task=owner, event='permission_decision',
-                                decision=event, at=time.time()))
         if not p.paused and any(k in INPUT and g.enabled for (_, k), g in p.grants.items()):
             self.monitor.subscribe(p.grants.values())
         elif event != 'Replaced':
             self.monitor.close()
         self.updated(owner, kind, event)
+
+    def decision(self, owner, event):
+        b = self.bridge
+        if b.tasks and not self.store.paused and not b.stopped and not b.cancelled.is_set():
+            b.tasks.events.push(time.monotonic(), 'immediate', dict(task=owner, event='permission_decision',
+                                decision=event, at=time.time()))
 
     def command(self, name, args):
         if not isinstance(args, dict):

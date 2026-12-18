@@ -256,6 +256,7 @@ class Permissions:
         self.history = deque(maxlen=512)
         self.version = 0
         self.changed = lambda owner, kind, event: None
+        self.decision = lambda owner, event: None
         self.current = lambda request: request.owner == AGENT
         self.prepare = lambda terms: None
         self.cutoff = {}
@@ -306,6 +307,9 @@ class Permissions:
         changed = {k for k in rules.keys() | self.rules.keys() if rules.get(k) != self.rules.get(k)}
         for owner, kind in list(self.grants):
             if kind in changed:
+                if kind == 'microphone' and kind not in self.rules:
+                    # Saving access is neither a mute nor an unmute command.
+                    continue
                 self.revoke(owner, kind, 'Policy changed')
         self.excluded = {key for key in self.excluded if key[1] not in changed}
         self.budgets = {k: Usage(count=(used or {}).get(k, 0)) if k in changed else self.budgets[k]
@@ -327,6 +331,8 @@ class Permissions:
                     self.pending[owner] = replace(req, terms=remaining)
                 else:
                     del self.pending[owner]
+                    self._record(req, 'Granted')
+                    self.decision(owner, 'Granted')
                 self.version += 1
         self.refresh_tasks()
 
@@ -358,7 +364,9 @@ class Permissions:
                 selected = replace(t, rate=self._cap(t.rate, rule.rate), total=self._cap(t.total, rule.total))
             try:
                 self.prepare(selected)
-            except (ValueError, RuntimeError, OSError):
+            except Exception:
+                # Device backends also raise native errors, e.g. a missing X11 display on launch.
+                self._record(replace(req, terms=(selected,)), 'Unavailable')
                 missing.append(t)
                 continue
             self._grant(req, selected, automatic=True)
@@ -433,6 +441,7 @@ class Permissions:
         for t in selected:
             self._grant(request, t)
         self.changed(request.owner, None, status)
+        self.decision(request.owner, status)
 
     def _grant(self, request, terms, *, automatic=False):
         key = request.owner, terms.kind
@@ -461,6 +470,8 @@ class Permissions:
             request = Request(uuid.uuid4().hex, AGENT, 0, 'Main agent', (terms,))
             self._grant(request, terms)
             self.changed(AGENT, 'microphone', 'Allowed')
+            if pending and AGENT not in self.pending and self.get(AGENT, 'microphone'):
+                self.decision(AGENT, 'Granted')
 
     def invalidate(self, owner=None):
         if owner is None:
@@ -532,6 +543,8 @@ class Permissions:
         else:
             self._record(grant.request, event, grant)
             self.changed(owner, t.kind, event)
+            if enabled and self.get(owner, t.kind) is grant:
+                self.decision(owner, event)
 
     def get(self, owner, kind):
         if self.paused and (owner, kind) != (AGENT, 'microphone'):

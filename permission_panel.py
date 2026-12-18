@@ -805,7 +805,7 @@ class PermissionPanel(ConversationPanel):
             terms = ([Terms.unrestricted(k) for k in NAMES if k in p.available] if mode == 'full' else
                      [o.read() for o in options if o.enabled.isChecked()])
             p.configure(mode, terms)
-            self.show_page('Overview')
+            self.show_page('Requests' if p.pending else 'Overview')
 
         row = self.action_bar()
         self.button(row, 'Cancel', lambda: self.show_page('Overview'))
@@ -826,6 +826,9 @@ class PermissionPanel(ConversationPanel):
             back = line(layout)
             self.button(back, '← Overview', lambda: self.show_page('Overview'), 'disclosure')
             back.addStretch()
+            if self.detail.automatic:
+                label(layout, 'Changes here affect only this recipient this session. Edit Custom access '
+                      'to change the saved rule for all jobs.', 'muted')
             self.grant_card(layout, self.detail, managing=True)
             return
         if self.page == 'Active':

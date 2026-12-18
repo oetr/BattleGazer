@@ -154,3 +154,29 @@ class Contracts(unittest.TestCase):
                 self.p.load_rules(Settings({self.p.settings_key: raw}))
             self.assertFalse(self.p.rules)
             self.assertFalse(self.p.grants)
+
+    def test_unavailable_device_does_not_block_reload_or_grant_input(self):
+        settings = Settings()
+        self.p.load_rules(settings)
+        self.p.enable_microphone()
+        mic = self.p.require(AGENT, 'microphone')
+        self.p.configure('custom', [Terms('microphone'), Terms.unrestricted('mouse_write'), Terms('overlay')])
+        self.assertIs(self.p.require(AGENT, 'microphone'), mic)
+        def prepare(t):
+            if t.kind == 'mouse_write':
+                raise ConnectionError('display unavailable')
+        fresh = Permissions(ToolProfile.DESKTOP, 'control')
+        fresh.prepare = prepare
+        fresh.load_rules(settings)
+        self.assertEqual(list(fresh.grants), [(AGENT, 'overlay')])
+
+    def test_native_unmute_notifies_waiting_agent_once_after_activation(self):
+        decisions = []
+        self.p.decision = lambda owner, event: decisions.append(self.p.get(owner, 'microphone'))
+        for _ in range(2):
+            self.p.propose([Terms('microphone')])
+            self.p.enable_microphone()
+            mic = self.p.require(AGENT, 'microphone')
+            self.assertEqual(decisions, [mic])
+            decisions.clear()
+            self.p.manage(mic, enabled=False)

@@ -120,6 +120,20 @@ class TaskContracts(unittest.TestCase):
         self.assertEqual(workers.call_count, 2)
         self.assertIn(task.id, self.tasks.live.streams)
 
+    def test_saving_access_notifies_only_outstanding_requests_and_starts_once(self):
+        workers = self.enterContext(patch('live_tasks.LiveWorker'))
+        spec = dict(kind='live', sources=[], monitor=0, code='def on_frame(ctx): pass')
+        owner = self.tasks.execute('task_start', dict(spec=spec))['id']
+        self.p.configure('custom', [Terms('task'), Terms('overlay')])
+        self.assertFalse(self.tasks.events.take(time.monotonic())['events'])
+        self.p.configure('custom', [Terms('task'), Terms('overlay'), Terms('python')])
+        self.assertNotIn(owner, self.p.pending)
+        event, = self.tasks.events.take(time.monotonic())['events']
+        self.assertEqual((event['task'], event['decision']), (owner, 'Granted'))
+        workers.assert_called_once()
+        self.tasks.start(spec)
+        self.assertFalse(self.tasks.events.take(time.monotonic())['events'])
+
     def test_simulation_never_grants_write_or_uses_backend(self):
         s = self.stream(True)
         self.tasks.deliver(s)

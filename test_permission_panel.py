@@ -146,6 +146,7 @@ class NativeConsent(unittest.TestCase):
         self.assertEqual(self.p.pending[AGENT].terms, (Terms('overlay'),))
         self.assertEqual(self.p.require(AGENT, 'mouse_write').terms, Terms('mouse_write',
                          operations=('click', 'scroll'), total=40, simultaneous=True))
+        self.button('Overview').click()
         self.button('Custom access').click()
         self.editor(QSpinBox, 'Control mouse total').setValue(0)
         self.editor(QSpinBox, 'Control mouse rate').setValue(3)
