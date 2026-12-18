@@ -1,9 +1,66 @@
 """Exclusive native panels over the conversation, below its always-available header."""
 
+import re
+
 from PySide6.QtCore import QEvent, QSize, Qt, Signal
 from PySide6.QtGui import QShortcut
-from PySide6.QtWidgets import (QFrame, QHBoxLayout, QPushButton, QScrollArea, QSizePolicy,
+from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea, QSizePolicy,
                                QVBoxLayout)
+
+
+STYLE = '''
+QWidget { background:#151b24; color:#e7edf5; }
+QFrame[role="card"] { background:#1c2531; border:1px solid #344250; border-radius:9px; }
+QLabel, QCheckBox { background:transparent; }
+QScrollArea { border:0; }
+QListWidget { background:#121923; border:1px solid #344250; border-radius:6px; }
+QListWidget::item { padding:6px 10px; }
+QListWidget::item:selected { background:#27534e; color:white; }
+QPushButton, QSpinBox, QLineEdit { background:#263240; border:1px solid #394859; padding:5px 9px; border-radius:6px; }
+QPushButton[role="approve"], QPushButton:checked { background:#226859; color:white; }
+QPushButton[role="pause"] { background:#4a3925; color:#ffd089; }
+QPushButton[role="danger"] { background:#48242e; color:#ffb1b8; }
+QPushButton:hover, QPushButton:focus, QLineEdit:focus, QSpinBox:focus { border-color:#8adbc9; }
+QPushButton:disabled { background:#272e38; color:#8995a2; }
+QLabel[role="title"] { color:#91e2d2; font-weight:600; }
+QLabel[role="heading"] { font-weight:600; }
+QLabel[role="active"] { color:#85e6af; font-weight:600; }
+QLabel[role="warning"] { color:#ffc579; font-weight:600; }
+QLabel[role="muted"] { color:#aab8ca; }
+'''
+
+
+def line(layout):
+    row = QHBoxLayout()
+    layout.addLayout(row)
+    return row
+
+
+def card(layout):
+    frame = QFrame()
+    frame.setProperty('role', 'card')
+    layout.addWidget(frame)
+    box = QVBoxLayout(frame)
+    box.setContentsMargins(12, 10, 12, 10)
+    box.setSpacing(8)
+    return box
+
+
+class PanelLabel(QLabel):
+    def setText(self, text):
+        # QLabel's word wrap otherwise makes a single long task name widen the entire panel.
+        self.setAccessibleName(text)
+        super().setText(re.sub(r'\S{16}(?=\S)', lambda m: m[0] + '\u200b', text))
+
+
+def label(layout, text, role=''):
+    widget = PanelLabel()
+    widget.setTextFormat(Qt.TextFormat.PlainText)
+    widget.setWordWrap(True)
+    widget.setText(text)
+    widget.setProperty('role', role)
+    layout.addWidget(widget)
+    return widget
 
 
 class PanelOverlay(QFrame):
@@ -70,7 +127,8 @@ class PanelScroll(QScrollArea):
 
     def update_scrollbar(self):
         # A visible scrollbar can itself wrap one more line and keep itself visible.
-        fits = self.heightForWidth(self.width()) <= self.height()
+        fits = (self.widget() and self.widget().minimumSizeHint().width() <= self.width()
+                and self.heightForWidth(self.width()) <= self.height())
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff if fits
                                         else Qt.ScrollBarPolicy.ScrollBarAsNeeded)
 
@@ -88,6 +146,7 @@ class PanelScroll(QScrollArea):
 class ConversationPanel(QFrame):
     def __init__(self, overlay, title):
         super().__init__(overlay)
+        self.setStyleSheet(STYLE)
         self.overlay = overlay
         overlay.layout().insertWidget(0, self)
         self.hide()

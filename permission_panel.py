@@ -3,63 +3,17 @@
 from dataclasses import replace
 from itertools import groupby
 
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtWidgets import (QCheckBox, QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton,
-                               QSpinBox, QVBoxLayout, QWidget)
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QCheckBox, QLineEdit, QPushButton, QSpinBox, QVBoxLayout, QWidget
 
-from conversation_panel import ConversationPanel
+from conversation_panel import ConversationPanel, card, label, line
 from permissions import AGENT, NAMES, WRITES, keyboard_keys
-
-
-STYLE = '''
-QWidget { background:#151b24; color:#e7edf5; }
-QFrame[role="card"] { background:#1c2531; border:1px solid #344250; border-radius:9px; }
-QLabel, QCheckBox { background:transparent; }
-QScrollArea { border:0; }
-QPushButton, QSpinBox, QLineEdit { background:#263240; border:1px solid #394859; padding:5px 9px; border-radius:6px; }
-QPushButton[role="approve"], QPushButton:checked { background:#226859; color:white; }
-QPushButton[role="pause"] { background:#4a3925; color:#ffd089; }
-QPushButton[role="danger"] { background:#48242e; color:#ffb1b8; }
-QPushButton:hover, QPushButton:focus, QLineEdit:focus, QSpinBox:focus { border-color:#8adbc9; }
-QPushButton:disabled { background:#272e38; color:#8995a2; }
-QLabel[role="title"] { color:#91e2d2; font-weight:600; }
-QLabel[role="heading"] { font-weight:600; }
-QLabel[role="active"] { color:#85e6af; font-weight:600; }
-QLabel[role="warning"] { color:#ffc579; font-weight:600; }
-QLabel[role="muted"] { color:#aab8ca; }
-'''
 
 
 def recipient(request):
     if request.owner == AGENT:
         return 'Main agent'
     return f'Task {request.owner[:10]} · revision {request.revision} · {request.label}'
-
-
-def line(layout):
-    row = QHBoxLayout()
-    layout.addLayout(row)
-    return row
-
-
-def card(layout):
-    frame = QFrame()
-    frame.setProperty('role', 'card')
-    layout.addWidget(frame)
-    box = QVBoxLayout(frame)
-    box.setContentsMargins(12, 10, 12, 10)
-    box.setSpacing(8)
-    return box
-
-
-def label(layout, text, role=''):
-    widget = QLabel()
-    widget.setTextFormat(Qt.TextFormat.PlainText)
-    widget.setWordWrap(True)
-    widget.setText(text)
-    widget.setProperty('role', role)
-    layout.addWidget(widget)
-    return widget
 
 
 def usage(info, quota=None):
@@ -135,7 +89,6 @@ class PermissionPanel(ConversationPanel):
     def __init__(self, bridge, overlay):
         super().__init__(overlay, 'Permissions')
         self.bridge, self.store = bridge, bridge.permissions
-        self.setStyleSheet(STYLE)
         self.tabs = {}
         for page in ('Overview', 'Requests', 'History'):
             tab = QPushButton(page)

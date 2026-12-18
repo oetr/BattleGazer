@@ -2,40 +2,51 @@
 
 from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import (QCheckBox, QHBoxLayout, QLabel, QListWidget, QPushButton,
-                               QVBoxLayout, QWidget)
+from PySide6.QtWidgets import QCheckBox, QListWidget, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
-from conversation_panel import ConversationPanel
+from conversation_panel import ConversationPanel, card, label, line
 from task_layers import PICTURES
+
+
+class TaskList(QListWidget):
+    def minimumSizeHint(self):
+        # Even a single row should take just its own height, not Qt's scroll-area minimum.
+        return self.sizeHint()
 
 
 class TaskPanel(ConversationPanel):
     def __init__(self, tasks, overlay):
         super().__init__(overlay, 'Background tasks')
         self.tasks = tasks
-        self.navigation.addWidget(QLabel('Background tasks'))
-        self.setStyleSheet("QWidget {color:#edf1f6; background:#171b23} QListWidget {border:0} "
-                           "QPushButton {background:#294740; border-radius:4px; padding:5px 9px} "
-                           "QPushButton:disabled {background:#272e38; color:#8995a2}")
+        label(self.navigation, 'Background tasks', 'title')
         body = QWidget()
         layout = QVBoxLayout(body)
+        layout.setContentsMargins(16, 10, 16, 10)
         self.scroll.setWidget(body)
-        self.rows = QListWidget()
-        self.rows.setFixedHeight(72)
+        self.rows = TaskList()
+        # Size to all rows; only the outer panel should scroll.
+        self.rows.setSizeAdjustPolicy(QListWidget.SizeAdjustPolicy.AdjustToContents)
+        self.rows.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.rows.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         layout.addWidget(self.rows)
-        self.details = QLabel()
-        self.details.setTextFormat(Qt.TextFormat.PlainText)
-        self.details.setWordWrap(True)
-        layout.addWidget(self.details)
-        bar = QHBoxLayout()
+        self.controls = card(layout)
+        self.summary = label(self.controls, '', 'heading')
+        self.details = label(self.controls, '', 'muted')
         self.pause = QPushButton()
         self.visibility = QPushButton()
         self.remove = QPushButton("Remove")
+        self.remove.setProperty('role', 'danger')
         self.restore = QCheckBox("Restore on launch")
         self.pictures = QPushButton("Pictures…")
-        for control in (self.pause, self.visibility, self.remove, self.restore, self.pictures):
-            bar.addWidget(control)
-        layout.addLayout(bar)
+        actions = line(self.controls)
+        actions.addWidget(self.pause)
+        actions.addWidget(self.visibility)
+        actions.addStretch()
+        actions.addWidget(self.remove)
+        settings = line(self.controls)
+        settings.addWidget(self.restore)
+        settings.addStretch()
+        settings.addWidget(self.pictures)
         self.approve = None
         self.offer = None
         self.selection = None
@@ -45,7 +56,7 @@ class TaskPanel(ConversationPanel):
         self.restore.clicked.connect(lambda checked: self.change(restore=checked))
         self.pictures.setToolTip("Put PNG files in the local task pictures folder")
         self.pictures.clicked.connect(self.open_pictures)
-        self.rows.currentRowChanged.connect(self.refresh)
+        self.rows.currentRowChanged.connect(self.select_row)
         self.timer = QTimer(self)
         self.toggle.destroyed.connect(self.timer.stop)
         self.timer.timeout.connect(self.refresh)
@@ -60,6 +71,13 @@ class TaskPanel(ConversationPanel):
         super().deactivate()
         self.set_offer(None)
 
+    def select_row(self):
+        self.refresh()
+        if self.rows.currentItem():
+            rect = self.rows.visualItemRect(self.rows.currentItem())
+            point = self.rows.viewport().mapTo(self.scroll.widget(), rect.center())
+            self.scroll.ensureVisible(point.x(), point.y(), 0, rect.height())
+
     def set_offer(self, offer, text=""):
         if offer == self.offer:
             return
@@ -72,8 +90,9 @@ class TaskPanel(ConversationPanel):
         self.offer = offer
         if offer is not None:
             self.approve = QPushButton(text)
+            self.approve.setProperty('role', 'approve')
             self.approve.clicked.connect(lambda: self.allow_once(offer))
-            self.scroll.widget().layout().addWidget(self.approve)
+            self.controls.addWidget(self.approve)
             self.approve.show()
 
     def allow_once(self, offer):
@@ -124,6 +143,9 @@ class TaskPanel(ConversationPanel):
         self.rows.setCurrentRow(row)
         self.rows.blockSignals(False)
         t = entries[row] if entries else None
+        for widget in (self.rows, self.summary, self.pause, self.visibility, self.remove, self.restore):
+            widget.setVisible(bool(t))
+        self.summary.setText(self.rows.currentItem().text() if t else '')
         self.selection = (t["id"], t["revision"]) if t else None
         enabled = bool(t) and not tasks.desktop.control_bridge.cancelled.is_set()
         self.remove.setEnabled(enabled)
@@ -134,7 +156,7 @@ class TaskPanel(ConversationPanel):
         self.pause.setEnabled(enabled and t["status"] not in ("finished", "waiting"))
         self.pause.setText("Pause" if not t or t["status"] == "running" else "Resume")
         description = "No background tasks"
-        offer, label = None, ""
+        offer, offer_text = None, ""
         if t:
             description = f"{t['kind']} · {t['delivery']}"
             if "z_index" in t:
@@ -162,12 +184,13 @@ class TaskPanel(ConversationPanel):
                     window, pid, app = task.target
                     offer = (*self.selection, task.target)
                     app = "".join(c for c in app if c.isalnum())[:24]
-                    label = f"Allow one {key} tap on next match within 30s · {app} {pid} / {window:#x}"
+                    offer_text = (f"Allow one {key} tap on next match within 30s\n{app}\n"
+                                  f"Window {window:#x}  ·  PID {pid}")
                 else:
                     description += f" · To request {key}, focus the X11 window containing the crop."
                 if t["last_event"] and "tap" in t["last_event"]:
                     description += f" · Last tap: {t['last_event']['tap']}"
-        self.set_offer(offer, label)
+        self.set_offer(offer, offer_text)
         if tasks.restore_errors:
             description += f" · {tasks.restore_errors[0]}"
         self.details.setText(description)

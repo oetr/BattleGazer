@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 from PySide6.QtCore import QPoint, QSettings, Qt
 from PySide6.QtGui import QColor
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QHBoxLayout, QWidget
+from PySide6.QtWidgets import QApplication, QHBoxLayout, QVBoxLayout, QWidget
 
 from conversation_panel import PanelOverlay
 from desktop_control import LAYER_PRESETS, ToolProfile, monitor_layout
@@ -139,6 +139,52 @@ class LayerTests(unittest.TestCase):
         bridge.set_enabled(False)
         self.assertTrue(send("task_list", {})["cancelled"])
 
+    def open_task_panel(self):
+        window = QWidget()
+        self.addCleanup(window.close)
+        window.resize(480, 400)
+        layout = QVBoxLayout(window)
+        layout.setContentsMargins(0, 0, 0, 0)
+        header = QWidget()
+        QHBoxLayout(header).addStretch()
+        layout.addWidget(header)
+        overlay = PanelOverlay(header)
+        layout.addWidget(overlay, 1)
+        panel = TaskPanel(self.manager, overlay)
+        window.show()
+        panel.toggle.click()
+        return panel
+
+    def test_task_list_grows_and_scrolls_with_controls_without_losing_selection(self):
+        self.desktop.control_bridge.cancelled = Event()
+        first = self.manager.start(dict(kind='clock'))
+        panel = self.open_task_panel()
+        QTest.qWait(30)
+        compact = panel.height()
+        self.assertEqual(panel.scroll.verticalScrollBar().maximum(), 0)
+        self.manager.start(dict(kind='clock'))
+        panel.refresh()
+        QTest.qWait(30)
+        self.assertGreater(panel.height(), compact)
+        for i in range(13):
+            self.manager.start(dict(kind='clock', name=f'Clock {i}'))
+        last = self.manager.start(dict(kind='clock', name='W' * 80))
+        panel.refresh()
+        QTest.qWait(30)
+        self.assertGreater(panel.height(), compact)
+        self.assertEqual(panel.rows.verticalScrollBar().maximum(), 0)
+        self.assertGreater(panel.scroll.verticalScrollBar().maximum(), 0)
+        QTest.keyClick(panel.rows, Qt.Key.Key_End)
+        QTest.qWait(30)
+        self.assertGreater(panel.scroll.verticalScrollBar().value(), 0)
+        self.assertEqual(panel.scroll.horizontalScrollBar().maximum(), 0)
+        self.assertIn('W' * 80, panel.summary.accessibleName())
+        self.manager.update(first.id, first.revision, dict(action='remove'))
+        panel.refresh()
+        self.assertEqual(panel.selection, (last.id, last.revision))
+        panel.remove.click()
+        self.assertNotIn(last.id, self.manager.tasks)
+
     def test_native_panel_edits_and_only_opted_in_tasks_reload_on_matching_layout(self):
         root = Path(self.enterContext(TemporaryDirectory()))
         path = str(root / "settings.ini")
@@ -146,12 +192,7 @@ class LayerTests(unittest.TestCase):
         self.manager.open_store(QSettings(path, QSettings.Format.IniFormat), ["display"])
         timer = self.manager.start(dict(kind="countdown", duration_ms=5000))
         self.manager.start(dict(kind="clock"))
-        header = QWidget()
-        QHBoxLayout(header).addStretch()
-        overlay = PanelOverlay(header)
-        overlay.setParent(header)
-        panel = TaskPanel(self.manager, overlay)
-        panel.toggle.click()
+        panel = self.open_task_panel()
         self.assertEqual(panel.rows.count(), 2)
         self.now = 2
         panel.visibility.click()
@@ -170,7 +211,6 @@ class LayerTests(unittest.TestCase):
         changed.open_store(QSettings(path, QSettings.Format.IniFormat), ["other"])
         self.assertFalse(changed.tasks)
         self.assertTrue(changed.restore_errors)
-        header.close()
 
     def test_approval_click_cannot_switch_targets_during_refresh(self):
         self.desktop.control_bridge.cancelled = Event()
@@ -178,15 +218,17 @@ class LayerTests(unittest.TestCase):
         watcher = self.manager.start(dict(kind="color_watcher", monitor=0, region=[2, 4, 20, 10],
                                           color="red", press="x"))
         self.manager.react(watcher, None, dict(captured_at=self.now))
-        header = QWidget()
-        QHBoxLayout(header).addStretch()
-        overlay = PanelOverlay(header)
-        overlay.setParent(header)
-        panel = TaskPanel(self.manager, overlay)
-        self.addCleanup(header.close)
-        panel.toggle.click()
+        panel = self.open_task_panel()
+        QTest.qWait(30)
+        self.assertEqual(panel.scroll.horizontalScrollBar().maximum(), 0)
         left = Qt.MouseButton.LeftButton
         self.assertIn("Player", panel.approve.text())
+        held = panel.approve
+        QTest.mousePress(held, left)
+        panel.close_button.click()
+        panel.toggle.click()
+        QTest.mouseRelease(held, left)
+        self.assertIsNone(watcher.approved_at)
         QTest.mousePress(panel.approve, left)
         self.now = 1
         self.desktop.task_target.return_value = (321, 654, "Other")
