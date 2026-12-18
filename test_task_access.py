@@ -221,6 +221,33 @@ class TaskContracts(unittest.TestCase):
         self.assertFalse(consumer.state)
         self.assertFalse(any(e['task'] == consumer.id for e in self.tasks.events.take(time.monotonic())['events']))
 
+    def test_paused_source_discards_outputs_and_resumes_with_fresh_events_only(self):
+        source = self.stream(True).task
+        consumer = self.event_consumer(source)
+        req = self.tasks.request_access(consumer.id, [])
+        self.p.decide(req, req.terms)
+        self.tasks.events.take(time.monotonic())
+        late, fresh = Future(), Future()
+        submit = self.enterContext(patch.object(self.tasks.pool, 'submit', side_effect=[late, fresh]))
+        self.tasks.emit(consumer, 'queued')
+        self.tasks.emit(source, 'old')
+        self.tasks.schedule_callback(consumer, time.monotonic())
+        paused = self.tasks.update(source.id, source.revision, dict(action='pause'))
+        self.assertTrue(consumer.waiting)
+        self.assertFalse(self.tasks.events.take(time.monotonic())['events'])
+        resumed = self.tasks.update(source.id, paused.revision, dict(action='resume'))
+        self.assertFalse(consumer.waiting)
+        late.set_result(dict(event='late', state=dict(private=True)))
+        self.tasks.collect_callbacks()
+        self.tasks.schedule_callback(consumer, time.monotonic())
+        submit.assert_called_once()
+        self.assertFalse(consumer.state)
+        self.tasks.emit(resumed, 'new')
+        self.tasks.schedule_callback(consumer, time.monotonic())
+        fresh.set_result(dict(event='fresh'))
+        self.tasks.collect_callbacks()
+        self.assertEqual([e['event'] for e in self.tasks.events.take(time.monotonic())['events']], ['fresh'])
+
     def test_restored_definition_has_no_active_layer(self):
         info = self.tasks.execute('task_start', dict(spec=dict(kind='clock', restore=True)))
         self.assertEqual(info['status'], 'waiting')

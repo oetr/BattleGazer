@@ -324,6 +324,8 @@ class LayerTasks(TaskAccess, TaskManager):
         if old is not None and old.id in self.inflight:
             self.inflight[old.id][1].cancelled.set()
         super().changed(old, new)
+        if old and new and old.status != new.status and {old.status, new.status} & {'paused', 'suspended'}:
+            self.refresh_consumers(new)
         if (new or old).kind == "live":
             if self.live is None:
                 self.live = LiveEngine(self)

@@ -89,7 +89,8 @@ class TaskAccess:
             return False
         if 'source_id' in task.spec:
             source = self.tasks.get(task.spec['source_id'])
-            if not source or task.source_revision != source.contract_revision or not self.permitted(source):
+            if (not source or source.status in ('paused', 'suspended')
+                    or task.source_revision != source.contract_revision or not self.permitted(source)):
                 return False
         for t in task.requirements:
             if t.kind in WRITES or task.kind == 'live' and t.kind.endswith('_read'):
@@ -200,7 +201,10 @@ class TaskAccess:
                 stream.requested['set_keys' if kind == 'keyboard_write' else 'set_buttons'] = []
             return
         self.refresh_authority(task, event)
-        for consumer in self.consumers(task):
+        self.refresh_consumers(task)
+
+    def refresh_consumers(self, source):
+        for consumer in self.consumers(source):
             # Callback state, drawings and undelivered results belong to the old observation lifetime.
             consumer.state = {}
             consumer.asset = consumer.last_event = None
