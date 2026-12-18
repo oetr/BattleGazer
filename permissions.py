@@ -478,7 +478,7 @@ class Permissions:
                 self._record(req, 'Invalidated')
         for key in list(self.grants):
             if owner is None or key[0] == owner:
-                self.revoke(*key, 'Invalidated')
+                self.revoke(*key, 'Invalidated' if owner is not None else 'Revoked')
 
     def revoke_group(self, owner):
         self.excluded.update((owner, k) for k in self.rules)

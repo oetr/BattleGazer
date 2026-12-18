@@ -321,7 +321,7 @@ class PermissionPanel(ConversationPanel):
         self.refresh()
 
     def open(self):
-        self.show_page('Requests' if self.store.pending else 'Overview')
+        self.show_page('Requests' if self.store.pending and not self.store.paused else 'Overview')
 
     def deactivate(self):
         super().deactivate()
@@ -376,7 +376,7 @@ class PermissionPanel(ConversationPanel):
         self.version = version
         self.stats = []
         count = len(p.pending)
-        self.set_badge(f'● {count}' if count else '')
+        self.set_badge('Ⅱ Paused' if p.paused else f'● {count}' if count else '')
         bar = self.scroll.verticalScrollBar()
         position = bar.value() if not force and self.overlay.active is self else 0
         # Snapshot before hiding the body: focus loss can normalize a half-typed number.
@@ -407,7 +407,7 @@ class PermissionPanel(ConversationPanel):
             if not requests:
                 ready = next((g for g in p.grants.values() if not g.enabled and g.terms.continuous
                               and g.id not in self.deferred), None)
-            if self.bridge.stopped or not (requests or ready):
+            if p.paused or self.bridge.stopped or not (requests or ready):
                 if self.overlay.active is self:
                     self.overlay.dismiss()
                 return
@@ -418,16 +418,15 @@ class PermissionPanel(ConversationPanel):
         layout.setSpacing(12)
         self.error = label(layout, '', 'warning')
         self.error.hide()
-        if self.page == 'Overview':
-            if self.detail and p.grants.get((self.detail.request.owner, self.detail.terms.kind)) is not self.detail:
-                self.detail = None
-            heading = line(layout)
-            label(heading, 'Manage access' if self.detail else 'Access overview', 'title')
-            heading.addStretch()
-            revoke = self.button(heading, 'Revoke all', self.store.invalidate, 'danger')
-            revoke.setEnabled(bool(p.pending or p.grants))
-            revoke.setToolTip('Revoke access and cancel pending requests for every recipient')
-        if page == 'Requests':
+        if self.detail and p.grants.get((self.detail.request.owner, self.detail.terms.kind)) is not self.detail:
+            self.detail = None
+        if page != 'History':
+            self.global_controls(layout)
+        if p.paused and page != 'History':
+            label(layout, 'Conversation only', 'title')
+            label(layout, 'Typed chat and voice still work. Desktop actions, tools and background jobs are paused.')
+            label(layout, 'After resuming permissions, restart suspended jobs individually in Tasks.', 'muted')
+        elif page == 'Requests':
             if not requests:
                 label(layout, 'No pending requests.', 'muted')
             else:
@@ -471,6 +470,23 @@ class PermissionPanel(ConversationPanel):
             for draft in self.drafts.values():
                 draft.restore_focus()
         bar.setValue(position)
+
+    def global_controls(self, layout):
+        p = self.store
+        row = line(layout)
+        paused = p.paused
+
+        def toggle():
+            self.bridge.pause_permissions(not paused)
+            self.show_page('Overview')
+
+        pause = self.button(row, 'Resume permissions' if paused else 'Pause all permissions', toggle, 'pause')
+        pause.setEnabled(not self.bridge.stopped)
+        pause.setToolTip('Keep chat and voice available without tools or desktop access')
+        row.addStretch()
+        revoke = self.button(row, 'Revoke all', p.invalidate, 'danger')
+        revoke.setEnabled(bool(p.pending or p.grants or p.rules or p.settings is not None))
+        revoke.setToolTip('Clear saved access in every profile, active grants and pending requests')
 
     def defer(self, obj):
         self.deferred.add(obj.id)
@@ -636,7 +652,7 @@ class PermissionPanel(ConversationPanel):
             label(row, recipient(first.request) if by_owner else permission_name(first.terms.kind), 'accent')
             row.setStretch(0, 1)
             if by_owner:
-                revoke = self.button(row, 'Revoke group', lambda who=first.request.owner: p.invalidate(who), 'danger')
+                revoke = self.button(row, 'Revoke group', lambda who=first.request.owner: p.revoke_group(who), 'danger')
                 revoke.setToolTip('Revoke access and cancel pending requests for this recipient only')
             for g in entries:
                 self.grant_card(layout, g)

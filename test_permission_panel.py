@@ -69,6 +69,38 @@ class NativeConsent(unittest.TestCase):
         self.approval().click()
         self.assertEqual(list(self.p.grants), [(AGENT, 'microphone')])
 
+    def test_native_pause_stays_visible_and_blocks_pending_decision_until_resume(self):
+        from unittest.mock import Mock
+        from gaze_overlay import DesktopController, DesktopControlBridge
+        bridge = DesktopControlBridge(DesktopController(Mock()))
+        self.panel.bridge = bridge
+        self.panel.store = p = bridge.permissions
+        p.enable_microphone()
+        p.configure('custom', [Terms('overlay')])
+        req = p.propose([Terms('gaze')])
+        self.panel.refresh()
+        old = self.approval()
+        self.button('Pause all permissions').click()
+        old.click()
+        self.assertTrue(p.paused)
+        self.assertIsNotNone(p.get(AGENT, 'microphone'))
+        self.assertIsNone(p.get(AGENT, 'overlay'))
+        self.assertIs(p.pending[AGENT], req)
+        self.panel.toggle.click()
+        self.panel.refresh(force=True)
+        self.assertFalse(self.panel.isVisible())
+        self.assertIn('Paused', self.panel.toggle.accessibleName())
+        self.panel.toggle.click()
+        self.button('Requests').click()
+        self.assertFalse(any(b.text().startswith('Allow ') for b in self.panel.findChildren(QPushButton)))
+        self.button('Resume permissions').click()
+        self.assertFalse(p.paused)
+        self.assertIsNotNone(p.get(AGENT, 'overlay'))
+        self.button('Pause all permissions').click()
+        self.button('Revoke all').click()
+        self.assertTrue(p.paused)
+        self.assertFalse(p.rules or p.pending or p.grants)
+
     def test_decisions_stay_reachable_and_cannot_follow_a_switch_to_another_request(self):
         self.window.resize(480, 400)
         self.p.current = lambda request: True
