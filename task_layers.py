@@ -186,6 +186,9 @@ class LayerTasks(TaskManager):
             raise ValueError("Unknown monitor")
         if task.kind == "live":
             validate_geometry(spec, self.screens)
+            primitives = [view for view in spec.get("views", []) if "type" in view]
+            if primitives:
+                self.paint(None, (0, 0), {"elements": primitives})
             task.next_tick = math.inf
             return
         if "region" in spec:

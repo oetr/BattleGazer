@@ -196,6 +196,22 @@ def on_frame(ctx):
         self.assertIn('source budget', task.error)
         self.assertIsNone(task.asset)
 
+    def test_invalid_static_drawings_cannot_replace_a_running_saved_task(self):
+        task = self.manager.start(self.spec)
+        self.wait(lambda: task.asset)
+        count = task.metrics['frames']
+        for invalid in [dict(type='text', text='missing position'),
+                        dict(type='ellipse', x=0, y=0, width=0, height=2),
+                        dict(type='line', x1=1, y1=1, x2=2, y2=2, color='invalid')]:
+            change = dict(action='configure', views=[dict(source='work'), invalid])
+            with self.subTest(view=invalid), self.assertRaises(ValueError):
+                self.manager.execute('task_update', dict(id=task.id, revision=1, change=change))
+        saved, = self.manager.snapshot()
+        self.assertEqual(saved['revision'], 1)
+        self.assertEqual(saved['spec'], self.spec)
+        self.wait(lambda: task.metrics['frames'] > count)
+        self.assertEqual(task.asset.pixelColor(5, 5), QColor('red'))
+
     def test_invalid_layout_and_disabled_profile(self):
         with self.assertRaises(ValueError):
             self.manager.start(dict(self.spec, output=[150, 0, 100, 100]))
