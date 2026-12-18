@@ -27,6 +27,11 @@ def recipient(request):
     return f'{request.label}  ·  Task {request.owner[:10]} · revision {request.revision}'
 
 
+def permission_name(kind):
+    name = START_TARGETS[kind]
+    return name[:1].upper() + name[1:]
+
+
 def access_text(terms):
     parts = terms.scope() or [NAMES[terms.kind]]
     if terms.hold_ms:
@@ -48,15 +53,15 @@ def limit_text(terms):
 def usage(info, quota=None):
     blocked = ', '.join(f'{reason}: {n}' for reason, n in info['blocked'].items())
     remaining = info['remaining_s']
-    parts = [f"{info['total']} used"]
+    parts = [f"{info['total']:,} used"]
     if quota:
-        parts.append(f"{max(0, quota - info['total'])} remaining")
+        parts.append(f"{max(0, quota - info['total']):,} remaining")
     if remaining is not None:
         parts.append(f'{remaining:g}s left')
-    elif quota is not None:
-        parts.append('Until exit')
-    parts.append(f"{info['last_second']} last second")
-    parts.append(f"{sum(info['blocked'].values())} blocked" + (f' ({blocked})' if blocked else ''))
+    if info['last_second']:
+        parts.append(f"{info['last_second']} last second")
+    if blocked:
+        parts.append(f"{sum(info['blocked'].values())} blocked ({blocked})")
     return ' · '.join(parts)
 
 
@@ -111,6 +116,15 @@ class LimitDraft:
                         length = -length
                     self.typing = edit.text(), cursor - length, length
         self.editors.clear()
+
+    def on_change(self, callback):
+        for widget in self.editors.values():
+            if isinstance(widget, QAbstractButton):
+                widget.toggled.connect(callback)
+            elif isinstance(widget, QSpinBox):
+                widget.valueChanged.connect(callback)
+            else:
+                widget.textChanged.connect(callback)
 
     def restore_focus(self):
         widget = self.editors.get(self.focus)
@@ -199,8 +213,7 @@ class PermissionChoice:
         self.draft = draft
         box = card(layout)
         row = line(box)
-        name = START_TARGETS[terms.kind]
-        self.check = CheckBox(name[:1].upper() + name[1:])
+        self.check = CheckBox(permission_name(terms.kind))
         self.check.setProperty('role', 'permission')
         scale_type(self.check, 1.1)
         self.check.setAccessibleName(NAMES[terms.kind])
@@ -224,15 +237,6 @@ class PermissionChoice:
         self.read = limits(content, terms, draft)
         label(content, 'Requested: ' + terms.describe(), 'muted')
 
-    def on_change(self, callback):
-        for widget in self.draft.editors.values():
-            if isinstance(widget, QAbstractButton):
-                widget.toggled.connect(callback)
-            elif isinstance(widget, QSpinBox):
-                widget.valueChanged.connect(callback)
-            else:
-                widget.textChanged.connect(callback)
-
     def preview(self):
         selected = self.check.isChecked()
         expanded = selected and self.edit.isChecked()
@@ -255,9 +259,6 @@ class PermissionChoice:
         self.scope.setText(access_text(terms))
         if terms.simultaneous:
             self.problem.setText('Control can continue while you are using the device.')
-            self.problem.show()
-        elif terms.keys == ('*',):
-            self.problem.setText('Includes sensitive typing.')
             self.problem.show()
         activation = 'Needs Start' if terms.continuous else 'Available on approval'
         self.summary.setText(f'{activation}   ·   {limit_text(terms)}')
@@ -312,7 +313,7 @@ class PermissionPanel(ConversationPanel):
         self.layout().addWidget(self.footer)
         row = QHBoxLayout(self.footer)
         row.setContentsMargins(12, 8, 12, 8)
-        row.setSpacing(8)
+        row.setSpacing(6)
         return row
 
     def button(self, row, text, action, role=''):
@@ -386,13 +387,18 @@ class PermissionPanel(ConversationPanel):
         body = QWidget()
         layout = QVBoxLayout(body)
         layout.setContentsMargins(16, 10, 16, 10)
+        layout.setSpacing(12)
         self.error = label(layout, '', 'warning')
         self.error.hide()
         if self.page == 'Overview':
+            if self.detail and p.grants.get((self.detail.request.owner, self.detail.terms.kind)) is not self.detail:
+                self.detail = None
             heading = line(layout)
-            label(heading, 'Permissions', 'title')
+            label(heading, 'Manage access' if self.detail else 'Access overview', 'title')
             heading.addStretch()
-            self.button(heading, 'Revoke all', self.store.invalidate, 'danger')
+            revoke = self.button(heading, 'Revoke all', self.store.invalidate, 'danger')
+            revoke.setEnabled(bool(p.pending or p.grants))
+            revoke.setToolTip('Revoke access and cancel pending requests for every recipient')
         if page == 'Requests':
             if not requests:
                 label(layout, 'No pending requests.', 'muted')
@@ -421,11 +427,14 @@ class PermissionPanel(ConversationPanel):
                     label(layout, usage(e['usage']))
         elif ready:
             box = card(layout)
-            label(box, 'Approved but paused  ·  ' + recipient(ready.request), 'warning')
-            label(box, ready.terms.describe())
+            label(box, permission_name(ready.terms.kind), 'title')
+            label(box, recipient(ready.request), 'muted')
+            label(box, 'Approved but paused. Select Start to enable control.', 'warning')
+            label(box, access_text(ready.terms))
+            label(box, limit_text(ready.terms), 'accent')
             row = self.action_bar()
             self.button(row, 'Later', lambda: self.defer(ready))
-            self.button(row, 'Manage', lambda: self.show_page('Overview', ready))
+            self.button(row, 'Manage', lambda: self.show_page('Overview', ready), 'disclosure')
             row.addStretch()
             self.start(row, ready)
         else:
@@ -446,7 +455,6 @@ class PermissionPanel(ConversationPanel):
         self.show_page(None)
 
     def request(self, layout, req):
-        layout.setSpacing(12)
         if req.owner == AGENT:
             label(layout, 'Main agent requests access', 'title')
         else:
@@ -482,7 +490,7 @@ class PermissionPanel(ConversationPanel):
             approve.setToolTip(' · '.join(NAMES[t.kind] for t in chosen))
 
         for option in options:
-            option.on_change(preview)
+            option.draft.on_change(preview)
         preview()
 
     def start(self, row, g):
@@ -497,22 +505,41 @@ class PermissionPanel(ConversationPanel):
     def grant_card(self, layout, g, *, managing=False):
         box = card(layout)
         heading = line(box)
-        label(heading, recipient(g.request), 'heading')
-        heading.addStretch()
+        title = permission_name(g.terms.kind) if managing or self.group == 'Recipient' else recipient(g.request)
+        label(heading, title, 'heading')
         state = label(heading, '●  Active' if g.enabled else 'Ⅱ  Paused', 'active' if g.enabled else 'warning')
         state.setWordWrap(False)
-        label(box, g.terms.describe())
+        heading.setStretch(0, 1)
+        if managing:
+            label(box, recipient(g.request), 'muted')
+        label(box, access_text(g.terms))
+        label(box, limit_text(g.terms), 'accent')
         stats = label(box, usage(g.info(self.store.clock()), g.terms.total), 'muted')
         self.stats.append((stats, g))
         if managing:
             draft = self.drafts.setdefault((g.id, g.terms), LimitDraft())
             get = limits(box, g.terms, draft, managing=True)
-            self.button(box, 'Tighten limits', lambda: self.store.manage(g, terms=get()), 'approve')
+            problem = label(box, '', 'warning')
+            apply = self.button(box, 'Tighten limits', lambda: self.store.manage(g, terms=get()), 'approve')
+
+            def validate():
+                try:
+                    apply.setEnabled(get() != g.terms)
+                    problem.hide()
+                except ValueError as exc:
+                    apply.setEnabled(False)
+                    problem.setText(str(exc))
+                    problem.show()
+
+            draft.on_change(validate)
+            validate()
+        if not g.enabled:
+            start = line(box)
+            self.start(start, g)
+            start.addStretch()
         row = line(box)
         if g.enabled:
             self.button(row, 'Pause', lambda: self.store.manage(g, enabled=False), 'pause')
-        else:
-            self.start(row, g)
         row.addStretch()
         if not managing:
             self.button(row, 'Manage', lambda: self.show_page('Overview', g))
@@ -520,18 +547,25 @@ class PermissionPanel(ConversationPanel):
 
     def overview(self, layout):
         p = self.store
-        if self.detail and p.grants.get((self.detail.request.owner, self.detail.terms.kind)) is self.detail:
+        if self.detail:
+            back = line(layout)
+            self.button(back, '← Overview', lambda: self.show_page('Overview'), 'disclosure')
+            back.addStretch()
             self.grant_card(layout, self.detail, managing=True)
             return
+        if not p.grants:
+            label(layout, 'No access granted. Typed chat is available.', 'muted')
+            return
         row = line(layout)
-        label(row, f'{len(p.grants)} grants  ·  Group by', 'muted')
+        label(row, 'Group by', 'muted')
+        row.addStretch()
         def group(mode):
             self.group = mode
             self.show_page('Overview')
         for mode in ('Permission', 'Recipient'):
-            self.button(row, mode, lambda mode=mode: group(mode), 'approve' if mode == self.group else '')
-        if not p.grants:
-            label(layout, 'No access granted. Typed chat is available.', 'title')
+            option = self.button(row, mode, lambda mode=mode: group(mode), 'tab')
+            option.setCheckable(True)
+            option.setChecked(mode == self.group)
         by_owner = self.group == 'Recipient'
         def key(g):
             return g.request.owner if by_owner else (g.terms.kind not in WRITES, g.terms.kind)
@@ -539,8 +573,10 @@ class PermissionPanel(ConversationPanel):
             entries = sorted(grants, key=lambda g: g.terms.kind not in WRITES)
             first = entries[0]
             row = line(layout)
-            label(row, recipient(first.request) if by_owner else NAMES[first.terms.kind], 'title')
+            label(row, recipient(first.request) if by_owner else permission_name(first.terms.kind), 'accent')
+            row.setStretch(0, 1)
             if by_owner:
-                self.button(row, 'Revoke recipient', lambda who=first.request.owner: p.invalidate(who), 'danger')
+                revoke = self.button(row, 'Revoke group', lambda who=first.request.owner: p.invalidate(who), 'danger')
+                revoke.setToolTip('Revoke access and cancel pending requests for this recipient only')
             for g in entries:
                 self.grant_card(layout, g)
