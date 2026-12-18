@@ -263,12 +263,36 @@ class Permissions:
         status = 'Rejected' if not selected else 'Granted' if len(selected) == len(request.terms) else 'Partially granted'
         self._record(request, status)
         for t in selected:
-            key = request.owner, t.kind
-            self.revoke(*key, 'Replaced')
-            g = Grant(uuid.uuid4().hex, request, t, self.clock(), not t.continuous)
-            self.grants[key] = g
-            self._record(request, 'Ready' if not g.enabled else 'Allowed', g)
+            self._grant(request, t)
         self.changed(request.owner, None, status)
+
+    def _grant(self, request, terms):
+        key = request.owner, terms.kind
+        self.revoke(*key, 'Replaced')
+        grant = Grant(uuid.uuid4().hex, request, terms, self.clock(), not terms.continuous)
+        self.grants[key] = grant
+        self._record(request, 'Allowed' if grant.enabled else 'Ready', grant)
+
+    def enable_microphone(self):
+        """The native Unmute button consents to audio, never to the rest of a request."""
+        self.expire()
+        pending = self.pending.get(AGENT)
+        terms = Terms('microphone')
+        if pending:
+            remaining = tuple(t for t in pending.terms if t.kind != 'microphone')
+            if remaining != pending.terms:
+                terms = next(t for t in pending.terms if t.kind == 'microphone')
+                if remaining:
+                    self.pending[AGENT] = replace(pending, terms=remaining)
+                else:
+                    del self.pending[AGENT]
+        grant = self.grants.get((AGENT, 'microphone'))
+        if grant:
+            self.manage(grant, enabled=True)
+        else:
+            request = Request(uuid.uuid4().hex, AGENT, 0, 'Main agent', (terms,))
+            self._grant(request, terms)
+            self.changed(AGENT, 'microphone', 'Allowed')
 
     def invalidate(self, owner=None):
         for key, req in list(self.pending.items()):

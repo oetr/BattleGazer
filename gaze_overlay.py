@@ -40,7 +40,7 @@ from mouse_buttons import MouseHolds, button_number, check_released
 from python_sandbox import DEFAULT_SECONDS, MAX_PYTHON_KEYS, SandboxJob
 from screen_tools import ScreenJob
 from desktop_access import DesktopAccess
-from permissions import AGENT, Terms
+from permissions import AGENT
 from task_layers import LayerTasks, load_picture, paint_layers
 from smooth_scroll import MouseOutput
 
@@ -1929,6 +1929,7 @@ class OverlayApplication:
     def set_microphone_muted(self, muted: bool, generation: int | None = None) -> dict[str, object]:
         if not isinstance(muted, bool):
             raise ValueError("muted must be a boolean")
+        native_request = generation is not None
         if generation is None:
             generation = self.microphone_request_generation + 1
         if isinstance(generation, bool) or not isinstance(generation, int) or generation < 0:
@@ -1937,9 +1938,12 @@ class OverlayApplication:
             return self.current_microphone_state()
         if not muted:
             p = self.control_bridge.permissions
-            if self.control_bridge.stopped or not p.get(AGENT, 'microphone'):
-                if not self.control_bridge.stopped and AGENT not in p.pending:
-                    p.propose([Terms('microphone')])
+            if self.control_bridge.stopped:
+                return self.current_microphone_state()
+            if not p.get(AGENT, 'microphone'):
+                if native_request and generation > self.microphone_request_generation:
+                    # The permission callback starts capture or revokes on device failure.
+                    p.enable_microphone()
                 return self.current_microphone_state()
             microphone = getattr(self, "microphone", None)
             if microphone is None:

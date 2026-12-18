@@ -414,6 +414,43 @@ class ConversationWindowTests(unittest.TestCase):
         self.assertFalse(missing["ok"])
         self.assertIn("No conversation message matched", missing["error"])
 
+    def test_native_unmute_starts_audio_without_authorizing_other_requests(self):
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock, Mock
+        from desktop_control import ToolProfile
+        from gaze_overlay import OverlayApplication
+        from permissions import AGENT, Permissions, Terms
+
+        p = Permissions(ToolProfile.DESKTOP)
+        c = object.__new__(OverlayApplication)
+        c.control_bridge = SimpleNamespace(permissions=p, stopped=False)
+        c.active_devices = {}
+        c.microphone_muted = True
+        c.microphone_pending = c.microphone_available = False
+        c.microphone_status = 'Muted'
+        c.microphone_request_generation = 0
+        c.microphone = Mock(audio_source=None)
+        c.voice = MagicMock()
+        c.conversation_window = Mock()
+        c._refresh_voice_snapshot = Mock()
+        p.changed = c.permissions_changed
+        c.set_microphone_muted(False, 1)
+        self.assertFalse(p.pending)
+        c.microphone.start.assert_called_once_with()
+        c.voice.set_muted.assert_called_once_with(False, 1)
+
+        grant = p.require(AGENT, 'microphone')
+        p.manage(grant, enabled=False)
+        original = p.propose([Terms('overlay'), Terms('microphone')])
+        c.set_microphone_muted(False, 1)
+        self.assertIsNone(p.get(AGENT, 'microphone'))
+        c.set_microphone_muted(False, 3)
+        self.assertIs(p.require(AGENT, 'microphone'), grant)
+        self.assertEqual(p.pending[AGENT].terms, (Terms('overlay'),))
+        self.assertIsNone(p.get(AGENT, 'overlay'))
+        with self.assertRaises(ValueError):
+            p.decide(original, [Terms('overlay')])
+
     def test_requested_mute_generation_ignores_delayed_voice_ack(self) -> None:
         from gaze_overlay import OverlayApplication
 
