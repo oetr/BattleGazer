@@ -57,6 +57,7 @@ class Terms:
     hold_ms: int = 0
     simultaneous: bool = False
     detail: str = ''  # Computed locally for a fixed task revision, never request prose.
+    monitors: tuple[int, ...] | None = None  # Derived from a live task, not a standalone grant request.
 
     @classmethod
     def parse(cls, raw):
@@ -140,6 +141,8 @@ class Terms:
             parts.append(f'window {self.window:#x} / PID {self.pid}' + (' while focused' if self.kind in INPUT else ''))
         elif self.monitor is not None:
             parts.append(f'monitor {self.monitor}' + (f' crop {self.region}' if self.region else ''))
+        elif self.monitors is not None:
+            parts.append('monitors ' + ', '.join(map(str, self.monitors)))
         elif self.kind in INPUT | {'capture', 'overlay'} and not self.detail:
             parts.append('desktop-wide')
         if self.detail:

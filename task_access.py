@@ -32,7 +32,10 @@ def contracts(task):
         description += ' · simulated input only'
     yield Terms('task', detail=description)
     follows = s.get('anchor') == 'pointer' or task.kind == 'pointer_trail'
-    if not task.detector:
+    if 'monitors' in s:
+        selection = s['monitors']
+        yield Terms('overlay', monitors=None if selection == 'all' else tuple(selection))
+    elif not task.detector:
         yield Terms('overlay', monitor=None if follows else s.get('monitor', 0))
     if follows:
         yield Terms('mouse_read', operations=('position',))

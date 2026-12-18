@@ -68,6 +68,17 @@ class Access(unittest.TestCase):
         self.assertFalse(self.call('keys', keys=['x'])['ok'])
         self.assertEqual(self.p.history[-1]['usage']['total'], 1)
 
+    def test_selected_overlay_grant_cannot_be_widened_or_draw_in_a_gap(self):
+        selected = Terms('overlay', monitors=(0, 2))
+        request = self.p.propose([selected])
+        with self.assertRaises(ValueError):
+            self.p.decide(request, [Terms('overlay')])
+        self.p.decide(request, [selected])
+        with self.assertRaisesRegex(PermissionError, 'outside approved monitor'):
+            self.b.access.before(dict(request=dict(command='draw_overlay', monitor=1)))
+        self.b.access.before(dict(request=dict(command='draw_overlay', monitor=2)))
+        self.assertEqual(self.p.require(AGENT, 'overlay').count, 1)
+
     def test_crop_and_revocation_during_capture(self):
         authorize(self.b, [dict(kind='capture', monitor=0, region=[3, 4, 5, 6])])
         self.assertFalse(self.call('screenshot_monitor', monitor=0)['ok'])

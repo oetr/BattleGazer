@@ -330,7 +330,8 @@ class DesktopAccess:
             r['_check_access'] = recheck
         elif cmd == 'draw_overlay':
             g = self.store.require(owner, 'overlay')
-            if g.terms.monitor is not None and r.get('monitor') != g.terms.monitor:
+            if (g.terms.monitor is not None and r.get('monitor') != g.terms.monitor or
+                    g.terms.monitors is not None and r.get('monitor') not in g.terms.monitors):
                 g.deny('outside approved monitor')
         elif cmd == 'run_python':
             g = self.store.require(owner, 'python')
