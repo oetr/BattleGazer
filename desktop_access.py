@@ -121,12 +121,12 @@ class DesktopAccess:
                 raise ValueError('Unknown grant')
             p.manage(g, rate=args.get('rate'), total=args.get('total'), priority=args.get('priority') is True)
             return p.health(owner)
-        if name == 'read_input' and set(args) == {'device'} and args['device'] in ('keyboard', 'mouse'):
-            return self.read(AGENT, args['device'])
         raise ValueError('Invalid permission operation')
 
-    def read(self, owner, device):
+    def read(self, owner, device, submitted=None):
         g = self.store.require(owner, device + '_read')
+        if submitted is not None:
+            self.live(g, submitted)
         state = self.monitor.read(g)
         self.store.charge(g)
         return state
@@ -139,25 +139,32 @@ class DesktopAccess:
         return {device: list(self.keys) if device == 'keyboard' else buttons
                 for device, g in self.holders.items() if g.request.owner == owner}
 
-    def position(self):
+    def position(self, submitted=None):
         g = self.store.get(AGENT, 'mouse_read')
-        return g and 'position' in g.terms.operations and self.monitor.focused(g.terms, True)
+        if (g and 'position' in g.terms.operations
+                and (submitted is None or submitted >= self.store.cutoff[AGENT, 'mouse_read'])
+                and self.monitor.focused(g.terms, True)):
+            return g
 
-    def filter(self, result):
+    def filter(self, result, submitted=None):
         if 'events' in result and 'instance_id' in result:
             if not self.store.get(AGENT, 'microphone'):
                 result.update(events=[], muted=True, available=False)
             else:
                 for event in result['events']:
-                    self.filter(event)
+                    self.filter(event, submitted)
         if not self.store.get(AGENT, 'gaze') and 'gaze' in result:
             result['gaze'] = None
-        if ('mouse' in result or 'pointer' in result) and not self.position():
-            for name in ('mouse', 'pointer'):
-                if name in result:
-                    result[name] = None
-            if 'button' in result:
-                result.pop('monitor', None)
+        if 'mouse' in result or 'pointer' in result:
+            g = self.position(submitted)
+            if not g:
+                for name in ('mouse', 'pointer'):
+                    if name in result:
+                        result[name] = None
+                if 'button' in result:
+                    result.pop('monitor', None)
+            elif submitted is not None and any(result.get(k) is not None for k in ('mouse', 'pointer')):
+                self.store.charge(g)
         return result
 
     def live(self, g, submitted):
@@ -234,6 +241,7 @@ class DesktopAccess:
         turn_start = r.get('turn_start', submitted)
         if type(turn_start) is not int or not 0 < turn_start <= submitted:
             raise ValueError('Invalid turn start')
+        env['submitted'] = turn_start
         if cmd in (KEYBOARD | MOUSE) - {'mouse_up'}:
             self.input(env, owner, cmd, r, turn_start)
             return
@@ -253,13 +261,13 @@ class DesktopAccess:
                 g.deny('outside capture scope')
             if t.region and tuple(r.get(k) for k in ('x', 'y', 'width', 'height')) != t.region:
                 g.deny('outside approved crop')
-            if cmd == 'screenshot_pointer' and not self.position():
+            if cmd == 'screenshot_pointer' and not self.position(turn_start):
                 g.deny('pointer position required')
             if cmd == 'screenshot_gaze':
                 self.store.require(owner, 'gaze')
             def recheck():
                 self.live(g, submitted)
-                if cmd == 'screenshot_pointer' and not self.position() or cmd == 'screenshot_gaze' and not self.store.get(owner, 'gaze'):
+                if cmd == 'screenshot_pointer' and not self.position(turn_start) or cmd == 'screenshot_gaze' and not self.store.get(owner, 'gaze'):
                     raise PermissionError('Position permission expired')
             r['_check_access'] = recheck
         elif cmd == 'draw_overlay':
@@ -298,7 +306,7 @@ class DesktopAccess:
         if g and not env.get('job'):
             if g.terms.kind not in WRITES or not self.busy(g.terms.kind.split('_')[0]):
                 self.store.finish(g)
-        return self.filter(response)
+        return self.filter(response, env.get('submitted'))
 
     def sent(self, g, amount):
         self.store.sent(g, amount)

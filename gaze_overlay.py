@@ -803,13 +803,18 @@ class DesktopControlBridge(QObject):
                 response = {"ok": True}
             elif not self.profile.allows_command(command):
                 response = {"ok": False, "error": f"{command} is disabled in the {self.profile.value} profile"}
-            elif command in PERMISSION_TOOLS and (job is None or command == 'read_input'):
+            elif command in PERMISSION_TOOLS and job is None and command != 'read_input':
                 response = dict(ok=True, **self.access.command(command, request.get('arguments', {})))
             if response is not None:
                 self.finish(envelope, response)
                 return
             self.access.before(envelope)
-            if command == 'screenshot_window' and job is None:
+            if command == 'read_input':
+                args = request.get('arguments')
+                if not isinstance(args, dict) or set(args) != {'device'} or args['device'] not in ('keyboard', 'mouse'):
+                    raise ValueError('Specify keyboard or mouse')
+                response = dict(ok=True, **self.access.read(AGENT, args['device'], envelope['submitted']))
+            elif command == 'screenshot_window' and job is None:
                 from live_capture import XCapture
                 terms = envelope['grant'].terms
                 with closing(XCapture()) as capture:

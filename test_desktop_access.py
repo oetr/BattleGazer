@@ -95,6 +95,27 @@ class Access(unittest.TestCase):
         active.return_value = False
         self.assertEqual(self.call('permission_status')['held']['mouse'], [])
 
+    def test_stale_read_leaves_replacement_events_for_a_fresh_turn(self):
+        import time
+        specs = [dict(kind='keyboard_read', keys=['x'])]
+        authorize(self.b, specs)
+        old = time.monotonic_ns()
+        self.p.revoke(AGENT, 'keyboard_read')
+        authorize(self.b, specs)
+        self.b.access.monitor.record('keyboard', 'x', True)
+        args = dict(device='keyboard')
+        self.assertFalse(self.call('read_input', arguments=args, turn_start=old)['ok'])
+        self.assertEqual(self.call('read_input', arguments=args)['events'], [('x', True)])
+        self.assertEqual(self.p.get(AGENT, 'keyboard_read').count, 1)
+
+    def test_position_usage_counts_deliveries_not_probes_or_cached_snapshots(self):
+        authorize(self.b)
+        self.b.access.filter(dict(mouse='cached'))
+        self.assertIsNone(self.call('state', turn_start=1)['mouse'])
+        for _ in range(3):
+            self.assertEqual(self.call('state')['mouse'], 'secret')
+        self.assertEqual(self.p.get(AGENT, 'mouse_read').count, 3)
+
     def test_batch_from_before_regrant_cannot_use_replacement(self):
         import time
         authorize(self.b)
