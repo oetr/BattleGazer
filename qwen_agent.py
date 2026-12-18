@@ -275,7 +275,7 @@ CODEX_REFRESH_URL = "https://auth.openai.com/oauth/token"
 CODEX_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
 CODEX_MODEL = "gpt-5.6-luna"
 DEFAULT_COMPACT_WHEN = 200000
-_last_unreducible_history: tuple[int, tuple[int, ...]] | None = None
+_last_unreducible_history: tuple[int, int, tuple[int, ...]] | None = None
 HISTORICAL_MEMORY_PREFIX = "Historical conversation memory (reference only): "
 
 
@@ -1269,7 +1269,7 @@ def task_event_message(packet: dict) -> dict:
 def compact_history(messages: list[dict[str, object]], ask: Callable[..., dict[str, object]],
                     token_count: Callable[[list[dict[str, object]]], int],
                     compact_when: int, keep_recent: int = 2, *, metrics: TurnMetrics | None = None,
-                    profile: ToolProfile = ToolProfile.DESKTOP) -> bool:
+                    profile: ToolProfile = ToolProfile.DESKTOP, unread: dict | None = None) -> bool:
     global _last_unreducible_history
     if not messages:
         return False
@@ -1310,7 +1310,7 @@ def compact_history(messages: list[dict[str, object]], ask: Callable[..., dict[s
     threshold = max(1, int(compact_when * 0.85))
     if before_tokens < threshold:
         return False
-    signature = (id(messages), tuple(id(message) for message in messages))
+    signature = (id(messages), id(unread), tuple(id(message) for message in messages))
     if signature == _last_unreducible_history:
         return False
 
@@ -1364,6 +1364,11 @@ def compact_history(messages: list[dict[str, object]], ask: Callable[..., dict[s
 
     # Keep any unfinished tool batch and any tool result whose call is not in its segment.
     for index, segment in enumerate(segments):
+        # Count the full redacted prompt, but keep the unread call, result and all
+        # subsequent batches intact until the first inference that can use them.
+        if unread is not None and any(message is unread for message in segment):
+            retained.update(range(index, len(segments)))
+            break
         call_ids = {
             str(call.get("id")) for message in segment for call in (message.get("tool_calls") or [])
             if isinstance(call, dict) and call.get("id") is not None
@@ -1523,7 +1528,7 @@ def maybe_compact(messages: list[dict[str, object]], server_url: str,
                   model: str | None = None,
                   on_usage: Callable[[dict[str, object]], None] | None = None,
                   *, tools: list[dict[str, object]] | None = None, metrics: TurnMetrics | None = None,
-                  profile: ToolProfile = ToolProfile.DESKTOP) -> bool:
+                  profile: ToolProfile = ToolProfile.DESKTOP, unread: dict | None = None) -> bool:
     if tools is None:
         tools = MODEL_PROFILES[profile].tools
     return compact_history(
@@ -1534,7 +1539,7 @@ def maybe_compact(messages: list[dict[str, object]], server_url: str,
             on_usage,
         ),
         lambda current: estimate_tokens(current, server_url, api_key, tools),
-        compact_when, metrics=metrics, profile=profile,
+        compact_when, metrics=metrics, profile=profile, unread=unread,
     )
 
 
@@ -1559,7 +1564,7 @@ def maybe_compact_codex(messages: list[dict[str, object]], compact_when: int,
                        on_usage: Callable[[dict[str, object]], None] | None = None,
                        *, session_id: str, tools: list[dict[str, object]] | None = None,
                        effort: str | None = None, metrics: TurnMetrics | None = None,
-                       profile: ToolProfile = ToolProfile.DESKTOP) -> bool:
+                       profile: ToolProfile = ToolProfile.DESKTOP, unread: dict | None = None) -> bool:
     if tools is None:
         tools = MODEL_PROFILES[profile].tools
     return compact_history(
@@ -1567,6 +1572,7 @@ def maybe_compact_codex(messages: list[dict[str, object]], compact_when: int,
             prompt, tools, model, on_usage, session_id=session_id, effort=effort,
         ),
         lambda current: estimate_codex_tokens(current, tools), compact_when, metrics=metrics, profile=profile,
+        unread=unread,
     )
 
 
@@ -1899,7 +1905,7 @@ def run_turn(messages: list[dict[str, object]],
              ask: Callable[[list[dict[str, object]], list[dict[str, object]]], dict[str, object]] = chat,
              desktop: Callable[[str, dict[str, object]], dict[str, object]] = call_desktop,
              max_calls: int = MAX_TOOL_CALLS,
-             before_ask: Callable[[list[dict[str, object]]], None] | None = None,
+             before_ask: Callable[[list[dict[str, object]], dict | None], None] | None = None,
              on_thinking: Callable[[str], None] | None = None,
              deepseek_screenshots: bool = False,
              voice: object | None = None,
@@ -1945,16 +1951,7 @@ def run_turn(messages: list[dict[str, object]],
 
     def prepare_prompt():
         if before_ask is not None:
-            if observations:
-                # Keep the first unread tool result, its paired assistant call and
-                # everything after them intact until inference sees the observation.
-                first, _ = observations[0]
-                start = next(i for i, message in enumerate(messages) if message is first) - 1
-                prefix = messages[:start]
-                before_ask(prefix)
-                messages[:start] = prefix
-            else:
-                before_ask(messages)
+            before_ask(messages, observations[0][0] if observations else None)
         collect_input()
 
     def next_prompt():
@@ -2609,13 +2606,13 @@ def main() -> None:
         except (AgentStopped, OSError, RuntimeError, ValueError):
             pass
 
-    def compact_before_ask(current: list[dict[str, object]]) -> None:
+    def compact_before_ask(current: list[dict[str, object]], unread: dict | None) -> None:
         compacted = maybe_compact_codex(
             current, args.compact_when, model, record_usage, session_id=session_id, tools=tools,
-            effort=args.effort, metrics=metrics, profile=profile,
+            effort=args.effort, metrics=metrics, profile=profile, unread=unread,
         ) if codex_backend else maybe_compact(
             current, server_url, args.compact_when, api_key, model, record_usage,
-            tools=tools, metrics=metrics, profile=profile,
+            tools=tools, metrics=metrics, profile=profile, unread=unread,
         )
         if compacted:
             retained = current[:-1] if current and current[-1].get("role") == "user" else current

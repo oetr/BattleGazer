@@ -393,7 +393,8 @@ class QwenAgentTests(unittest.TestCase):
                 return dict(ok=True, monitors=['kept'])
             for text in ('Observe', 'Continue'):
                 history.append(dict(role='user', content=text))
-                run_turn(history, ask, desktop, python_mode='observe', before_ask=lambda m: compacted.append(json.dumps(m)))
+                run_turn(history, ask, desktop, python_mode='observe',
+                         before_ask=lambda m, unread: compacted.append(json.dumps(m)))
             self.assertIn('secret-key', prompts[1])
             self.assertNotIn('secret-key', prompts[2])
             self.assertNotIn('secret-key', json.dumps([history, compacted]))
@@ -404,7 +405,9 @@ class QwenAgentTests(unittest.TestCase):
 
     def test_compaction_preserves_unread_observation_across_later_tool_batches(self):
         history = self._large_history()
-        prompts, summaries = [], []
+        prompts, summaries, estimates = [], [], []
+        budget = 20000
+        self.assertLess(self._context_size(history), 0.85 * budget)
         def batch(identifier, name, **args):
             request = dict(mode='sequential', calls=[dict(name=name, arguments=args)])
             return dict(id=identifier, function=dict(name='run_tools', arguments=json.dumps(request)))
@@ -415,21 +418,29 @@ class QwenAgentTests(unittest.TestCase):
             prompts.append(json.dumps(messages))
             return next(replies)
         def desktop(name, args):
-            return dict(ok=True, pressed=['private-key']) if name == 'read_input' else dict(ok=True)
+            if name == 'read_input':
+                return dict(ok=True, pressed=['private-key'])
+            return dict(ok=True, monitors=['details' * 500])
         def summarize(messages, tools):
             summaries.append(json.dumps(messages))
             return dict(content=json.dumps(dict(durable_additions=[], durable_updates=[],
                                                 durable_removals=[], working_summary='Shorter history')))
-        def compact(messages):
+        def estimate(messages):
+            estimates.append(json.dumps(messages))
+            return self._context_size(messages)
+        def compact(messages, unread):
             if len(prompts) == 1:
-                self.assertTrue(compact_history(messages, summarize, self._context_size, compact_when=1000))
+                self.assertTrue(compact_history(messages, summarize, estimate, budget, unread=unread))
         run_turn(history, ask, desktop, before_ask=compact)
         history.append(dict(role='user', content='Continue'))
         run_turn(history, ask, desktop)
         self.assertEqual(len(summaries), 1)
         self.assertIn('Shorter history', prompts[1])
         self.assertEqual(prompts[1].count('private-key'), 1)
-        self.assertNotIn('private-key', json.dumps([summaries, history, prompts[2]]))
+        self.assertNotIn('private-key', json.dumps([estimates, summaries, history, prompts[2]]))
+        self.assertEqual([text.count('details') for text in estimates], [1000, 1000])
+        self.assertEqual([m['tool_calls'][0]['id'] for m in json.loads(prompts[1]) if m.get('tool_calls')],
+                         ['read', 'state1', 'state2'])
         self.assertEqual([m['tool_call_id'] for m in json.loads(prompts[1]) if m['role'] == 'tool'],
                          ['read', 'state1', 'state2'])
 

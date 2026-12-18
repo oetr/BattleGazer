@@ -396,7 +396,7 @@ def trial(ask, scenario, condition, seed, mode=None, clock=time.monotonic):
     metrics = agent.TurnMetrics()
     requests = []
 
-    def check_budget(history):
+    def check_budget(history, unread):
         if metrics.model_requests >= 12:
             raise agent.TurnBudgetExceeded("Model request budget exceeded")
 
