@@ -1,11 +1,20 @@
 """Native controls within the protected conversation window, outside the web view."""
 
+from textwrap import fill
+
 from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QListWidget, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
 from conversation_panel import CheckBox, ConversationPanel, card, label, line
 from task_layers import PICTURES
+
+
+CAPABILITIES = {
+    'draw': 'Draw overlays', 'crop': 'Capture region', 'capture': 'Screen capture',
+    'sandbox': 'Sandboxed Python', 'pointer': 'Pointer position', 'wake': 'Notify agent',
+    'events': 'Task events', 'waiting for permission': 'Waiting for permission',
+}
 
 
 class TaskList(QListWidget):
@@ -22,6 +31,7 @@ class TaskPanel(ConversationPanel):
         body = QWidget()
         layout = QVBoxLayout(body)
         layout.setContentsMargins(16, 10, 16, 10)
+        layout.setSpacing(12)
         self.scroll.setWidget(body)
         self.rows = TaskList()
         # Size to all rows; only the outer panel should scroll.
@@ -30,8 +40,19 @@ class TaskPanel(ConversationPanel):
         self.rows.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         layout.addWidget(self.rows)
         self.controls = card(layout)
-        self.summary = label(self.controls, '', 'heading')
+        heading = line(self.controls)
+        self.summary = label(heading, '', 'heading')
+        heading.setStretch(0, 1)
+        self.status = label(heading, '', 'accent')
+        self.status.setWordWrap(False)
+        self.access = label(self.controls, '')
+        self.notice = label(self.controls, '', 'warning')
+        self.more = QPushButton('Task details')
+        self.more.setProperty('role', 'disclosure')
+        self.more.setCheckable(True)
         self.details = label(self.controls, '', 'muted')
+        self.details.hide()
+        self.more.toggled.connect(self.details.setVisible)
         self.pause = QPushButton()
         self.visibility = QPushButton()
         self.remove = QPushButton("Remove")
@@ -41,12 +62,15 @@ class TaskPanel(ConversationPanel):
         actions = line(self.controls)
         actions.addWidget(self.pause)
         actions.addWidget(self.visibility)
+        actions.addWidget(self.more)
         actions.addStretch()
         actions.addWidget(self.remove)
         settings = line(self.controls)
         settings.addWidget(self.restore)
         settings.addStretch()
         settings.addWidget(self.pictures)
+        self.target = label(self.controls, '', 'warning')
+        self.target.hide()
         self.approve = None
         self.offer = None
         self.selection = None
@@ -88,8 +112,12 @@ class TaskPanel(ConversationPanel):
             self.approve.deleteLater()
             self.approve = None
         self.offer = offer
+        self.target.setVisible(offer is not None)
         if offer is not None:
+            window, pid, _ = offer[-1]
+            self.target.setText(f'Next match within 30 s  ·  Window {window:#x}  ·  PID {pid}')
             self.approve = QPushButton(text)
+            self.approve.setAccessibleDescription(self.target.text())
             self.approve.setProperty('role', 'approve')
             self.approve.clicked.connect(lambda: self.allow_once(offer))
             self.controls.addWidget(self.approve)
@@ -104,16 +132,20 @@ class TaskPanel(ConversationPanel):
         try:
             PICTURES.mkdir(parents=True, exist_ok=True)
             if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(PICTURES))):
-                self.details.setText(str(PICTURES))
+                self.show_notice(str(PICTURES))
         except OSError as exc:
-            self.details.setText(str(exc))
+            self.show_notice(str(exc))
+
+    def show_notice(self, message):
+        self.notice.setText(message)
+        self.notice.setVisible(bool(message))
 
     def change(self, **change):
         if self.selection and not self.tasks.desktop.control_bridge.cancelled.is_set():
             try:
                 self.tasks.update(*self.selection, change)
             except Exception as exc:
-                self.details.setText(str(exc))
+                self.show_notice(str(exc))
                 return
         self.refresh()
 
@@ -138,14 +170,18 @@ class TaskPanel(ConversationPanel):
             item.setData(role, t["id"])
             if selected == t["id"]:
                 row = i
-            event = (t["last_event"] or {}).get("event", "—")
-            item.setText(f"{t['name']}  ·  {t['status']}  ·  {', '.join(t['permissions'])}  ·  {event}")
+            item.setText(f"{t['name']}     ·     {t['status'].capitalize()}")
         self.rows.setCurrentRow(row)
         self.rows.blockSignals(False)
         t = entries[row] if entries else None
-        for widget in (self.rows, self.summary, self.pause, self.visibility, self.remove, self.restore):
+        for widget in (self.rows, self.status, self.pause, self.visibility, self.remove, self.restore, self.more):
             widget.setVisible(bool(t))
-        self.summary.setText(self.rows.currentItem().text() if t else '')
+        self.summary.setText(t['name'] if t else 'No background tasks')
+        self.status.setText(t['status'].capitalize() if t else '')
+        self.access.setText('  ·  '.join(CAPABILITIES.get(key, key) for key in t['permissions'])
+                            if t else 'Tasks created in the conversation will appear here.')
+        if not t or t['id'] != selected:
+            self.more.setChecked(False)
         self.selection = (t["id"], t["revision"]) if t else None
         enabled = bool(t) and not tasks.desktop.control_bridge.cancelled.is_set()
         self.remove.setEnabled(enabled)
@@ -155,15 +191,16 @@ class TaskPanel(ConversationPanel):
         self.visibility.setText("Hide" if not t or t["visible"] else "Show")
         self.pause.setEnabled(enabled and t["status"] not in ("finished", "waiting"))
         self.pause.setText("Pause" if not t or t["status"] == "running" else "Resume")
-        description = "No background tasks"
+        description = ''
+        notices = []
         offer, offer_text = None, ""
         if t:
-            description = f"{t['kind']} · {t['delivery']}"
+            description = f"Task {t['id'][:10]} · revision {t['revision']}\n{t['kind']} · Delivery: {t['delivery']}"
             if "z_index" in t:
                 description += f" · z {t['z_index']}"
             if "region" in t:
                 layers = ", ".join(name[:13] for name in t["layers"])
-                description += f" · monitor {t['monitor']} {t['region']}"
+                description += f"\nMonitor {t['monitor']} {t['region']}"
                 description += f" · layers: {layers} · colors: {t['color_mode']}"
             if t["kind"] == "live":
                 inputs = [f"{s['name']}: " + (f"window {s['window']} / PID {s['pid']}" if 'window' in s
@@ -173,28 +210,30 @@ class TaskPanel(ConversationPanel):
                     target = 'all monitors' if t['monitors'] == 'all' else f"monitors {t['monitors']}"
                 else:
                     target = f"monitor {t['monitor']} {t['output'] or 'full'}"
-                description += f" · {', '.join(inputs) or 'no capture'} → {target}"
+                description += f"\n{', '.join(inputs) or 'No capture'} → {target}"
                 if stats := t['metrics']:
-                    description += (f" · {stats['fps']} fps · {stats['render_ms']} ms · {stats['skipped']} skipped"
+                    description += (f"\n{stats['fps']} fps · {stats['render_ms']} ms · {stats['skipped']} skipped"
                                     f" · {stats['callbacks']} callbacks")
+            if t['last_event']:
+                description += f"\nLast event: {t['last_event'].get('event', '—')}"
             if t["error"]:
-                description += f" · {t['error']}"
+                notices.append(t['error'])
             if "requested_key" in t and enabled and t["status"] == "running":
                 task = tasks.tasks[t["id"]]
                 key = t["requested_key"]
                 if task.approved_at is not None:
-                    description += f" · Armed: one {key} tap. Pause to revoke."
+                    notices.append(f"Armed: one {key} tap. Pause to revoke.")
                 elif task.target:
-                    window, pid, app = task.target
+                    _, _, app = task.target
                     offer = (*self.selection, task.target)
                     app = "".join(c for c in app if c.isalnum())[:24]
-                    offer_text = (f"Allow one {key} tap on next match within 30s\n{app}\n"
-                                  f"Window {window:#x}  ·  PID {pid}")
+                    offer_text = f"Allow one {key} tap\n{fill(app, width=16)}"
                 else:
-                    description += f" · To request {key}, focus the X11 window containing the crop."
+                    notices.append(f"To request {key}, focus the X11 window containing the crop.")
                 if t["last_event"] and "tap" in t["last_event"]:
                     description += f" · Last tap: {t['last_event']['tap']}"
         self.set_offer(offer, offer_text)
         if tasks.restore_errors:
-            description += f" · {tasks.restore_errors[0]}"
+            notices.append(tasks.restore_errors[0])
+        self.show_notice('\n'.join(notices))
         self.details.setText(description)
