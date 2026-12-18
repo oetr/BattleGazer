@@ -138,13 +138,16 @@ class DesktopAccess:
             if set(args) - {'recipient', 'permissions'} or not isinstance(args.get('permissions'), list):
                 raise ValueError('Specify permissions and optionally recipient')
             terms = [Terms.parse(t) for t in args['permissions']]
+            previous = {g.id for (who, _), g in p.grants.items() if who == owner}
             if owner == AGENT:
                 req = p.propose(terms)
             else:
                 req = self.bridge.tasks.request_access(owner, terms)
+            active = [g for (who, _), g in p.grants.items() if who == owner and p.active(g)]
             return dict(pending=req.id if req else None, recipient=owner,
                         contracts=[t.describe() for t in req.terms] if req else [],
-                        active=[g.terms.describe() for (who, _), g in p.grants.items() if who == owner and p.active(g)])
+                        active=[g.terms.describe() for g in active],
+                        activated=[g.terms.kind for g in active if g.automatic and g.id not in previous])
         if name == 'restrict_permission':
             if set(args) - {'recipient', 'id', 'rate', 'total', 'priority'}:
                 raise ValueError('May only lower limits or restore user priority')

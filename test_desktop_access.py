@@ -241,6 +241,58 @@ class Access(unittest.TestCase):
         self.desktop.capture_crop.return_value = dict(image='fresh')
         self.assertEqual(self.call('screenshot_gaze')['image'], 'fresh')
 
+    def test_saved_gaze_is_usable_only_after_the_requesting_batch_drains(self):
+        import json
+        from io import StringIO
+        from unittest.mock import patch
+        import qwen_agent
+
+        self.p.configure('custom', [Terms('capture'), Terms('gaze')])
+        gaze = dict(monitor=0, x=10, y=20)
+        self.desktop.desktop_state.return_value = dict(gaze=gaze, mouse=None, monitors=[])
+        self.desktop.capture_crop.return_value = dict(image='pixels', monitor=0, region=dict(x=0, y=0),
+                                                     width=20, height=40)
+        incoming = [dict(id='user', text='Look here')]
+        results = []
+
+        def send(request, *args, **kwargs):
+            name = request['command']
+            if name == 'agent_state':
+                return self.call(name)
+            if name == 'take_typed_messages':
+                return dict(ok=True, messages=[incoming.pop()] if incoming else [])
+            if name == 'speech_events':
+                return dict(ok=True, instance_id='mic', revision=0, events=[], muted=True)
+            if name in ('request_permissions', 'state', 'screenshot_gaze'):
+                result = self.call(name, **{k: v for k, v in request.items() if k not in ('command', 'generation')})
+                results.append(result)
+                return result
+            return dict(ok=True)
+
+        def batch(identifier, calls):
+            payload = json.dumps(dict(mode='sequential', calls=calls))
+            return dict(tool_calls=[dict(id=identifier, function=dict(name='run_tools', arguments=payload))])
+
+        request = dict(name='request_permissions', arguments=dict(permissions=[dict(kind='gaze')]))
+        observe = [dict(name='desktop_state', arguments={}), dict(name='screenshot_gaze', arguments={})]
+        replies = [batch('queued', [request, *observe]), batch('fresh', observe), dict(content='Done')]
+        with (patch('agent_control.send_command', side_effect=send),
+              patch.object(qwen_agent, 'send_command', side_effect=send),
+              patch.object(qwen_agent.model_requests, 'check', None),
+              patch.object(qwen_agent, 'estimate_tokens', return_value=100),
+              patch.object(qwen_agent, 'chat', side_effect=replies),
+              patch.object(qwen_agent.sys, 'argv', ['qwen_agent.py', '--model', 'test']),
+              patch.object(qwen_agent.sys, 'stdin', StringIO()),
+              patch.object(qwen_agent.select, 'select', return_value=([1], [], []))):
+            qwen_agent.main()
+        grant, stale_state, stale_image, fresh_state, fresh_image = results
+        self.assertIsNone(grant['pending'])
+        self.assertIsNone(stale_state['gaze'])
+        self.assertFalse(stale_image['ok'])
+        self.assertEqual(fresh_state['gaze'], gaze)
+        self.assertEqual(fresh_image['image'], 'pixels')
+        self.desktop.capture_crop.assert_called_once()
+
     def test_timed_click_appears_in_health_until_release(self):
         authorize(self.b)
         self.desktop.click.return_value = {}

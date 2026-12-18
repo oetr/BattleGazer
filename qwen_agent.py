@@ -450,7 +450,8 @@ PERMISSION_INSTRUCTIONS = (
     'unless the user explicitly asks for broader access. Honor such requests, including unlimited rate or total '
     '(0 independently). Explain the purpose. Only the user can save Custom or Full access until revoked in '
     'Permissions. Saved choices cover the main agent, new tasks and revised scripts; finite budgets are shared. '
-    'request_permissions can return active grants immediately. A pending ID is NOT approval: finish the turn '
+    'request_permissions can activate saved grants immediately. Use newly activated access in your next '
+    'response, not in the same batch as the request. A pending ID is NOT approval: finish the turn '
     'and wait, never poll or repeat. Check status again after a decision, which is not a new instruction. '
     'Manual continuous input also needs native Start. Never replay actions blocked by user activity. '
     'Sandbox jobs need python plus each capability they use. task_start proposes missing task grants. '
@@ -1935,7 +1936,8 @@ def run_turn(messages: list[dict[str, object]],
              take_typed_messages: Callable[[], list[dict[str, str]]] | None = None,
              check_running: Callable[[], None] = lambda: None,
              profile: ToolProfile = ToolProfile.DESKTOP, python_mode: str | None = None,
-             metrics: TurnMetrics | None = None, permissions_paused: bool = False) -> str | None:
+             metrics: TurnMetrics | None = None, permissions_paused: bool = False,
+             on_access_activated: Callable[[], None] | None = None) -> str | None:
     if metrics is None:
         metrics = TurnMetrics()
     model_profile = select_profile(profile, python_mode, paused=permissions_paused)
@@ -1967,6 +1969,7 @@ def run_turn(messages: list[dict[str, object]],
     running: dict[Future, tuple[dict[str, object], dict[str, object], Event]] = {}
     batches: dict[str, ToolBatch] = {}
     desktop_paused = False
+    access_activated = False
     killed = False
 
     # Compaction, cancellation and future turns must only see the retained messages.
@@ -2173,8 +2176,12 @@ def run_turn(messages: list[dict[str, object]],
         return result
 
     def finish_call(call: dict[str, object], arguments: dict[str, object], result: dict[str, object]) -> None:
+        nonlocal access_activated
         name = call.get("function", {}).get("name", "")
         call_id = call.get("id", "")
+        if (name == 'request_permissions' and result.get('ok') and result.get('recipient') == 'agent'
+                and result.get('activated')):
+            access_activated = True
         if result.get("ok") and name in CAPTURE_TOOLS:
             result = register_screenshot(result)
         details = tool_details(name, arguments, result)
@@ -2335,6 +2342,11 @@ def run_turn(messages: list[dict[str, object]],
                 if pending_response is None:
                     if running:
                         continue
+                    # Only a fresh model request can use new authority. Neither
+                    # queued siblings nor reconsidered calls cross this boundary.
+                    if access_activated and on_access_activated:
+                        on_access_activated()
+                        access_activated = False
                     flush_screenshots()
                     collect_input()
                     prepare_prompt()
@@ -2684,6 +2696,11 @@ def main() -> None:
 
     voice = RemoteVoice(args.socket, lambda active: show_status(
         agent="listening" if active else "thinking", action=""))
+
+    def refresh_access_time():
+        nonlocal turn_start
+        turn_start = voice.turn_start = time.monotonic_ns()
+
     speech_cursor = [voice.revision]
     typed_messages: list[dict[str, str]] = []
 
@@ -2812,6 +2829,7 @@ def main() -> None:
                     record_usage,
                 )),
                 desktop=desktop,
+                on_access_activated=refresh_access_time,
                 before_ask=compact_before_ask,
                 on_thinking=lambda message: show_status(agent="thinking", action=message),
                 deepseek_screenshots=deepseek_screenshots,
