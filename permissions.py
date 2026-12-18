@@ -348,7 +348,8 @@ class Permissions:
                 missing.append(t)
                 continue
             if existing:
-                if not existing.enabled or not existing.terms.covers(t) or not existing.automatic:
+                if (not existing.enabled or not existing.terms.covers(t)
+                        or not existing.automatic and t.kind != 'microphone'):
                     missing.append(t)
                 continue
             if owner == AGENT:
@@ -468,6 +469,8 @@ class Permissions:
             self.budgets.clear()
             self.excluded.clear()
             self.version += 1
+            if self.settings is not None:
+                self.settings.remove('permissions/v1')
             self.save_rules()
         for key, req in list(self.pending.items()):
             if owner is None or key == owner:

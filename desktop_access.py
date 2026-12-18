@@ -309,7 +309,16 @@ class DesktopAccess:
             g = self.store.require(owner, 'capture')
             t = g.terms
             if cmd == 'screenshot_window':
-                if not t.window:
+                target = r.get('arguments', {})
+                if t.window and not target:
+                    env['capture_target'] = t.window, t.pid
+                elif isinstance(target, dict) and set(target) == {'window', 'pid'}:
+                    window = number(target['window'], 'window', 1, 0xffffffff)
+                    pid = number(target['pid'], 'pid')
+                    if not (g.automatic or (t.window, t.pid) == (window, pid)):
+                        g.deny('outside capture scope')
+                    env['capture_target'] = window, pid
+                else:
                     g.deny('request a specific window and PID')
             elif t.window or t.monitor is not None and (cmd != 'screenshot_monitor' or r.get('monitor') != t.monitor):
                 g.deny('outside capture scope')

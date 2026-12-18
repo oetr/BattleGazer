@@ -508,6 +508,15 @@ class DesktopControlBridge(QObject):
         self.stop_inputs()
         return released
 
+    def load_permissions(self, settings):
+        # Restore the native pause before preparing any saved device or task access.
+        if settings.value('permissions/paused', '0') != '0':
+            self.pause_permissions(True)
+        try:
+            self.permissions.load_rules(settings)
+        except ValueError as exc:
+            print(f'{exc}; using Ask as needed', file=sys.stderr, flush=True)
+
     def pause_permissions(self, paused):
         """Native only. Invalidate in-flight turns without stopping chat or microphone input."""
         p = self.permissions
@@ -526,6 +535,8 @@ class DesktopControlBridge(QObject):
             self.stop_tools()
             self.controller.desktop.clear_overlays()
             self.controller.desktop.clear_overlays(temporary=True)
+        if p.settings is not None:
+            p.settings.setValue('permissions/paused', '1' if paused else '0')
         p.expire()
         for key, grant in list(p.grants.items()):
             if grant.terms.kind == 'microphone':
@@ -541,6 +552,8 @@ class DesktopControlBridge(QObject):
         if self.tasks:
             for owner in list(self.tasks.tasks):
                 p.changed(owner, None, event)
+        if not paused:
+            p.apply_rules()
 
     def interrupt_drag(self) -> None:
         # Both local processes use the same monotonic clock. Even a model reply
@@ -874,10 +887,10 @@ class DesktopControlBridge(QObject):
                 response = dict(ok=True, **self.access.read(AGENT, args['device'], envelope['submitted']))
             elif command == 'screenshot_window' and job is None:
                 from live_capture import XCapture
-                terms = envelope['grant'].terms
+                window, pid = envelope['capture_target']
                 with closing(XCapture()) as capture:
-                    image = capture.window(terms.window, terms.pid)
-                response = dict(ok=True, window=terms.window, pid=terms.pid,
+                    image = capture.window(window, pid)
+                response = dict(ok=True, window=window, pid=pid,
                                 **self.controller.desktop._encode_pixmap(image, None, 'window'))
             elif command in TASK_TOOLS or command == "take_task_events":
                 if self.tasks is None or request.get("generation") != self.generation or job is not None:
@@ -1795,6 +1808,7 @@ class OverlayApplication:
         self.application.primaryScreenChanged.connect(self.tasks.check_live_layout)
         for screen in qt_screens:
             screen.geometryChanged.connect(self.tasks.check_live_layout)
+        self.control_bridge.load_permissions(self.conversation_settings)
         if profile is not ToolProfile.CHAT:
             layout = [[name, serial, *rect] for _, name, serial, rect, _ in self.monitor_layout]
             self.tasks.open_store(self.conversation_settings, layout)
@@ -1822,7 +1836,7 @@ class OverlayApplication:
             )
         marker_status = "gaze requires permission" if self.gaze_enabled else "gaze marker disabled"
         control_status = (
-            "Desktop control requires session permissions."
+            f"Desktop permissions: {self.control_bridge.permissions.mode}."
             if profile is ToolProfile.DESKTOP else "Screen capture and desktop input commands are disabled."
         )
         print(f"Gaze overlay running on {session}; {marker_status}. {control_status}", flush=True)
@@ -2719,7 +2733,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--profile", choices=[profile.value for profile in ToolProfile],
-                       help="Session permissions start empty. Profile ceiling: desktop (default); companion: chat and annotations, no screen capture "
+                       help="Saved permissions apply within the launch profile: desktop (default); companion: chat and annotations, no screen capture "
                             "or desktop input; chat: conversation and listening only")
     modes.add_argument("--no-tools", dest="profile", action="store_const", const=ToolProfile.CHAT.value,
                        help="disable all model actions except listening (--profile chat)")

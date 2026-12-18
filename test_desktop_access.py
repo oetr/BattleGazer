@@ -305,6 +305,49 @@ class Access(unittest.TestCase):
         self.p.clock.return_value += 1
         self.assertEqual(usage(), (3, 0))
 
+    def test_paused_settings_reload_and_revoke_with_native_qsettings(self):
+        from tempfile import TemporaryDirectory
+        from PySide6.QtCore import QSettings
+        path = self.enterContext(TemporaryDirectory()) + '/permissions.ini'
+        def reopen():
+            settings = QSettings(path, QSettings.Format.IniFormat)
+            bridge = DesktopControlBridge(DesktopController(self.desktop), python_mode='control')
+            bridge.load_permissions(settings)
+            return bridge
+        first = reopen()
+        first.permissions.configure('custom', [Terms('capture', total=3)])
+        first.permissions.charge(first.permissions.require(AGENT, 'capture'))
+        first.pause_permissions(True)
+        first.permissions.settings.sync()
+        paused = reopen()
+        self.assertTrue(paused.permissions.paused)
+        self.assertFalse(paused.permissions.grants)
+        paused.pause_permissions(False)
+        self.assertTrue(paused.permissions.require(AGENT, 'capture').automatic)
+        self.assertEqual(paused.permissions.health(AGENT)['shared_remaining'], {'capture': 2})
+        paused.permissions.invalidate()
+        paused.permissions.settings.sync()
+        fresh = reopen()
+        self.assertFalse(fresh.permissions.paused)
+        self.assertEqual(fresh.permissions.mode, 'ask')
+        self.assertFalse(fresh.permissions.grants)
+
+    def test_saved_capture_accepts_explicit_window_but_manual_target_cannot_change(self):
+        from unittest.mock import patch
+        self.p.configure('custom', [Terms('capture')])
+        target = dict(window=111, pid=222)
+        reply = self.call('request_permissions', arguments=dict(permissions=[dict(kind='capture', **target)]))
+        self.assertIsNone(reply['pending'])
+        self.assertTrue(reply['active'])
+        self.desktop._encode_pixmap.return_value = dict(image='pixels')
+        with patch('live_capture.XCapture') as capture:
+            self.assertTrue(self.call('screenshot_window', arguments=target)['ok'])
+            capture.return_value.window.assert_called_once_with(111, 222)
+            self.p.invalidate()
+            authorize(self.b, [dict(kind='capture', window=111, pid=333)])
+            self.assertFalse(self.call('screenshot_window', arguments=target)['ok'])
+            capture.return_value.window.assert_called_once()
+
     def test_batch_from_before_regrant_cannot_use_replacement(self):
         import time
         authorize(self.b)

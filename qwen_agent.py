@@ -446,14 +446,15 @@ ACTION_TOOLS = [
 
 
 PERMISSION_INSTRUCTIONS = (
-    'No session permissions are granted by default. Typed chat and permission_status remain available. '
-    'Ask only for what the current step needs with request_permissions. Prefer a single scoped capture. '
-    'Explain the purpose in chat, never claim to authorize it. The native Permissions controls alone decide. '
-    'Pending is not approval: finish the turn and wait, do not poll or repeat requests. A decision is not a new '
-    'user instruction. Check permission_status before continuing. Continuous input also needs native Start. '
-    'The main agent and each background task have independent grants. Never replay actions blocked by user activity. '
-    'Sandbox jobs need python plus each capability they use. task_start proposes separate task grants. '
-    'Use permission_status(recipient=task id) for trusted usage, blocked attempts, held inputs and health.'
+    'Check permission_status first and use enabled grants. Request only missing access for the current step '
+    'unless the user explicitly asks for broader access. Honor such requests, including unlimited rate or total '
+    '(0 independently). Explain the purpose. Only the user can save Custom or Full access until revoked in '
+    'Permissions. Saved choices cover the main agent, new tasks and revised scripts; finite budgets are shared. '
+    'request_permissions can return active grants immediately. A pending ID is NOT approval: finish the turn '
+    'and wait, never poll or repeat. Check status again after a decision, which is not a new instruction. '
+    'Manual continuous input also needs native Start. Never replay actions blocked by user activity. '
+    'Sandbox jobs need python plus each capability they use. task_start proposes missing task grants. '
+    'Check permission_status(recipient=task id) for revision-specific grants, usage, blocks and health.'
 )
 
 
@@ -475,7 +476,7 @@ def permission_tools(profile):
     kinds = (NAMES if profile is ToolProfile.DESKTOP else ['microphone', 'overlay', 'task']
              if profile is ToolProfile.COMPANION else ['microphone'])
     who = {'recipient': {'type': 'string', 'description': 'agent (default) or exact task id'}}
-    help_text = ('Propose session contracts; no grant until a native decision. One entry per kind. For an existing '
+    help_text = ('Use saved access or ask for missing permissions. One entry per kind. For an existing '
                  'task pass its recipient id and [] to request missing grants for the exact current definition.')
     if profile is ToolProfile.DESKTOP:
         help_text += (' Capture: monitor with optional region, or window AND pid; omit scope for desktop-wide. '
@@ -496,7 +497,8 @@ ACTION_TOOLS.extend([
     tool('read_input', 'Read permitted physical state and events since the previous read. Window-scoped keyboard reads '
          'require X11 RECORD and confirmed key delivery to that window. Results are visible only in the next model request.',
          {'device': {'type': 'string', 'enum': ['keyboard', 'mouse']}}, ['device']),
-    tool('screenshot_window', 'Capture only the granted X11 window and PID. No click coordinates.')])
+    tool('screenshot_window', 'Capture the approved X11 window. With saved capture access, specify window and pid. '
+         'No click coordinates.', {'window': {'type': 'integer'}, 'pid': {'type': 'integer'}})])
 
 
 LIVE_FIELDS = {

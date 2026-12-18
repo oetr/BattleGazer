@@ -9,6 +9,11 @@ class Settings(dict):
     value = dict.get
     setValue = dict.__setitem__
 
+    def remove(self, group):
+        for key in list(self):
+            if key.startswith(group + '/'):
+                del self[key]
+
 
 class Contracts(unittest.TestCase):
     def setUp(self):
