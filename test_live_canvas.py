@@ -30,6 +30,21 @@ class CanvasTests(unittest.TestCase):
         self.assertEqual(out.pixelColor(5, 1).alpha(), 0)
         self.assertAlmostEqual(out.pixelColor(1, 0).blue(), 128, delta=1)
 
+    def test_diagonal_fit_preserves_source_or_covers_destination(self):
+        def render(fit):
+            view = dict(source='a', fit=fit, rotate=45)
+            return compose((100, 50), {'a': self.frame}, [view], paint_annotation)
+
+        contained = render('contain')
+        # At 45 degrees the rotated bounds form a square centered in the wide destination.
+        self.assertEqual(contained.pixelColor(20, 10).alpha(), 0)
+        self.assertGreater(contained.pixelColor(41, 8).blue(), 220)
+        self.assertEqual(contained.pixelColor(73, 33), QColor('red'))
+        covered = render('cover')
+        for x in (0, 99):
+            for y in (0, 49):
+                self.assertEqual(covered.pixelColor(x, y).alpha(), 255)
+
     def test_gl_failure_falls_back_to_the_same_operations(self):
         from unittest.mock import patch
         gpu = GLCanvas(None)

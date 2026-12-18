@@ -1,7 +1,7 @@
 """Ordered operations on a live task's own surface, shared by raster and GL painters."""
 
 from PySide6.QtCore import QRect, QRectF, QSize, Qt
-from PySide6.QtGui import QGuiApplication, QImage, QOffscreenSurface, QOpenGLContext, QPainter
+from PySide6.QtGui import QGuiApplication, QImage, QOffscreenSurface, QOpenGLContext, QPainter, QTransform
 
 from live_spec import check_size
 
@@ -13,11 +13,18 @@ def _draw(painter, canvas, image, view):
     dest = QRectF(*view['rect']) if 'rect' in view else QRectF(canvas)
     w, h = dest.width(), dest.height()
     angle = view.get('rotate', 0)
-    if angle % 180 == 90:
-        w, h = h, w
     fit = view.get('fit', 'contain')
-    if fit != 'stretch':
-        scale = (min if fit == 'contain' else max)(w/crop.width(), h/crop.height())
+    if fit == 'stretch':
+        if angle % 180 == 90:
+            w, h = h, w
+    else:
+        if fit == 'contain':
+            bounds = QTransform().rotate(angle).mapRect(QRectF(crop))
+            scale = min(w / bounds.width(), h / bounds.height())
+        else:
+            # Cover all four destination corners in the source's coordinate system.
+            bounds = QTransform().rotate(-angle).mapRect(dest)
+            scale = max(bounds.width() / crop.width(), bounds.height() / crop.height())
         w, h = crop.width() * scale, crop.height() * scale
     painter.save()
     try:
