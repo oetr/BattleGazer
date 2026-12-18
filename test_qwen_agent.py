@@ -108,14 +108,23 @@ class QwenAgentTests(unittest.TestCase):
             change = profile.actions['task_update']['parameters']['properties']['change']['properties']
             self.assertIn('configure', change['action']['enum'])
             self.assertEqual('code' in change, mode is not None)
+            self.assertIn('monitors', start)
+            self.assertEqual(start['monitors'], change['monitors'])
             commands = [dict(name='task_list', arguments={'windows': True}),
                         dict(name='task_start', arguments={'spec': spec})]
             self.assertIsNone(qwen_agent.batch_error(commands, profile.actions))
+            multi = dict(kind='live', monitors=[0, 2], sources=spec['sources'], views=[dict(source='main', monitor=2)])
+            self.assertIsNone(qwen_agent.batch_error([
+                dict(name='task_start', arguments=dict(spec=multi)),
+                dict(name='task_update', arguments=dict(id='task', revision=1,
+                                                        change=dict(action='configure', monitors='all')))
+            ], profile.actions))
             commands[-1]['arguments']['spec'] = dict(spec, code='def on_frame(ctx): pass')
             self.assertEqual(qwen_agent.batch_error(commands, profile.actions) is None, mode is not None)
         companion = qwen_agent.select_profile(qwen_agent.ToolProfile.COMPANION, 'observe')
         tools = {t['function']['name']: t['function']['parameters']['properties'] for t in companion.tools}
         self.assertNotIn('windows', tools['task_list'])
+        self.assertNotIn('monitors', tools['task_start']['spec']['properties'])
         self.assertNotIn('live', tools['task_start']['spec']['properties']['kind']['enum'])
 
     def test_idle_task_event_wakes_one_normal_turn_without_faking_typed_input(self):
