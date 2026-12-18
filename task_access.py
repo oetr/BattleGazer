@@ -144,7 +144,8 @@ class TaskAccess:
             usage['blocked'] = usage.get('blocked', 0) + 1
             usage['last_block'] = reason[:128] if reason in (
                 'stale frame', 'cancelled', 'user priority', 'outside approved focus', 'key outside allowlist',
-                'operation not approved', 'rate limit', 'total limit', 'hold limit') else 'input unavailable'
+                'operation not approved', 'rate limit', 'total limit', 'hold limit', 'permission paused',
+                'stale operation', 'combination not approved', 'input owned by another recipient') else 'input unavailable'
             return False
 
         for op, value in stream.intents:
@@ -152,7 +153,9 @@ class TaskAccess:
                 previous = stream.requested[op]
                 added = [v for v in dict.fromkeys(value) if v not in previous]
                 removed = [v for v in previous if v not in value]
-                stream.requested[op] = value
+                kind = 'keyboard_write' if op == 'set_keys' else 'mouse_write'
+                if stream.submitted >= self.permissions.cutoff.get((task.id, kind), 0):
+                    stream.requested[op] = value
                 if op == 'set_keys':
                     if removed:
                         send('keys', 0, keys=removed, action='release')
@@ -181,8 +184,12 @@ class TaskAccess:
         if task.detector and kind == 'keyboard_write':
             task.approved_at = None
             return
-        if event == 'Consumed' and kind in WRITES:
-            return  # The bridge has released this device; other grants are still usable.
+        if kind in WRITES and task.kind == 'live':
+            # Writes are checked on dispatch. No observation was withdrawn from the worker.
+            stream = self.live.streams.get(owner)
+            if stream:
+                stream.requested['set_keys' if kind == 'keyboard_write' else 'set_buttons'] = []
+            return
         self.release_task(task)
         if event != 'Consumed':
             self.events.cancel(owner)

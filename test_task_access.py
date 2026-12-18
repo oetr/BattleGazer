@@ -42,14 +42,14 @@ class TaskContracts(unittest.TestCase):
         self.addCleanup(self.tasks.close)
         self.p = self.tasks.permissions
 
-    def stream(self, simulate):
+    def stream(self, simulate, *extra):
         self.enterContext(patch('live_tasks.LiveWorker'))
         b = self.desktop.control_bridge
         b.access.monitor.open = b.access.monitor.sync = Mock()
         self.desktop.press_keys.return_value = {}
         spec = dict(kind='live', sources=[], monitor=0, code='def on_frame(ctx): pass', simulate=simulate,
                     inputs=[dict(kind='keyboard_write', operations=['hold'], keys=['left'], hold_ms=900,
-                                 rate=4, total=100)])
+                                 rate=4, total=100), *extra])
         owner = self.tasks.execute('task_start', dict(spec=spec))['id']
         req = self.p.pending[owner]
         self.p.decide(req, req.terms)
@@ -77,6 +77,27 @@ class TaskContracts(unittest.TestCase):
         self.assertEqual(s.task.usage, {'simulated': 1})
         self.assertNotIn((s.task.id, 'keyboard_write'), self.p.grants)
         self.desktop.press_keys.assert_not_called()
+
+    def test_write_pause_is_device_local_and_restart_requires_a_fresh_intent(self):
+        s = self.stream(False, dict(kind='mouse_write', operations=['click'], total=3))
+        self.tasks.deliver(s)
+        mouse = self.p.grants[s.task.id, 'mouse_write']
+        self.p.manage(mouse, enabled=True)
+        self.p.manage(mouse, enabled=False)
+        self.assertIs(self.tasks.live.streams[s.task.id], s)
+        self.desktop.key_hold.stop.assert_not_called()
+        keyboard = self.p.grants[s.task.id, 'keyboard_write']
+        self.p.manage(keyboard, enabled=False)
+        self.desktop.key_hold.stop.assert_called_once()
+        s.submitted = time.monotonic_ns()
+        self.tasks.deliver(s)
+        self.assertEqual(keyboard.blocked['permission paused'], 1)
+        self.p.manage(keyboard, enabled=True)
+        self.tasks.deliver(s)
+        self.assertEqual(keyboard.count, 1)
+        s.submitted = time.monotonic_ns()
+        self.tasks.deliver(s)
+        self.assertEqual(keyboard.count, 2)
 
     def test_last_callback_delivers_without_buying_another_frame(self):
         d = self.desktop

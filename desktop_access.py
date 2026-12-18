@@ -236,6 +236,8 @@ class DesktopAccess:
             held = self.holders.get('mouse')
             if held and held.request.owner != owner:
                 raise PermissionError('Button belongs to another recipient')
+            if held:
+                self.live(held, turn_start)
         if cmd in CAPTURE_TOOLS or cmd == 'screenshot_window':
             g = self.store.require(owner, 'capture')
             t = g.terms

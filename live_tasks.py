@@ -13,6 +13,7 @@ from live_canvas import GLCanvas, compose
 from live_capture import XCapture
 from live_spec import check_size, MAX_PIXELS
 from live_worker import LiveWorker
+from permissions import WRITES
 
 
 MAX_SOURCE_PIXELS = 2 * MAX_PIXELS
@@ -402,8 +403,10 @@ class LiveEngine(QObject):
                     stream.observed_at = time.monotonic_ns()
                     if submit:
                         stream.inputs = self.manager.observations(stream.task)
-                    stream.expires = min((g.since + g.terms.seconds for (owner, _), g in self.manager.permissions.grants.items()
-                                          if owner == stream.task.id and g.terms.seconds and g.enabled), default=math.inf)
+                    stream.expires = min((g.since + g.terms.seconds
+                                          for (owner, kind), g in self.manager.permissions.grants.items()
+                                          if owner == stream.task.id and kind not in WRITES and g.terms.seconds
+                                          and g.enabled), default=math.inf)
                     active.append((stream, elapsed))
                 else:
                     stream.skipped += 1

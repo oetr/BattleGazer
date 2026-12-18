@@ -319,6 +319,9 @@ class Permissions:
     def require(self, owner, kind):
         grant = self.get(owner, kind)
         if not grant:
+            inactive = self.grants.get((owner, kind))
+            if inactive and not inactive.enabled:
+                inactive.deny('permission paused')
             raise PermissionError(f'{kind} permission required or paused for {owner}')
         return grant
 
