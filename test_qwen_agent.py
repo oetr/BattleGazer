@@ -397,6 +397,37 @@ class QwenAgentTests(unittest.TestCase):
                 self.assertIn('echoed-secret-key', prompts[1])
                 self.assertIn('kept', tool['content'])
 
+    def test_compaction_preserves_unread_observation_across_later_tool_batches(self):
+        history = self._large_history()
+        prompts, summaries = [], []
+        def batch(identifier, name, **args):
+            request = dict(mode='sequential', calls=[dict(name=name, arguments=args)])
+            return dict(id=identifier, function=dict(name='run_tools', arguments=json.dumps(request)))
+        replies = iter([dict(tool_calls=[batch('read', 'read_input', device='keyboard'),
+                                        batch('state1', 'desktop_state'), batch('state2', 'desktop_state')]),
+                        dict(content='Done'), dict(content='Next')])
+        def ask(messages, tools):
+            prompts.append(json.dumps(messages))
+            return next(replies)
+        def desktop(name, args):
+            return dict(ok=True, pressed=['private-key']) if name == 'read_input' else dict(ok=True)
+        def summarize(messages, tools):
+            summaries.append(json.dumps(messages))
+            return dict(content=json.dumps(dict(durable_additions=[], durable_updates=[],
+                                                durable_removals=[], working_summary='Shorter history')))
+        def compact(messages):
+            if len(prompts) == 1:
+                self.assertTrue(compact_history(messages, summarize, self._context_size, compact_when=1000))
+        run_turn(history, ask, desktop, before_ask=compact)
+        history.append(dict(role='user', content='Continue'))
+        run_turn(history, ask, desktop)
+        self.assertEqual(len(summaries), 1)
+        self.assertIn('Shorter history', prompts[1])
+        self.assertEqual(prompts[1].count('private-key'), 1)
+        self.assertNotIn('private-key', json.dumps([summaries, history, prompts[2]]))
+        self.assertEqual([m['tool_call_id'] for m in json.loads(prompts[1]) if m['role'] == 'tool'],
+                         ['read', 'state1', 'state2'])
+
     def test_screenshot_clicks_use_recent_capture_metadata_and_validate_coordinates(self) -> None:
         capture_store = qwen_agent._screenshot_captures
         requests = []

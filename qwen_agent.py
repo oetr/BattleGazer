@@ -1939,6 +1939,20 @@ def run_turn(messages: list[dict[str, object]],
     # Compaction, cancellation and future turns must only see the retained messages.
     observations: list[tuple[dict, str]] = []
 
+    def prepare_prompt():
+        if before_ask is not None:
+            if observations:
+                # Keep the first unread tool result, its paired assistant call and
+                # everything after them intact until inference sees the observation.
+                first, _ = observations[0]
+                start = next(i for i, message in enumerate(messages) if message is first) - 1
+                prefix = messages[:start]
+                before_ask(prefix)
+                messages[:start] = prefix
+            else:
+                before_ask(messages)
+        collect_input()
+
     def next_prompt():
         if not observations:
             return messages
@@ -2065,9 +2079,7 @@ def run_turn(messages: list[dict[str, object]],
     def reconsider(candidate: dict[str, object], unexecuted: list[dict[str, object]]) -> dict[str, object]:
         nonlocal last_reconsideration, last_reconsideration_calls
         flush_screenshots()
-        if before_ask is not None:
-            before_ask(messages)
-        collect_input()
+        prepare_prompt()
         candidate_copy = dict(candidate)
         candidate_copy["tool_calls"] = unexecuted
         print("[reconsider] PAUSING before executing pending work", flush=True)
@@ -2301,9 +2313,7 @@ def run_turn(messages: list[dict[str, object]],
                         continue
                     flush_screenshots()
                     collect_input()
-                    if before_ask is not None:
-                        before_ask(messages)
-                    collect_input()
+                    prepare_prompt()
                     debug_voice(f"sending LLM request with {len(messages)} conversation messages")
                     check_running()
                     pending_response = metrics.request(ask, next_prompt(), model_profile.tools)
