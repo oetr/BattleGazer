@@ -1,0 +1,86 @@
+import os
+os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+from threading import Event
+import unittest
+from unittest.mock import Mock
+
+from PySide6.QtWidgets import QApplication
+from desktop_control import ToolProfile
+from gaze_overlay import DesktopController, DesktopControlBridge
+from permissions import AGENT, Terms
+
+
+def authorize(bridge, specs=None):
+    p = bridge.permissions
+    bridge.access.monitor.open = Mock()
+    bridge.access.monitor.sync = Mock()
+    if specs is None:
+        specs = [dict(kind='overlay')]
+        if bridge.profile is ToolProfile.DESKTOP:
+            many = dict(total=1000000, rate=360)
+            specs += [dict(kind='mouse_write', operations=['move', 'hold', 'scroll', 'click'], hold_ms=1000, **many),
+                      dict(kind='keyboard_write', operations=['tap', 'hold', 'type', 'chord'], keys=['*'], hold_ms=1000, **many),
+                      dict(kind='mouse_read', operations=['position']), dict(kind='capture', **many)]
+            if bridge.python_mode:
+                specs.append(dict(kind='python', **many))
+    terms = [Terms.parse(t) for t in specs]
+    p.decide(p.propose(terms), terms)
+    for g in list(p.grants.values()):
+        if not g.enabled:
+            p.manage(g, enabled=True)
+
+
+class Access(unittest.TestCase):
+    def setUp(self):
+        self.app = QApplication.instance() or QApplication([])
+        self.desktop = Mock()
+        self.desktop.desktop_state.return_value = dict(gaze='secret', mouse='secret', monitors=[])
+        self.desktop.press_keys.return_value = {}
+        self.b = DesktopControlBridge(DesktopController(self.desktop), python_mode='control')
+        self.p = self.b.permissions
+
+    def call(self, cmd, **fields):
+        env = dict(done=Event(), expired=Event(), cancelled=self.b.cancelled, generation=self.b.generation,
+                   request=dict(command=cmd, generation=self.b.generation, **fields))
+        self.b.execute(env)
+        return env['response']
+
+    def test_denies_by_default_including_direct_socket_and_forged_authority(self):
+        for cmd in ('keys', 'click', 'type', 'screenshot_monitor', 'draw_overlay', 'run_python'):
+            self.assertFalse(self.call(cmd, owner='other', approved=True)['ok'])
+        self.assertEqual(self.call('state'), dict(ok=True, gaze=None, mouse=None, monitors=[]))
+        self.desktop.press_keys.assert_not_called()
+        self.b.set_enabled(False)
+        self.assertEqual(self.call('permission_status')['grants'], [])
+        self.assertTrue(self.b.stopped)
+
+    def test_only_requested_key_and_no_charge_for_failed_send(self):
+        authorize(self.b, [dict(kind='keyboard_write', keys=['x'], operations=['tap'])])
+        self.assertFalse(self.call('keys', keys=['y'])['ok'])
+        self.desktop.press_keys.side_effect = ValueError('protected')
+        self.assertFalse(self.call('keys', keys=['x'])['ok'])
+        self.desktop.press_keys.side_effect = None
+        self.assertTrue(self.call('keys', keys=['x'])['ok'])
+        self.assertFalse(self.call('keys', keys=['x'])['ok'])
+        self.assertEqual(self.p.history[-1]['usage']['total'], 1)
+
+    def test_crop_and_revocation_during_capture(self):
+        authorize(self.b, [dict(kind='capture', monitor=0, region=[3, 4, 5, 6])])
+        self.assertFalse(self.call('screenshot_monitor', monitor=0)['ok'])
+        self.desktop.capture_monitor.assert_not_called()
+        def capture(*args, **kwargs):
+            self.p.invalidate()
+            return dict(image='secret')
+        self.desktop.capture_monitor.side_effect = capture
+        result = self.call('screenshot_monitor', monitor=0, x=3, y=4, width=5, height=6)
+        self.assertFalse(result['ok'])
+        self.assertNotIn('image', result)
+
+    def test_takeover_drops_holds_without_stopping_other_device(self):
+        authorize(self.b)
+        self.assertTrue(self.call('keys', keys=['x'], duration=1)['ok'])
+        self.b.access.monitor.record('keyboard', 'z', True)
+        self.desktop.key_hold.stop.assert_called_once()
+        self.desktop.mouse_hold.stop.assert_not_called()
+        self.assertFalse(self.call('keys', keys=['x'])['ok'])
+        self.assertTrue(self.p.get(AGENT, 'mouse_write'))

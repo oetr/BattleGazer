@@ -1,0 +1,282 @@
+"""One trusted policy boundary for native commands and isolated worker intents."""
+
+import time
+
+from desktop_control import CAPTURE_TOOLS, PERMISSION_TOOLS, key_identity
+from input_monitor import InputMonitor
+from permissions import AGENT, INPUT, WRITES, Permissions, Terms, number
+
+
+KEYBOARD = {'keys', 'type'}
+MOUSE = {'move', 'move_delta', 'move_mouse_relative', 'mouse_down', 'mouse_up', 'click', 'scroll'}
+
+
+class DesktopAccess:
+    def __init__(self, bridge):
+        self.bridge = bridge
+        self.store = p = Permissions(bridge.profile, bridge.python_mode)
+        self.monitor = InputMonitor(self.takeover, self.lost)
+        self.holders = {}
+        self.keys = {}
+        self.scroll = None
+        self.updated = lambda owner, kind, event: None
+        p.prepare = self.prepare
+        p.changed = self.changed
+
+    @property
+    def desktop(self):
+        return self.bridge.controller.desktop
+
+    def prepare(self, t):
+        if t.kind in INPUT:
+            self.monitor.open()
+        if t.kind == 'gaze' and not getattr(self.desktop, 'gaze_enabled', False):
+            raise ValueError('Gaze tracking is not configured')
+
+    def lost(self):
+        for owner, kind in list(self.store.grants):
+            if kind in INPUT:
+                self.store.revoke(owner, kind, 'Monitoring lost')
+
+    def release(self, device):
+        b = self.bridge
+        self.holders.pop(device, None)
+        if device == 'keyboard':
+            b.finish_typing(dict(ok=False, cancelled=True))
+            self.desktop.key_hold.stop()
+            self.keys.clear()
+        else:
+            self.scroll = None
+            b.finish_motion(dict(ok=False, cancelled=True))
+            b.buttons.stop()
+            self.desktop.mouse_hold.stop()
+            self.desktop.timed_scroller.stop()
+
+    def takeover(self, device):
+        g = self.holders.get(device)
+        if g and not g.terms.simultaneous:
+            self.release(device)
+            g.blocked['physical takeover'] += 1
+
+    def changed(self, owner, kind, event):
+        b, p = self.bridge, self.store
+        if kind in WRITES:
+            device = kind.split('_')[0]
+            held = self.holders.get(device)
+            if held and held.request.owner == owner:
+                self.release(device)
+        if owner == AGENT and kind:
+            if b.active_job and event != 'Consumed':
+                b.finish_job(b.active_job, dict(ok=False, cancelled=True))
+            if kind == 'overlay':
+                self.desktop.clear_overlays()
+                self.desktop.clear_overlays(temporary=True)
+        if any(k in INPUT for _, k in p.grants):
+            self.monitor.subscribe(p.grants.values())
+        elif not p.pending:
+            self.monitor.close()
+        self.updated(owner, kind, event)
+
+    def command(self, name, args):
+        if not isinstance(args, dict):
+            raise ValueError('Expected structured arguments')
+        p = self.store
+        owner = args.get('recipient', AGENT)
+        if not isinstance(owner, str):
+            raise ValueError('Expected recipient id')
+        if name == 'permission_status':
+            state = p.health(owner)
+            state['held'] = self.held(owner)
+            if owner != AGENT and self.bridge.tasks:
+                state['task'] = self.bridge.tasks.health(owner)
+            return state
+        if name == 'request_permissions':
+            if set(args) - {'recipient', 'permissions'} or not isinstance(args.get('permissions'), list):
+                raise ValueError('Specify permissions and optionally recipient')
+            terms = [Terms.parse(t) for t in args['permissions']]
+            if owner == AGENT:
+                req = p.propose(terms)
+            else:
+                req = self.bridge.tasks.request_access(owner, terms)
+            return dict(pending=req.id, recipient=owner, contracts=[t.describe() for t in req.terms])
+        if name == 'restrict_permission':
+            if set(args) - {'recipient', 'id', 'rate', 'total', 'priority'}:
+                raise ValueError('May only lower limits or restore user priority')
+            g = next((g for (who, _), g in p.grants.items() if who == owner and g.id == args.get('id')), None)
+            if not g:
+                raise ValueError('Unknown grant')
+            p.manage(g, rate=args.get('rate'), total=args.get('total'), priority=args.get('priority') is True)
+            return p.health(owner)
+        if name == 'read_input' and set(args) == {'device'} and args['device'] in ('keyboard', 'mouse'):
+            return self.read(AGENT, args['device'])
+        raise ValueError('Invalid permission operation')
+
+    def read(self, owner, device):
+        g = self.store.require(owner, device + '_read')
+        state = self.monitor.read(g)
+        self.store.charge(g)
+        return state
+
+    def held(self, owner):
+        self.keys = {k: end for k, end in self.keys.items() if end > time.monotonic()}
+        return {device: list(self.keys if device == 'keyboard' else self.bridge.buttons.held)
+                for device, g in self.holders.items() if g.request.owner == owner}
+
+    def position(self):
+        g = self.store.get(AGENT, 'mouse_read')
+        return g and 'position' in g.terms.operations and self.monitor.focused(g.terms, True)
+
+    def filter(self, result):
+        if not self.store.get(AGENT, 'gaze') and 'gaze' in result:
+            result['gaze'] = None
+        if ('mouse' in result or 'pointer' in result) and not self.position():
+            for name in ('mouse', 'pointer'):
+                if name in result:
+                    result[name] = None
+            if 'button' in result:
+                result.pop('monitor', None)
+        return result
+
+    def live(self, g, submitted):
+        key = g.request.owner, g.terms.kind
+        if self.store.get(*key) is not g or submitted < self.store.cutoff[key]:
+            g.deny('stale operation')
+
+    def priority(self, g, submitted):
+        device = g.terms.kind.split('_')[0]
+        self.monitor.sync()
+        self.live(g, submitted)
+        if not g.terms.simultaneous and self.monitor.yielding(device, submitted / 1e9):
+            g.deny('user priority')
+        if not self.monitor.focused(g.terms, device == 'mouse'):
+            g.deny('outside approved focus')
+
+    def input(self, env, owner, cmd, r, submitted):
+        device = 'keyboard' if cmd in KEYBOARD else 'mouse'
+        g = self.store.require(owner, device + '_write')
+        t = g.terms
+        self.priority(g, submitted)
+        held = self.holders.get(device)
+        active = self.held(owner)
+        if held and held is not g:
+            if (self.keys or self.bridge.typing) if device == 'keyboard' else (
+                    self.bridge.buttons.held or self.bridge.motion or self.desktop.mouse_hold.timer.isActive()
+                    or self.desktop.timed_scroller.timer.isActive()):
+                g.deny('input owned by another recipient')
+        duration = r.get('duration', 0)
+        amount = 1
+        if cmd == 'keys':
+            keys = r.get('keys')
+            if not isinstance(keys, list) or not keys or not all(isinstance(k, str) for k in keys):
+                raise ValueError('Specify keys')
+            names = set(map(key_identity, keys))
+            if None in names or t.keys != ('*',) and not names <= set(map(key_identity, t.keys)):
+                g.deny('key outside allowlist')
+            if r.get('action') == 'release':
+                env['release_keys'] = names
+                return
+            if len(names | set(self.keys)) > 1 and 'chord' not in t.operations:
+                g.deny('combination not approved')
+            if names.intersection(active.get(device, [])):
+                g.deny('key already held')
+            amount = len(names)
+            op = 'hold' if duration else 'tap'
+            if duration:
+                env['held_keys'] = names
+        elif cmd == 'type':
+            op = 'type'
+            amount = 0  # Each scheduled chunk is checked and counted separately.
+        elif cmd == 'click':
+            op, amount = ('hold' if duration else 'click'), number(r.get('count', 1), 'count', 1, 3)
+        elif cmd == 'mouse_down':
+            op = 'hold'
+        elif cmd == 'scroll':
+            op = 'scroll'
+        else:
+            op = 'move'
+            if t.window:
+                g.deny('pointer movement requires desktop scope')
+        if op not in t.operations:
+            g.deny('operation not approved')
+        if op == 'hold' and duration * 1000 > t.hold_ms:
+            g.deny('hold limit')
+        self.store.check(g, amount)
+        self.holders[device] = g
+        env.update(grant=g, amount=amount)
+        if cmd == 'scroll':
+            self.scroll = (g, submitted)
+
+    def before(self, env):
+        r = env['request']
+        cmd = r.get('command')
+        owner = env.get('owner', AGENT)  # Only native envelopes carry recipient identity.
+        submitted = env.setdefault('posted', time.monotonic_ns())
+        if cmd in KEYBOARD | MOUSE - {'mouse_up'}:
+            self.input(env, owner, cmd, r, submitted)
+            return False
+        if cmd == 'mouse_up':
+            held = self.holders.get('mouse')
+            if held and held.request.owner != owner:
+                raise PermissionError('Button belongs to another recipient')
+        if cmd in CAPTURE_TOOLS or cmd == 'screenshot_window':
+            g = self.store.require(owner, 'capture')
+            t = g.terms
+            if cmd == 'screenshot_window':
+                if not t.window:
+                    g.deny('request a specific window and PID')
+            elif t.window or t.monitor is not None and (cmd != 'screenshot_monitor' or r.get('monitor') != t.monitor):
+                g.deny('outside capture scope')
+            if t.region and tuple(r.get(k) for k in ('x', 'y', 'width', 'height')) != t.region:
+                g.deny('outside approved crop')
+            if cmd == 'screenshot_pointer' and not self.position():
+                g.deny('pointer position required')
+            if cmd == 'screenshot_gaze':
+                self.store.require(owner, 'gaze')
+            def recheck():
+                self.live(g, submitted)
+                if cmd == 'screenshot_pointer' and not self.position() or cmd == 'screenshot_gaze' and not self.store.get(owner, 'gaze'):
+                    raise PermissionError('Position permission expired')
+            r['_check_access'] = recheck
+        elif cmd == 'draw_overlay':
+            g = self.store.require(owner, 'overlay')
+            if g.terms.monitor is not None and r.get('monitor') != g.terms.monitor:
+                g.deny('outside approved monitor')
+        elif cmd == 'run_python':
+            g = self.store.require(owner, 'python')
+        elif cmd == 'task_list' and (r.get('arguments') or {}).get('windows'):
+            g = self.store.require(owner, 'windows')
+        else:
+            return False
+        self.live(g, submitted)
+        self.store.charge(g)
+        env['grant'] = g
+        return False
+
+    def after(self, env, response):
+        g = env.get('grant')
+        if response.get('ok'):
+            for k in env.get('release_keys', ()):
+                self.keys.pop(k, None)
+            if g:
+                self.live(g, env['posted'])
+                if 'amount' in env:
+                    self.store.sent(g, env['amount'])
+                    for k in env.get('held_keys', ()):
+                        self.keys[k] = time.monotonic() + env['request']['duration']
+                if env['request']['command'] == 'mouse_down':
+                    self.bridge.buttons.timers[env['request']['button']].start(g.terms.hold_ms)
+        if g and not (g.terms.kind in WRITES and (self.keys or self.bridge.buttons.held
+                     or env['request'].get('duration'))) and not env.get('job'):
+            self.store.finish(g)
+        return self.filter(response)
+
+    def tick(self):
+        self.store.expire()
+        self.held(AGENT)
+        for device, g in list(self.holders.items()):
+            if g.terms.window and not self.monitor.focused(g.terms, device == 'mouse'):
+                self.release(device)
+            elif device == 'keyboard' and not self.keys and not self.bridge.typing or (
+                    device == 'mouse' and not self.bridge.motion and not self.bridge.buttons.held and
+                    not self.desktop.mouse_hold.timer.isActive() and not self.desktop.timed_scroller.timer.isActive()):
+                self.store.finish(g)

@@ -16,7 +16,7 @@ NAMES = dict(keyboard_read='Read keyboard', keyboard_write='Press keys',
              overlay='Draw overlays', windows='List window titles and IDs',
              python='Execute sandboxed Python', task='Run background task',
              microphone='Send microphone audio for transcription', gaze='Use cameras and share gaze position')
-OPERATIONS = dict(keyboard_write={'tap', 'hold', 'type'}, mouse_write={'move', 'click', 'hold', 'scroll'},
+OPERATIONS = dict(keyboard_write={'tap', 'hold', 'type', 'chord'}, mouse_write={'move', 'click', 'hold', 'scroll'},
                   mouse_read={'position', 'motion', 'buttons', 'scroll'})
 
 
@@ -172,10 +172,12 @@ class Permissions:
         self.changed = lambda owner, kind, event: None
         self.current = lambda request: request.owner == AGENT
         self.prepare = lambda terms: None
-        self.usage = {}
+        self.cutoff = {}
 
     def _record(self, request, event, grant=None):
         self.version += 1
+        if grant:
+            self.cutoff[request.owner, grant.terms.kind] = time.monotonic_ns()
         self.history.append(dict(at=time.strftime('%H:%M:%S'), event=event, owner=request.owner,
                                  label=request.label, request=request.id,
                                  contracts=[grant.terms.describe()] if grant else [t.describe() for t in request.terms],
@@ -280,7 +282,7 @@ class Permissions:
             raise PermissionError(f'{kind} permission required or paused for {owner}')
         return grant
 
-    def charge(self, g, amount=1):
+    def check(self, g, amount=1):
         t, now = g.terms, self.clock()
         if self.require(g.request.owner, t.kind) is not g:
             raise PermissionError('Stale grant')
@@ -288,9 +290,15 @@ class Permissions:
             g.deny('total limit')
         if t.rate and g.rate(now) + amount > t.rate:
             g.deny('rate limit')
+
+    def charge(self, g, amount=1):
+        self.check(g, amount)
+        self.sent(g, amount)
+
+    def sent(self, g, amount=1):
         g.count += amount
-        if t.rate:
-            g.recent.extend([now] * amount)
+        if g.terms.rate:
+            g.recent.extend([self.clock()] * amount)
 
     def finish(self, g):
         if g and g.terms.total and g.count >= g.terms.total:

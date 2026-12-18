@@ -28,6 +28,8 @@ class PythonDesktopTests(unittest.TestCase):
         self.desktop = Mock()
         self.desktop.desktop_state.return_value = {"gaze": None}
         self.bridge = DesktopControlBridge(DesktopController(self.desktop), python_mode="observe")
+        from test_desktop_access import authorize
+        authorize(self.bridge)
         self.addCleanup(self.bridge.stop_tools)
 
     def request(self, command, **params):

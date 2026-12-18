@@ -22,6 +22,7 @@ _CONVERSATION_COMMANDS = frozenset({
     "microphone_state", "speech_events", "acknowledge_speech",
 })
 TASK_TOOLS = frozenset({"task_start", "task_list", "task_update"})
+PERMISSION_TOOLS = frozenset({'request_permissions', 'permission_status', 'restrict_permission', 'read_input'})
 _COMPANION_GUI_ACTIONS = TASK_TOOLS | {"mute_microphone", "draw_overlay", "clear_overlays"}
 _COMPANION_ACTIONS = _COMPANION_GUI_ACTIONS | {"thinking_about", "set_status"}
 
@@ -197,7 +198,7 @@ def dispatch_action(name: str, arguments: dict, send: Callable[[dict], dict], ca
 
 def action_request(name: str, arguments: dict) -> dict | None:
     """Select command fields and defaults before resolving any screenshot coordinates."""
-    if name in TASK_TOOLS:
+    if name in TASK_TOOLS | PERMISSION_TOOLS or name == 'screenshot_window':
         return {"command": name, "arguments": arguments}
     if name in SCREEN_TOOLS:
         return {"command": name, "arguments": {k: v for k, v in arguments.items() if k != "_mouse_turn"}}
@@ -252,12 +253,12 @@ class ToolProfile(str, Enum):
     CHAT = "chat"
 
     def allows_action(self, name: str) -> bool:
-        return (self is ToolProfile.DESKTOP or name == "listen"
+        return (self is ToolProfile.DESKTOP or name == "listen" or name in PERMISSION_TOOLS - {'read_input'}
                 or self is ToolProfile.COMPANION and name in _COMPANION_ACTIONS)
 
     def allows_command(self, name: str) -> bool:
         # Chat transport and agent status are needed even when the model has no action tools.
-        return (self is ToolProfile.DESKTOP or name in _CONVERSATION_COMMANDS
+        return (self is ToolProfile.DESKTOP or name in _CONVERSATION_COMMANDS or name in PERMISSION_TOOLS - {'read_input'}
                 or self is ToolProfile.COMPANION and name in _COMPANION_GUI_ACTIONS | {"take_task_events"})
 
 

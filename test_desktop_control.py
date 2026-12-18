@@ -130,6 +130,8 @@ class RelativeMotionTests(unittest.TestCase):
         desktop.timed_scroller, desktop.key_hold, desktop.mouse_hold = Mock(), Mock(), Mock()
         self.output = desktop.mouse_output
         self.bridge = DesktopControlBridge(DesktopController(desktop))
+        from test_desktop_access import authorize
+        authorize(self.bridge)
         self.cursor = self.enterContext(patch("gaze_overlay.QCursor.pos", return_value=QPoint(1, 1)))
         self.focus = self.enterContext(patch("gaze_overlay.active_x11_window_id", return_value=0x200))
         self.display = self.enterContext(patch("Xlib.display.Display")).return_value
@@ -306,6 +308,9 @@ class DesktopControlTests(unittest.TestCase):
         desktop.take_typed_messages.return_value = [{"text": "hello"}]
         for profile in (ToolProfile.COMPANION, ToolProfile.CHAT):
             bridge = DesktopControlBridge(DesktopController(desktop), profile)
+            if profile is ToolProfile.COMPANION:
+                from test_desktop_access import authorize
+                authorize(bridge)
 
             def request(command, **fields):
                 envelope = {"request": {"command": command, **fields}, "done": Event(),
@@ -397,6 +402,9 @@ class DesktopControlTests(unittest.TestCase):
             mouse_hold=types.SimpleNamespace(stop=lambda: stopped.append("mouse")),
         )
         bridge = DesktopControlBridge(DesktopController(desktop))
+
+        from test_desktop_access import authorize
+        authorize(bridge)
 
         def wait(future):
             deadline = time.monotonic() + 3

@@ -37,6 +37,7 @@ from desktop_control import (CANVAS_Z, CAPTURE_TOOLS, JOB_TOOLS, LAYER_PRESETS, 
 from mouse_buttons import MouseHolds, button_number, check_released
 from python_sandbox import DEFAULT_SECONDS, MAX_PYTHON_KEYS, SandboxJob
 from screen_tools import ScreenJob
+from desktop_access import DesktopAccess, PERMISSION_TOOLS
 from task_layers import LayerTasks, load_picture, paint_layers
 from smooth_scroll import MouseOutput
 
@@ -485,6 +486,10 @@ class DesktopControlBridge(QObject):
         self.mouse_cutoff = 0
         self.motion_cutoff = 0
         self.request.connect(self.execute, Qt.ConnectionType.QueuedConnection)
+        self.access = DesktopAccess(self)
+        self.permissions = self.access.store
+        self.expiry_timer = QTimer(self)
+        self.expiry_timer.timeout.connect(self.access.tick)
 
     def stop_tools(self) -> bool:
         self.cancelled.set()
@@ -507,6 +512,9 @@ class DesktopControlBridge(QObject):
             self.stop_inputs()
 
     def stop_inputs(self) -> None:
+        self.access.keys.clear()
+        self.access.holders.clear()
+        self.access.scroll = None
         self.finish_typing({"ok": False, "cancelled": True})
         self.finish_motion({"ok": False, "cancelled": True})
         self.controller.desktop.timed_scroller.stop()
@@ -612,6 +620,9 @@ class DesktopControlBridge(QObject):
                 keys = envelope.get("taps", [])
                 result.update(actions=len(keys), keys=keys)
         self.finish(envelope, job.with_capture_cost(result))
+        for g in list(self.permissions.grants.values()):
+            if g.request.owner == 'agent' and g.terms.kind == 'capture':
+                self.permissions.finish(g)
 
     def dispatch_job(self, job: DesktopJob, request: dict) -> dict:
         envelope = self.job_envelope
@@ -648,8 +659,11 @@ class DesktopControlBridge(QObject):
                 # Shutdown may not run the Qt retry timer again.
                 self.buttons.stop()
 
-    @staticmethod
-    def finish(envelope: dict[str, object], response: dict[str, object]) -> None:
+    def finish(self, envelope: dict[str, object], response: dict[str, object]) -> None:
+        try:
+            response = self.access.after(envelope, response)
+        except Exception as exc:
+            response = {"ok": False, "error": str(exc)}
         envelope["response"] = response
         envelope["done"].set()
 
@@ -692,6 +706,7 @@ class DesktopControlBridge(QObject):
             return
         desktop = self.controller.desktop
         try:
+            self.access.priority(envelope['grant'], envelope['posted'])
             if self.motion_display is not None:
                 if desktop.checked_motion_window(self.motion_display) != self.motion_window:
                     raise ValueError("Active window changed during relative mouse motion")
@@ -721,8 +736,16 @@ class DesktopControlBridge(QObject):
             self.finish_typing({"ok": False, "cancelled": True})
             return
         text = envelope["request"]["text"]
-        chunk = text[self.characters:self.characters + 8]
-        result = self.controller.dispatch({"command": "type", "text": chunk})
+        g = envelope['grant']
+        chunk = text[self.characters:self.characters + min(8, g.terms.rate)]
+        try:
+            self.access.priority(g, envelope['posted'])
+            self.permissions.check(g, len(chunk))
+            result = self.controller.dispatch({"command": "type", "text": chunk})
+            if result.get('ok'):
+                self.permissions.sent(g, len(chunk))
+        except Exception as exc:
+            result = dict(ok=False, error=str(exc))
         if not result.get("ok"):
             self.finish_typing(result)
             return
@@ -746,6 +769,8 @@ class DesktopControlBridge(QObject):
                             "profile": self.profile.value}
                 if self.python_mode:
                     response["python_sandbox"] = self.python_mode
+            elif command == 'permission_status' and job is None:
+                response = dict(ok=True, **self.access.command(command, request.get('arguments', {})))
             elif (command == "conversation_event" and request.get("event", {}).get("type") == "tool"
                   and request["event"].get("status") in ("completed", "failed", "cancelled")):
                 response = self.controller.dispatch(request)
@@ -769,6 +794,17 @@ class DesktopControlBridge(QObject):
                 response = {"ok": True}
             elif not self.profile.allows_command(command):
                 response = {"ok": False, "error": f"{command} is disabled in the {self.profile.value} profile"}
+            elif command in PERMISSION_TOOLS and job is None:
+                response = dict(ok=True, **self.access.command(command, request.get('arguments', {})))
+            elif self.access.before(envelope):
+                raise PermissionError('Blocked operation')
+            elif command == 'screenshot_window' and job is None:
+                from live_capture import XCapture
+                terms = envelope['grant'].terms
+                with closing(XCapture()) as capture:
+                    image = capture.window(terms.window, terms.pid)
+                response = dict(ok=True, window=terms.window, pid=terms.pid,
+                                **self.controller.desktop._encode_pixmap(image, None, 'window'))
             elif command in TASK_TOOLS or command == "take_task_events":
                 if self.tasks is None or request.get("generation") != self.generation or job is not None:
                     raise ValueError("Task commands require the current agent generation")
@@ -831,7 +867,8 @@ class DesktopControlBridge(QObject):
                 else:
                     self.typing = envelope
                     self.characters = 0
-                    self.type_timer.start(0)
+                    self.type_timer.start(max(1, round(1000 * min(8, envelope['grant'].terms.rate) / envelope['grant'].terms.rate)))
+                    self.type_tick()
                     return
             else:
                 if command == "move" and "click_button" in request:
@@ -2013,8 +2050,11 @@ class OverlayApplication:
             return
         position = QCursor.pos()
         try:
+            bridge = getattr(self, 'control_bridge', None)
+            if bridge and bridge.access.scroll:
+                bridge.access.priority(*bridge.access.scroll)
             self.assert_mouse_target_allowed(position.x(), position.y())
-        except ValueError:
+        except Exception:
             self.timed_scroller.stop()
             return
         self.mouse_output.scroll(dx, dy)
@@ -2260,7 +2300,8 @@ class OverlayApplication:
             raise RuntimeError("Could not encode screenshot")
         image = base64.b64encode(bytes(buffer.data())).decode("ascii")
         buffer.close()
-        self.overlay.flash_region(flash_rect)
+        if flash_rect is not None:
+            self.overlay.flash_region(flash_rect)
         return {
             "image": image, "mime_type": "image/png", "width": pixmap.width(),
             "height": pixmap.height(), "mode": mode,
@@ -2329,6 +2370,7 @@ class OverlayApplication:
         # AgentControl tags its requests with a generation; manual CLI captures are untagged.
         # Snapshot the toggle before clean capture pumps the Qt event loop.
         selected, color = capture_options(request, "inherit" if "generation" in request else "original")
+        check_access = request.get('_check_access')
         clown_vision = color == "clown" or color == "inherit" and self.conversation_window.clown_vision_enabled()
         if raw and rect[2] * rect[3] > 4096 * 2160:
             raise ValueError("Raw captures are limited to 4096*2160 pixels; request a smaller crop")
@@ -2350,6 +2392,8 @@ class OverlayApplication:
         if not desktop or (raw and not self.overlay.has_annotations and self.overlay.temporary_canvas is None
                            and self.overlay.gaze_point is None and self.overlay.flash_rect is None
                            and not self.overlay.overlays_cover(QRect(*overlay_local_rect(rect, self.geometry)))):
+            if check_access:
+                check_access()
             if check_task is not None:
                 check_task()
             image = self._capture_region(*rect) if desktop else None
@@ -2357,8 +2401,10 @@ class OverlayApplication:
             image = compose(image)
         else:
             expired = self.key_hold.reaction_expired if raw and check_task is None else None
-            image, captured_at = self._capture_clean_region(*rect, reaction_expired=expired, check_task=check_task,
+            image, captured_at = self._capture_clean_region(*rect, reaction_expired=expired, check_task=check_task or check_access,
                                                             compose=compose)
+        if check_access:
+            check_access()
         if clown_vision:
             image = clown_vision_image(image)
         if raw:
