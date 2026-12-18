@@ -83,7 +83,8 @@ class DesktopAccess:
             if held and held.request.owner == owner:
                 self.release(device)
         if owner == AGENT and kind:
-            if b.active_job and event != 'Consumed':
+            unmuting = kind == 'microphone' and event in ('Allowed', 'Started')
+            if b.active_job and event != 'Consumed' and not unmuting:
                 b.finish_job(b.active_job, dict(ok=False, cancelled=True))
             if kind == 'python' and event != 'Consumed':
                 # Successful scripts may leave a turn-owned drag or a final timer tick.

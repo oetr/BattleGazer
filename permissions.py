@@ -474,22 +474,32 @@ class Permissions:
                 self.decision(AGENT, 'Granted')
 
     def invalidate(self, owner=None):
-        if owner is None:
-            self.mode = 'ask'
-            self.rules.clear()
-            self.budgets.clear()
-            self.excluded.clear()
-            self.version += 1
-            if self.settings is not None:
-                self.settings.remove('permissions/v1')
-            self.save_rules()
         for key, req in list(self.pending.items()):
             if owner is None or key == owner:
                 del self.pending[key]
                 self._record(req, 'Invalidated')
-        for key in list(self.grants):
-            if owner is None or key[0] == owner:
-                self.revoke(*key, 'Invalidated' if owner is not None else 'Revoked')
+        if owner is not None:
+            for key in list(self.grants):
+                if key[0] == owner:
+                    self.revoke(*key, 'Invalidated')
+            return
+
+        # Cancellation callbacks can synchronously finish other grants. Detach the
+        # whole set before dropping its budgets or notifying the first listener.
+        revoked = self.grants.copy()
+        self.grants.clear()
+        self.mode = 'ask'
+        self.rules.clear()
+        self.budgets.clear()
+        self.excluded.clear()
+        self.version += 1
+        if self.settings is not None:
+            self.settings.remove('permissions/v1')
+        self.save_rules()
+        for grant in revoked.values():
+            self._record(grant.request, 'Revoked', grant)
+        for who, kind in revoked:
+            self.changed(who, kind, 'Revoked')
 
     def revoke_group(self, owner):
         self.excluded.update((owner, k) for k in self.rules)

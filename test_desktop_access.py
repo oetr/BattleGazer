@@ -305,6 +305,39 @@ class Access(unittest.TestCase):
         self.p.clock.return_value += 1
         self.assertEqual(usage(), (3, 0))
 
+    def start_active_job(self):
+        from python_sandbox import SandboxJob
+        self.b.active_job = SandboxJob('pass')
+        self.b.job_envelope = dict(request=dict(command='run_python'), done=Event())
+        return self.b.active_job
+
+    def test_revoke_all_cancels_job_without_leaving_other_authority(self):
+        self.p.configure('custom', [Terms('overlay'), Terms('capture', total=3), Terms('python')])
+        capture = self.p.require(AGENT, 'capture')
+        self.p.enable_microphone()
+        self.p.propose([Terms('gaze')])
+        job = self.start_active_job()
+        self.p.invalidate()
+        self.assertTrue(job.cancelled.is_set())
+        self.assertIsNone(self.b.active_job)
+        self.assertFalse(self.p.grants or self.p.pending or self.p.rules or self.p.budgets)
+        self.assertEqual(self.p.mode, 'ask')
+        with self.assertRaises(PermissionError):
+            self.p.charge(capture)
+
+    def test_native_unmute_and_restart_leave_desktop_job_running(self):
+        self.p.configure('custom', [Terms('python')])
+        job = self.start_active_job()
+        self.p.enable_microphone()
+        self.assertFalse(job.cancelled.is_set())
+        self.p.manage(self.p.require(AGENT, 'microphone'), enabled=False)
+        self.assertTrue(job.cancelled.is_set())
+        job = self.start_active_job()
+        self.p.enable_microphone()
+        self.assertFalse(job.cancelled.is_set())
+        self.p.revoke(AGENT, 'python')
+        self.assertTrue(job.cancelled.is_set())
+
     def test_paused_settings_reload_and_revoke_with_native_qsettings(self):
         from tempfile import TemporaryDirectory
         from PySide6.QtCore import QSettings
