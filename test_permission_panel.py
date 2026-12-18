@@ -34,6 +34,85 @@ class NativeConsent(unittest.TestCase):
     def button(self, text):
         return next(b for b in self.panel.findChildren(QPushButton) if b.text() == text)
 
+    def editor(self, kind, name):
+        return next(w for w in self.panel.findChildren(kind) if w.accessibleName() == name)
+
+    def test_expiry_during_approval_preserves_narrowed_contract(self):
+        self.p.clock = lambda: 0
+        old = Terms('gaze', seconds=1)
+        self.p.decide(self.p.propose([old]), [old])
+        keyboard = Terms.parse(dict(kind='keyboard_write', operations=['hold', 'tap'], keys=['*'],
+                                    hold_ms=500, total=1000, simultaneous=True))
+        self.p.propose([keyboard, Terms('overlay')])
+        self.panel.refresh()
+        self.editor(QLineEdit, 'Allowed keys').setText('x')
+        self.editor(QSpinBox, 'total').setValue(3)
+        self.editor(QCheckBox, 'Draw overlays').click()
+        next(c for c in self.panel.findChildren(QCheckBox) if c.text() == 'hold').click()
+        self.p.clock = lambda: 2
+        self.p.expire()
+        self.panel.refresh()
+        self.button('Allow Press keys').click()
+        grant, = self.p.grants.values()
+        self.assertEqual(grant.terms, Terms.parse(dict(kind='keyboard_write', operations=['tap'],
+                                                     keys=['x'], total=3)))
+        self.assertFalse(grant.enabled)
+
+    def test_unfinished_request_edits_survive_another_recipient_but_not_replacement(self):
+        self.window.resize(480, 400)
+        self.p.current = lambda request: True
+        self.p.propose([self.tap])
+        self.panel.toggle.click()
+        self.editor(QLineEdit, 'Allowed keys').clear()
+        self.editor(QSpinBox, 'total').setValue(2)
+        self.p.propose([Terms('gaze')], owner='other')
+        self.panel.refresh()
+        self.button('Allow Press keys').click()
+        self.assertFalse(self.p.grants)
+        self.assertEqual(self.editor(QLineEdit, 'Allowed keys').text(), '')
+        self.app.processEvents()
+        bar = self.panel.scroll.verticalScrollBar()
+        bar.setValue(bar.maximum())
+        self.assertGreater(bar.value(), 0)
+        self.p.invalidate(AGENT)
+        self.p.propose([self.tap])
+        self.panel.refresh()
+        self.assertEqual(bar.value(), 0)
+        self.assertEqual(self.editor(QLineEdit, 'Allowed keys').text(), 'x')
+        self.assertEqual(self.editor(QSpinBox, 'total').value(), self.tap.total)
+
+    def test_manage_preserves_an_edit_only_while_the_grant_terms_match(self):
+        self.p.decide(self.p.propose([self.tap]), [self.tap])
+        grant, = self.p.grants.values()
+        self.panel.toggle.click()
+        self.button('Manage').click()
+        self.editor(QSpinBox, 'total').setValue(5)
+        self.p.propose([Terms('overlay')])
+        self.panel.refresh()
+        self.assertEqual(self.editor(QSpinBox, 'total').value(), 5)
+        self.p.manage(grant, total=2)
+        self.panel.refresh()
+        self.assertEqual(self.editor(QSpinBox, 'total').value(), 2)
+
+    def test_refresh_mid_keystroke_keeps_the_number_being_edited(self):
+        capture = Terms.parse(dict(kind='capture', total=1000))
+        self.p.propose([capture])
+        self.panel.refresh()
+        self.window.activateWindow()
+        self.app.processEvents()
+        total = self.editor(QSpinBox, 'total')
+        total.setFocus()
+        total.selectAll()
+        QTest.keyClick(total, Qt.Key.Key_Backspace)
+        self.p.current = lambda request: True
+        self.p.propose([Terms('gaze')], owner='other')
+        self.panel.refresh()
+        self.app.processEvents()
+        self.assertTrue(self.editor(QSpinBox, 'total').hasFocus())
+        QTest.keyClick(self.app.focusWidget(), Qt.Key.Key_1)
+        self.button('Allow Capture screen').click()
+        self.assertEqual(self.p.require(AGENT, 'capture').terms.total, 1)
+
     def test_partial_grant_tightening_start_and_revoke(self):
         self.p.propose([self.tap, Terms('overlay')])
         self.panel.refresh()

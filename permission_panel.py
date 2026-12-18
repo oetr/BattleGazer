@@ -31,12 +31,63 @@ def usage(info, quota=None):
     return ' · '.join(parts)
 
 
-def limits(layout, terms, *, managing=False):
+class LimitDraft:
+    """Keep raw edits, even invalid ones, but never reuse a consent button."""
+
+    def __init__(self):
+        self.values = {}
+        self.editors = {}
+        self.focus = None
+
+    def bind(self, field, widget):
+        self.editors[field] = widget
+        if field not in self.values:
+            return
+        value = self.values[field]
+        if isinstance(widget, QCheckBox):
+            widget.setChecked(value)
+        elif isinstance(widget, QSpinBox):
+            widget.setValue(value)
+        else:
+            widget.setText(value)
+
+    def save(self):
+        self.focus = None
+        for field, widget in self.editors.items():
+            if isinstance(widget, QCheckBox):
+                self.values[field] = widget.isChecked()
+            elif isinstance(widget, QSpinBox):
+                self.values[field] = widget.value()
+            else:
+                self.values[field] = widget.text()
+            if widget.hasFocus():
+                self.focus = field
+                edit = widget.lineEdit() if isinstance(widget, QSpinBox) else widget
+                if isinstance(edit, QLineEdit):
+                    start = edit.selectionStart() if edit.hasSelectedText() else edit.cursorPosition()
+                    self.typing = edit.text(), start, edit.selectionLength()
+        self.editors.clear()
+
+    def restore_focus(self):
+        widget = self.editors.get(self.focus)
+        if widget is None:
+            return
+        widget.setFocus()
+        edit = widget.lineEdit() if isinstance(widget, QSpinBox) else widget
+        if isinstance(edit, QLineEdit):
+            # A spin box normalizes unfinished input when shown, so restore it afterwards.
+            text, start, length = self.typing
+            edit.setText(text)
+            edit.setSelection(start, length)
+
+
+def limits(layout, terms, draft, *, managing=False):
     if terms.keys:
         row = line(layout)
         label(row, 'Allowed keys · space-separated', 'muted')
         keys = QLineEdit(' '.join(terms.keys))
         keys.setAccessibleName('Allowed keys')
+        draft.bind('keys', keys)
         row.addWidget(keys, 1)
     operations = {}
     if len(terms.operations) > 1:
@@ -44,6 +95,7 @@ def limits(layout, terms, *, managing=False):
         for op in terms.operations:
             check = QCheckBox(op)
             check.setChecked(True)
+            draft.bind(op, check)
             operations[op] = check
             row.addWidget(check)
         row.addStretch()
@@ -60,12 +112,14 @@ def limits(layout, terms, *, managing=False):
             edit.setSuffix(title)
             if not value:
                 edit.setSpecialValueText('Until exit')
+            draft.bind(field, edit)
             fields[field] = edit
             row.addWidget(edit)
     priority = QCheckBox('My input takes priority during use and for 1s after')
     if terms.kind in WRITES:
         priority.setChecked(not managing or not terms.simultaneous)
         priority.setEnabled(terms.simultaneous)
+        draft.bind('priority', priority)
         layout.addWidget(priority)
 
     def selected():
@@ -99,6 +153,7 @@ class PermissionPanel(ConversationPanel):
         self.page = None
         self.group = 'Recipient'
         self.deferred = set()
+        self.drafts = {}
         self.detail = None
         self.version = None
         self.stats = []
@@ -156,7 +211,17 @@ class PermissionPanel(ConversationPanel):
         count = len(p.pending)
         self.toggle.setText('Permissions' + (f'  ● {count}' if count else ''))
         bar = self.scroll.verticalScrollBar()
-        position = bar.value() if self.page and not force else 0
+        position = bar.value() if not force and self.overlay.active is self else 0
+        # Snapshot before hiding the body: focus loss can normalize a half-typed number.
+        current = {(r.id, t) for r in p.pending.values() for t in r.terms}
+        current.update((g.id, g.terms) for g in p.grants.values())
+        for key, draft in list(self.drafts.items()):
+            if key in current:
+                draft.save()
+            else:
+                if draft.editors:
+                    position = 0  # Show the new terms, not the previous approval position.
+                del self.drafts[key]
         old = self.scroll.takeWidget()
         if old:
             old.setEnabled(False)
@@ -214,6 +279,9 @@ class PermissionPanel(ConversationPanel):
         self.scroll.setWidget(body)
         self.scroll.updateGeometry()
         self.overlay.present(self)
+        if not force:
+            for draft in self.drafts.values():
+                draft.restore_focus()
         bar.setValue(position)
 
     def defer(self, obj):
@@ -226,13 +294,15 @@ class PermissionPanel(ConversationPanel):
             label(layout, 'Continuous control stays paused until you press Start.', 'muted')
         options = []
         for t in sorted(req.terms, key=lambda x: x.kind not in WRITES):
+            draft = self.drafts.setdefault((req.id, t), LimitDraft())
             row = line(layout)
             check = QCheckBox()
             check.setAccessibleName(NAMES[t.kind])
             check.setChecked(True)
+            draft.bind('selected', check)
             row.addWidget(check)
             label(row, t.describe(), 'warning' if t.kind in WRITES else '')
-            options.append((check, t, limits(layout, t)))
+            options.append((check, t, limits(layout, t, draft)))
         row = line(layout)
         def selected():
             return [get() for check, _, get in options if check.isChecked()]
@@ -284,7 +354,8 @@ class PermissionPanel(ConversationPanel):
         stats = label(box, usage(g.info(self.store.clock()), g.terms.total), 'muted')
         self.stats.append((stats, g))
         if managing:
-            get = limits(box, g.terms, managing=True)
+            draft = self.drafts.setdefault((g.id, g.terms), LimitDraft())
+            get = limits(box, g.terms, draft, managing=True)
             self.button(box, 'Tighten limits', lambda: self.store.manage(g, terms=get()), 'approve')
         row = line(box)
         if g.enabled:
