@@ -1711,6 +1711,7 @@ class OverlayApplication:
             layout = [[s.name(), s.serialNumber(), *s.geometry().getRect()] for s in qt_screens]
             self.tasks.open_store(self.conversation_settings, layout)
             self.conversation_window.install_tasks(self.tasks)
+        self.conversation_window.install_permissions(self.control_bridge)
         self.task_timer = QTimer()
         self.task_timer.timeout.connect(self._task_frame)
         self.task_timer.start(34)

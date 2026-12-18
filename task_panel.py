@@ -51,6 +51,7 @@ class TaskPanel(QWidget):
         self.rows.currentRowChanged.connect(self.refresh)
         self.toggle.toggled.connect(self.refresh)
         self.timer = QTimer(self)
+        self.toggle.destroyed.connect(self.timer.stop)
         self.timer.timeout.connect(self.refresh)
         self.timer.start(500)
         self.refresh()

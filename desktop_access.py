@@ -75,7 +75,7 @@ class DesktopAccess:
             b.tasks.permissions_changed(owner, kind, event)
         if any(k in INPUT for _, k in p.grants):
             self.monitor.subscribe(p.grants.values())
-        elif not p.pending:
+        elif event != 'Replaced':
             self.monitor.close()
         self.updated(owner, kind, event)
 

@@ -537,6 +537,12 @@ def create_conversation_window(history: ConversationHistory, settings: object,
             self.view.focusProxy().installEventFilter(page)
             self.view.focusProxy().installEventFilter(self)
 
+        def install_permissions(self, bridge):
+            from permission_panel import PermissionPanel
+            header = self.agent_toggle_button.parentWidget()
+            self.permission_panel = PermissionPanel(bridge, header)
+            self.centralWidget().layout().insertWidget(1, self.permission_panel)
+
         def install_tasks(self, tasks):
             from task_panel import TaskPanel
             header = self.agent_toggle_button.parentWidget()

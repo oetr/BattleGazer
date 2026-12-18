@@ -1,0 +1,68 @@
+import os
+os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+import unittest
+from types import SimpleNamespace
+
+from PySide6.QtCore import Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QCheckBox, QHBoxLayout, QPushButton, QSpinBox, QVBoxLayout, QWidget
+
+from desktop_control import ToolProfile
+from permissions import AGENT, Permissions, Terms
+from permission_panel import PermissionPanel
+
+
+class NativeConsent(unittest.TestCase):
+    def setUp(self):
+        self.app = QApplication.instance() or QApplication([])
+        self.window = QWidget()
+        self.window.resize(920, 600)
+        self.addCleanup(self.window.close)
+        layout = QVBoxLayout(self.window)
+        header = QWidget()
+        QHBoxLayout(header)
+        layout.addWidget(header)
+        self.p = Permissions(ToolProfile.DESKTOP)
+        self.panel = PermissionPanel(SimpleNamespace(stopped=False, permissions=self.p), header)
+        layout.addWidget(self.panel)
+        self.window.show()
+        self.tap = Terms.parse(dict(kind='keyboard_write', operations=['tap'], keys=['x'], total=100, rate=4,
+                                    simultaneous=True))
+
+    def button(self, text):
+        return next(b for b in self.panel.widget().findChildren(QPushButton) if b.text() == text)
+
+    def test_partial_grant_tightening_start_and_revoke(self):
+        self.p.propose([self.tap, Terms('overlay')])
+        self.panel.refresh()
+        self.button('Edit limits').click()
+        body = self.panel.widget()
+        next(c for c in body.findChildren(QCheckBox) if c.accessibleName() == 'Draw overlays').click()
+        next(c for c in body.findChildren(QSpinBox) if c.accessibleName() == 'rate').setValue(2)
+        self.button('Allow Press keys').click()
+        self.assertIsNone(self.p.get(AGENT, 'keyboard_write'))
+        self.button('Start keyboard control').click()
+        grant, = self.p.grants.values()
+        self.assertTrue(grant.enabled)
+        self.assertFalse(grant.terms.simultaneous)
+        self.assertEqual(grant.terms.rate, 2)
+        self.panel.toggle.click()
+        self.button('Manage').click()
+        self.button('Pause').click()
+        self.assertFalse(grant.enabled)
+        self.button('Revoke all').click()
+        self.assertFalse(self.p.grants)
+        self.button('History').click()
+        self.assertEqual(self.p.history[-1]['event'], 'Revoked')
+
+    def test_press_and_release_cannot_retarget(self):
+        self.p.propose([self.tap])
+        self.panel.refresh()
+        button = self.button('Allow Press keys')
+        QTest.mousePress(button, Qt.MouseButton.LeftButton)
+        self.p.invalidate()
+        fresh = self.p.propose([Terms('gaze')])
+        self.panel.refresh()
+        QTest.mouseRelease(button, Qt.MouseButton.LeftButton)
+        self.assertIs(self.p.pending[AGENT], fresh)
+        self.assertFalse(self.p.grants)

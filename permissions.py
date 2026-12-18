@@ -101,6 +101,18 @@ class Terms:
     def continuous(self):
         return self.kind in WRITES and (self.total != 1 or 'hold' in self.operations)
 
+    def permits(self, selected):
+        if not isinstance(selected, Terms):
+            return False
+        for field in ('rate', 'total', 'seconds', 'hold_ms'):
+            ceiling, value = getattr(self, field), getattr(selected, field)
+            if value != ceiling:
+                number(value, field, 1, ceiling or (86400 if field == 'seconds' else 0))
+        if selected.simultaneous and not self.simultaneous:
+            return False
+        return replace(selected, rate=self.rate, total=self.total, seconds=self.seconds,
+                       hold_ms=self.hold_ms, simultaneous=self.simultaneous) == self
+
     def describe(self):
         parts = [NAMES[self.kind]]
         if self.keys:
@@ -212,10 +224,16 @@ class Permissions:
     def decide(self, request, selected):
         if self.pending.get(request.owner) is not request or not self.current(request):
             raise ValueError('Request is no longer current')
-        if not set(selected) <= set(request.terms) or len(selected) != len(set(selected)):
+        offered = {t.kind: t for t in request.terms}
+        if len({t.kind for t in selected}) != len(selected) or not all(
+                t.kind in offered and offered[t.kind].permits(t) for t in selected):
             raise ValueError('Not requested')
-        for t in selected:
-            self.prepare(t)
+        try:
+            for t in selected:
+                self.prepare(t)
+        except Exception:
+            self.changed(request.owner, None, 'Unavailable')
+            raise
         del self.pending[request.owner]
         status = 'Rejected' if not selected else 'Granted' if len(selected) == len(request.terms) else 'Partially granted'
         self._record(request, status)
@@ -248,11 +266,15 @@ class Permissions:
             if grant.terms.seconds and now >= grant.since + grant.terms.seconds:
                 self.revoke(*key, 'Expired')
 
-    def manage(self, grant, *, enabled=None, rate=None, total=None, priority=False):
+    def manage(self, grant, *, enabled=None, rate=None, total=None, priority=False, terms=None):
         self.expire()
         owner, t = grant.request.owner, grant.terms
         if self.grants.get((owner, t.kind)) is not grant:
             raise ValueError('Stale grant')
+        if terms is not None:
+            if not t.permits(terms):
+                raise ValueError('Cannot expand an existing grant')
+            t = terms
         if rate is not None:
             t = replace(t, rate=number(rate, 'rate', 1, t.rate))
         if total is not None:
