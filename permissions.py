@@ -183,7 +183,7 @@ class Permissions:
                                  contracts=[grant.terms.describe()] if grant else [t.describe() for t in request.terms],
                                  usage=grant.info(self.clock()) if grant else None))
 
-    def propose(self, terms, owner=AGENT, revision=0, label='Main agent'):
+    def propose(self, terms, owner=AGENT, revision=0, label='Main agent', *, native_watcher=False):
         self.expire()
         terms = tuple(terms)
         if not terms or len(terms) > len(NAMES) or len({t.kind for t in terms}) != len(terms):
@@ -194,7 +194,7 @@ class Permissions:
                 raise ValueError('Permission unavailable in this profile')
             if t.kind == 'python' and not self.python_mode or owner == AGENT and t.kind == 'task':
                 raise ValueError('Permission unavailable; tasks require a defined recipient')
-            if owner != AGENT and t.kind in WRITES and self.python_mode != 'control':
+            if owner != AGENT and t.kind in WRITES and self.python_mode != 'control' and not native_watcher:
                 raise ValueError('Task control requires the control sandbox')
         previous = self.pending.get(owner)
         if previous:

@@ -4,6 +4,7 @@ import re
 
 from desktop_control import CAPTURE_FIELDS, capture_options
 from python_sandbox import validate_script
+from permissions import INPUT, Terms
 
 
 MAX_PIXELS = 32 * 1024**2
@@ -80,8 +81,14 @@ def validate_live(spec, python_enabled):
     if type(spec.get('sync', False)) is not bool:
         raise ValueError("Expected boolean sync")
     sources = spec.get('sources')
-    if not isinstance(sources, list) or not 1 <= len(sources) <= MAX_SOURCES:
-        raise ValueError("Expected 1..16 named live sources")
+    if not isinstance(sources, list) or len(sources) > MAX_SOURCES or not sources and 'code' not in spec:
+        raise ValueError("Expected up to 16 named live sources; empty requires code")
+    inputs = spec.get('inputs', [])
+    if not isinstance(inputs, list) or type(spec.get('simulate', False)) is not bool:
+        raise ValueError('Specify input contracts and boolean simulate')
+    kinds = [Terms.parse(i).kind for i in inputs]
+    if not set(kinds) <= INPUT or len(set(kinds)) != len(kinds) or inputs and 'code' not in spec:
+        raise ValueError('Specify each input capability once, with live code')
     names = set()
     for src in sources:
         if not isinstance(src, dict):
@@ -110,4 +117,4 @@ def validate_live(spec, python_enabled):
         validate_script(spec['code'], 1)
     elif not spec.get('views'):
         raise ValueError("Live tasks require views or code")
-    return {'monitor', 'output', 'sources', 'views', 'code', 'fps', 'sync'}
+    return {'monitor', 'output', 'sources', 'views', 'code', 'fps', 'sync', 'inputs', 'simulate'}

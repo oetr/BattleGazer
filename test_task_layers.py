@@ -13,7 +13,8 @@ from PySide6.QtWidgets import QApplication, QHBoxLayout, QWidget
 
 from desktop_control import LAYER_PRESETS, ToolProfile
 from gaze_overlay import DesktopControlBridge, paint_annotation, screenshot_image
-from task_layers import LayerTasks, canvas
+from task_layers import canvas
+from test_task_access import GrantedTasks as LayerTasks
 from task_panel import TaskPanel
 
 
@@ -233,7 +234,7 @@ class LayerTests(unittest.TestCase):
         self.desktop.task_tap.assert_called_once_with(spec, target, 32.25)
 
     def test_clock_trail_and_progress_share_desktop_without_losing_history(self):
-        self.desktop.control_bridge = SimpleNamespace(stopped=False, generation="current", cancelled=Event())
+        vars(self.desktop.control_bridge).update(stopped=False, generation="current", cancelled=Event())
         self.desktop.application = Mock()
         self.desktop.application.screens.return_value = [Mock(geometry=lambda: self.manager.screens[0])]
         bar = np.zeros((4, 100, 4), dtype=np.uint8)

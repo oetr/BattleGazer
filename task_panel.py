@@ -126,7 +126,7 @@ class TaskPanel(QWidget):
         self.restore.setChecked(bool(t and t["restore"]))
         self.visibility.setEnabled(enabled and "draw" in t["permissions"])
         self.visibility.setText("Hide" if not t or t["visible"] else "Show")
-        self.pause.setEnabled(enabled and t["status"] != "finished")
+        self.pause.setEnabled(enabled and t["status"] not in ("finished", "waiting"))
         self.pause.setText("Pause" if not t or t["status"] == "running" else "Resume")
         description = "No background tasks"
         offer, label = None, ""

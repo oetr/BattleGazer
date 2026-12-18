@@ -83,6 +83,8 @@ class Scene:
 class Stream:
     def __init__(self, task, screens):
         self.task = task
+        self.cancelled = False
+        self.expires = math.inf
         self.size = _bounds(task.spec, screens)
         self.worker = LiveWorker(task.spec['code']) if 'code' in task.spec else None
         self.pending = None
@@ -218,9 +220,11 @@ class LiveEngine(QObject):
         if self.closed:
             return
         previous = self.streams.pop((old or new).id, None)
-        if previous and previous.worker:
-            previous.worker.close()
-        if new and new.visible and new.status == 'running':
+        if previous:
+            previous.cancelled = True
+            if previous.worker:
+                previous.worker.close()
+        if new and not new.waiting and new.visible and new.status == 'running':
             self.streams[new.id] = Stream(new, self.manager.screens)
         if not self.streams:
             self.timer.stop()
@@ -267,6 +271,8 @@ class LiveEngine(QObject):
                      {int(overlay.winId())})
 
     def _produce(self, batch):
+        if any(s.cancelled or time.monotonic() >= s.expires for s, _ in batch.streams):
+            return []
         if batch.requests:
             if self.capture is None:
                 self.capture = XCapture()
@@ -275,6 +281,8 @@ class LiveEngine(QObject):
         results = []
         for stream, elapsed in batch.streams:
             try:
+                if stream.cancelled or time.monotonic() >= stream.expires:
+                    continue
                 sources = stream.task.spec['sources']
                 _check_sources(sources, batch.screens, batch.images)
                 frames = {s['name']: batch.source(s, self.desktop) for s in sources}
@@ -339,7 +347,10 @@ class LiveEngine(QObject):
                 skipped = int((now - stream.due) * rate)
                 stream.skipped += skipped
                 stream.due += (skipped + 1) / rate
-                if stream.needs_frame():
+                kinds = (['capture'] if spec['sources'] else []) + (['python'] if stream.worker else [])
+                if stream.needs_frame() and self.manager.reserve(stream.task, *kinds):
+                    stream.expires = min((g.since + g.terms.seconds for (owner, _), g in self.manager.permissions.grants.items()
+                                          if owner == stream.task.id and g.terms.seconds and g.enabled), default=math.inf)
                     active.append((stream, elapsed))
                 else:
                     stream.skipped += 1
@@ -369,7 +380,8 @@ class LiveEngine(QObject):
         now = self.manager.clock()
         for stream, result in results:
             task = stream.task
-            if token.is_set() or self.streams.get(task.id) is not stream:
+            if (token.is_set() or self.streams.get(task.id) is not stream or not self.manager.permitted(task)
+                    or time.monotonic() >= stream.expires):
                 continue
             if isinstance(result, Exception):
                 self._failed(stream, result)

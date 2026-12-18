@@ -1,0 +1,177 @@
+"""Derive task contracts from validated definitions, not descriptions supplied by workers."""
+
+from dataclasses import replace
+import hashlib
+import math
+import time
+
+from desktop_control import capture_options
+from permissions import AGENT, WRITES, Terms
+
+
+def security_spec(spec):
+    cosmetic = {'offset', 'output', 'z_index', 'restore', 'anchor'}
+    return {k: v for k, v in spec.items() if k not in cosmetic}, spec.get('anchor') == 'pointer'
+
+
+def source_scope(s):
+    source = (f"window {s['window']:#x} / PID {s['pid']}" if 'window' in s else f"monitor {s['monitor']}")
+    layers, color = capture_options(s, 'original')
+    return f"{source} · {s.get('region', 'whole')} · {', '.join(sorted(layers))} · {color}"
+
+
+def contracts(task):
+    s = task.spec
+    description = f"{task.kind} · events: {s.get('delivery', 'local')}"
+    if 'source_id' in s:
+        description += f" · consumes events from {s['source_id']}"
+    if s.get('simulate'):
+        description += ' · simulated input only'
+    yield Terms('task', detail=description)
+    follows = s.get('anchor') == 'pointer' or task.kind == 'pointer_trail'
+    if not task.detector:
+        yield Terms('overlay', monitor=None if follows else s.get('monitor', 0))
+    if follows:
+        yield Terms('mouse_read', operations=('position',))
+    sources = s.get('sources', [s] if 'region' in s else [])
+    if sources:
+        yield Terms('capture', detail='; '.join(map(source_scope, sources)), rate=360, total=2**31-1)
+    if 'code' in s:
+        digest = hashlib.sha256(s['code'].encode()).hexdigest()[:12]
+        yield Terms('python', detail=f"{s.get('hook', 'on_frame')} · script {digest}", rate=360, total=2**31-1)
+    for raw in s.get('inputs', []):
+        term = Terms.parse(raw)
+        if not (s.get('simulate') and term.kind in WRITES):
+            yield term
+
+
+class TaskAccess:
+    def bind_permissions(self):
+        bridge = self.desktop.control_bridge
+        self.permissions = bridge.permissions
+        self.permissions.current = self.current_request
+        bridge.tasks = self
+
+    def current_request(self, request):
+        task = self.tasks.get(request.owner)
+        return request.owner == AGENT or bool(task and task.contract_revision == request.revision)
+
+    def health(self, owner):
+        task = self.tasks[owner]
+        return dict(status='waiting' if task.waiting else task.status, revision=task.revision,
+                    contract_revision=task.contract_revision, metrics=task.metrics.copy(), error=task.error,
+                    updated=task.updated, usage=task.usage.copy(), required=[t.describe() for t in contracts(task)])
+
+    def request_access(self, owner, terms):
+        task = self.tasks[owner]
+        needed = {t.kind: t for t in contracts(task)}
+        if not terms:
+            terms = [t for k, t in needed.items() if (owner, k) not in self.permissions.grants]
+        requested = []
+        for term in terms:
+            ceiling = needed.get(term.kind)
+            if not ceiling:
+                raise ValueError('Change the task definition before requesting different capabilities')
+            if term != ceiling:
+                if term.kind not in ('task', 'capture', 'overlay', 'python') or term.window or term.monitor is not None:
+                    raise ValueError('Request the exact task input terms')
+                term = replace(ceiling, seconds=term.seconds, rate=term.rate, total=term.total)
+            requested.append(term)
+        return self.permissions.propose(requested, owner, task.contract_revision, task.spec.get('name', task.kind))
+
+    def permitted(self, task):
+        for t in contracts(task):
+            if t.kind in WRITES or task.kind == 'live' and t.kind.endswith('_read'):
+                continue  # Scripts receive empty observations and blocked intents without these.
+            grant = self.permissions.get(task.id, t.kind)
+            if not grant or grant.request.revision != task.contract_revision:
+                return False
+        return True
+
+    def reserve(self, task, *kinds):
+        if task.waiting or not self.permitted(task):
+            return False
+        grants = [self.permissions.require(task.id, k) for k in kinds]
+        try:
+            for g in grants:
+                self.permissions.check(g)
+        except PermissionError:
+            self.permissions.finish(g)
+            return False
+        for g in grants:
+            self.permissions.sent(g)
+        return True
+
+    def release_task(self, task):
+        access = self.desktop.control_bridge.access
+        for device, g in list(access.holders.items()):
+            if g.request.owner == task.id:
+                access.release(device)
+
+    def permissions_changed(self, owner, kind, event):
+        task = self.tasks.get(owner)
+        if not task or event == 'Pending' or event == 'Rejected':
+            return
+        if task.detector and kind == 'keyboard_write':
+            task.approved_at = None
+            return
+        self.release_task(task)
+        self.events.cancel(owner)
+        if owner in self.inflight:
+            self.inflight[owner][1].cancelled.set()
+        was_waiting = task.waiting
+        if not self.permitted(task):
+            task.elapsed = task.seconds(self.clock())
+            task.waiting = True
+            task.approved_at = task.last_event = None
+        elif was_waiting:
+            task.waiting = False
+            task.since = self.clock()
+            task.next_tick = math.inf if task.kind == 'live' else 0
+        if task.kind == 'live':
+            task.asset = None
+            self.live.changed(task, task)
+        self.refresh(task)
+
+    def update_authority(self, old, new):
+        if old:
+            self.release_task(old)
+            if not new or security_spec(old.spec) != security_spec(new.spec):
+                if new:
+                    new.contract_revision = new.revision
+                    new.usage = {}
+                    new.last_event = None
+                self.permissions.invalidate(old.id)
+            elif old.approved_at is not None:
+                self.permissions.revoke(old.id, 'keyboard_write')
+        if new:
+            if not old:
+                new.contract_revision = new.revision
+            new.waiting = not self.permitted(new)
+
+    def approve(self, identifier, revision, target):
+        task = self.tasks.get(identifier)
+        if (not task or not self.permitted(task) or task.revision != revision or task.target != target or not target
+                or task.status != 'running' or self.desktop.control_bridge.cancelled.is_set()):
+            return
+        t = Terms.parse(dict(kind='keyboard_write', window=target[0], pid=target[1], keys=[task.spec['press']],
+                             operations=['tap'], seconds=30))
+        try:
+            r = self.permissions.propose([t], identifier, task.contract_revision, task.spec.get('name', task.kind),
+                                         native_watcher=True)
+            self.permissions.decide(r, [t])
+            task.approved_at = self.clock()
+        except (ValueError, RuntimeError, OSError) as exc:
+            task.error = str(exc)[:160]
+
+    def approved_tap(self, task, target, deadline):
+        g = self.permissions.require(task.id, 'keyboard_write')
+        try:
+            if (g.terms.window, g.terms.pid) != target[:2] or g.terms.keys != (task.spec['press'],):
+                g.deny('stale target')
+            self.desktop.control_bridge.access.priority(g, time.monotonic_ns())
+            self.permissions.check(g)
+            self.desktop.task_tap(task.spec, target, deadline)
+            self.permissions.sent(g)
+        finally:
+            self.permissions.revoke(task.id, 'keyboard_write', 'Consumed')

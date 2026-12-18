@@ -18,7 +18,7 @@ from task_callbacks import HOOKS, validate_state
 
 VISUAL = ("clock", "countdown", "stopwatch", "drawing", "picture")
 PLACEMENT = {"monitor", "anchor", "offset", "z_index"}
-LIVE_CHANGE = {"monitor", "output", "sources", "views", "code", "sync", "fps", "z_index"}
+LIVE_CHANGE = {"monitor", "output", "sources", "views", "code", "sync", "fps", "z_index", "inputs", "simulate"}
 ANCHORS = ("top_left", "top_right", "bottom_left", "bottom_right", "center", "pointer")
 DELIVERY = ("local", "immediate", "batched")
 MAX_TASKS = 16
@@ -157,6 +157,9 @@ class Task:
     target: tuple | None = None
     approved_at: float | None = None
     probe_at: float = 0
+    contract_revision: int = 1
+    waiting: bool = False
+    usage: dict = field(default_factory=dict)
 
     @property
     def kind(self):
@@ -171,13 +174,14 @@ class Task:
         return capture_options(self.spec, "original")
 
     def seconds(self, now):
-        return self.elapsed + (now - self.since if self.status == "running" else 0)
+        return self.elapsed + (now - self.since if self.status == "running" and not self.waiting else 0)
 
     def describe(self, now):
         spec = self.spec
         permissions = ["crop"] if self.detector else ["draw"]
         if self.kind == "live":
-            permissions.append("capture")
+            if spec['sources']:
+                permissions.append("capture")
             if "code" in spec:
                 permissions.append("sandbox")
         if self.kind == "pointer_trail" or spec.get("anchor") == "pointer":
@@ -214,6 +218,10 @@ class Task:
             info["remaining_ms"] = max(0, spec["duration_ms"] - int(self.seconds(now) * 1000))
         if self.kind == "stopwatch":
             info["elapsed_ms"] = int(self.seconds(now) * 1000)
+        if self.waiting:
+            info['permissions'] = ['waiting for permission']
+            if self.status == 'running':
+                info['status'] = 'waiting'
         return info
 
 
@@ -429,7 +437,7 @@ class TaskManager:
     def advance(self):
         now = self.clock()
         for task in sorted(self.tasks.values(), key=lambda t: t.next_tick):
-            if self.tasks.get(task.id) is task and task.status == "running" and task.next_tick <= now:
+            if self.tasks.get(task.id) is task and task.status == "running" and not task.waiting and task.next_tick <= now:
                 try:
                     self.tick(task, now)
                 except Exception as exc:

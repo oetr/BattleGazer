@@ -96,7 +96,7 @@ class PythonDesktopTests(unittest.TestCase):
 
     def test_z_order_matches_screen_and_capture_including_annotation_reorder(self):
         from gaze_overlay import paint_annotation
-        from task_layers import LayerTasks
+        from test_task_access import GrantedTasks as LayerTasks
 
         desktop = self.frame_desktop()
         overlay = desktop.overlay = GazeOverlay(self.app.primaryScreen(), desktop.geometry)
@@ -123,7 +123,7 @@ class PythonDesktopTests(unittest.TestCase):
 
     def test_selected_layers_keep_display_order_and_capture_time_pixels(self):
         from gaze_overlay import paint_annotation
-        from task_layers import LayerTasks
+        from test_task_access import GrantedTasks as LayerTasks
 
         desktop = self.frame_desktop()
         desktop.overlay.task_layers = {}
@@ -186,7 +186,7 @@ class PythonDesktopTests(unittest.TestCase):
 
     def test_removed_task_cannot_trigger_a_color_match_before_repaint(self):
         from gaze_overlay import paint_annotation
-        from task_layers import LayerTasks
+        from test_task_access import GrantedTasks as LayerTasks
 
         desktop = self.frame_desktop()
         overlay = desktop.overlay = GazeOverlay(self.app.primaryScreen(), desktop.geometry)
@@ -239,7 +239,7 @@ class PythonDesktopTests(unittest.TestCase):
 
     def test_watchers_share_only_equivalent_views_and_can_react_to_art(self):
         from gaze_overlay import paint_annotation
-        from task_layers import LayerTasks
+        from test_task_access import GrantedTasks as LayerTasks
 
         desktop = self.frame_desktop()
         desktop.overlay.task_layers = {}
@@ -262,6 +262,7 @@ class PythonDesktopTests(unittest.TestCase):
                     tasks.start(dict(crop, color="blue", layers=[layer], press="x"))]
         tap = watchers[-1]
         tap.target = target
+        self.bridge.access.monitor.focused = Mock(return_value=True)
         tasks.approve(tap.id, 1, target)
         tasks.frame(None)
         for task in watchers:
@@ -276,7 +277,7 @@ class PythonDesktopTests(unittest.TestCase):
     @unittest.skipUnless(Path("/usr/bin/bwrap").exists(), "needs Bubblewrap")
     def test_on_frame_receives_only_selected_recolored_rgba(self):
         from gaze_overlay import paint_annotation
-        from task_layers import LayerTasks
+        from test_task_access import GrantedTasks as LayerTasks
 
         desktop = self.frame_desktop()
         desktop.overlay.task_layers = {}
@@ -297,7 +298,7 @@ class PythonDesktopTests(unittest.TestCase):
         desktop._capture_region.assert_not_called()
 
     def test_tap_requires_the_approved_window_at_capture_even_with_a_shared_crop(self):
-        from task_layers import LayerTasks
+        from test_task_access import GrantedTasks as LayerTasks
 
         desktop = self.frame_desktop()
         desktop.overlay.has_annotations = True
@@ -320,7 +321,7 @@ class PythonDesktopTests(unittest.TestCase):
         desktop.task_tap.assert_not_called()
 
     def test_clean_watcher_checks_original_stop_token_and_revision_before_grab(self):
-        from task_layers import LayerTasks
+        from test_task_access import GrantedTasks as LayerTasks
 
         desktop = self.frame_desktop()
         desktop.overlay.has_annotations = True

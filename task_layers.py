@@ -92,7 +92,10 @@ def time_text(task, now, wall):
     return f"{hours:02}:{minutes:02}:{seconds:02}"
 
 
-class LayerTasks(TaskManager):
+from task_access import TaskAccess
+
+
+class LayerTasks(TaskAccess, TaskManager):
     def __init__(self, desktop, paint, **options):
         enabled = getattr(desktop.control_bridge, "python_mode", None) in ("observe", "control")
         super().__init__(desktop.control_bridge.profile, python_enabled=enabled, **options)
@@ -109,6 +112,7 @@ class LayerTasks(TaskManager):
         self.pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="task-callback") if enabled else None
         self.inflight = {}
         self.live = None
+        self.bind_permissions()
 
     def open_store(self, settings, layout):
         self.layout = layout
@@ -170,6 +174,8 @@ class LayerTasks(TaskManager):
 
     def execute(self, name, args):
         result = super().execute(name, args)
+        if name == 'task_start' and result['status'] == 'waiting':
+            result['pending'] = self.request_access(result['id'], []).id
         if name == "task_list":
             result["restore_errors"] = self.restore_errors
             if args.get("windows"):
@@ -185,6 +191,9 @@ class LayerTasks(TaskManager):
         if spec.get("monitor", 0) >= len(self.screens):
             raise ValueError("Unknown monitor")
         if task.kind == "live":
+            if (not spec.get('simulate') and self.permissions.python_mode != 'control' and
+                    any(i['kind'].endswith('_write') for i in spec.get('inputs', []))):
+                raise ValueError('Live input control requires the control sandbox')
             validate_geometry(spec, self.screens)
             primitives = [view for view in spec.get("views", []) if "type" in view]
             if primitives:
@@ -284,7 +293,7 @@ class LayerTasks(TaskManager):
 
     def refresh(self, task):
         old = self.layers.get(task.id)
-        if task.asset is None or not task.visible or task.status == "suspended":
+        if task.waiting or task.asset is None or not task.visible or task.status == "suspended":
             self.layers.pop(task.id, None)
         elif task.kind == "pointer_trail" and task.status == "paused" and task.id in self.layers:
             # The live pointer history no longer represents the frozen trail.
@@ -307,6 +316,7 @@ class LayerTasks(TaskManager):
             self.desktop.overlay.update()
 
     def changed(self, old, new):
+        self.update_authority(old, new)
         if old is not None and old.id in self.inflight:
             self.inflight[old.id][1].cancelled.set()
         super().changed(old, new)
@@ -330,7 +340,7 @@ class LayerTasks(TaskManager):
             return
         self.pointer_moved = point != self.pointer
         self.pointer = point
-        if any(t.kind == "pointer_trail" and t.visible and t.status == "running" for t in self.tasks.values()):
+        if any(t.kind == "pointer_trail" and t.visible and not t.waiting and t.status == "running" for t in self.tasks.values()):
             self.positions.append((self.clock(), point))
         else:
             self.positions.clear()
@@ -355,7 +365,8 @@ class LayerTasks(TaskManager):
         stopped = bridge.cancelled
 
         def cancelled():
-            return stopped.is_set() or bridge.stopped or self.tasks.get(task.id) is not task
+            return (stopped.is_set() or bridge.stopped or self.tasks.get(task.id) is not task
+                    or not self.permitted(task))
 
         def check_task():
             nonlocal grant
@@ -366,7 +377,7 @@ class LayerTasks(TaskManager):
             if cancelled():
                 raise InterruptedError("Task capture stopped")
 
-        if cancelled():
+        if cancelled() or not self.reserve(task, 'capture'):
             return None
         if key not in self.captures:
             request = dict(generation=bridge.generation, x=x, y=y, width=w, height=h,
@@ -410,6 +421,8 @@ class LayerTasks(TaskManager):
                 return
             context["event"] = source.last_event
             task.source_sequence = source.sequence
+        if not self.reserve(task, 'python'):
+            return
         job = TaskCallback(spec["code"], spec["hook"], context, frame)
         self.inflight[task.id] = task, job, self.pool.submit(job.invoke), token, source
 
@@ -418,7 +431,7 @@ class LayerTasks(TaskManager):
             if not future.done():
                 continue
             del self.inflight[identifier]
-            if (job.cancelled.is_set() or token.is_set() or self.tasks.get(identifier) is not task
+            if (job.cancelled.is_set() or token.is_set() or self.tasks.get(identifier) is not task or not self.permitted(task)
                     or source is not None and self.tasks.get(source.id) is not source):
                 continue
             try:
@@ -438,13 +451,6 @@ class LayerTasks(TaskManager):
                     self.emit(task, result["event"])
             except Exception as exc:
                 self.fail(task, exc)
-
-    def approve(self, identifier, revision, target):
-        task = self.tasks.get(identifier)
-        if (task is None or task.revision != revision or task.target != target or not target
-                or task.status != "running" or self.desktop.control_bridge.cancelled.is_set()):
-            return
-        task.approved_at = self.clock()
 
     def eligible_target(self, task):
         try:
@@ -466,14 +472,17 @@ class LayerTasks(TaskManager):
         target, approved_at = task.target, task.approved_at
         task.approved_at = task.target = None
         if frame.get("tap_grant") != (target, approved_at):
+            self.permissions.revoke(task.id, 'keyboard_write')
             return {"tap": "stopped", "reason": "Approved target not verified at capture"}
         try:
-            self.desktop.task_tap(task.spec, target, min(approved_at + 30, captured_at + .25))
+            self.approved_tap(task, target, min(approved_at + 30, captured_at + .25))
             return {"tap": "sent"}
         except Exception as exc:
             return {"tap": "stopped", "reason": str(exc)[:120]}
 
     def tick(self, task, now):
+        if not self.permitted(task):
+            return
         super().tick(task, now)
         if task.kind == "custom_python":
             self.schedule_callback(task, now)

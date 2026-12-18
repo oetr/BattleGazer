@@ -71,6 +71,8 @@ class DesktopAccess:
             if kind == 'overlay':
                 self.desktop.clear_overlays()
                 self.desktop.clear_overlays(temporary=True)
+        if owner != AGENT and b.tasks:
+            b.tasks.permissions_changed(owner, kind, event)
         if any(k in INPUT for _, k in p.grants):
             self.monitor.subscribe(p.grants.values())
         elif not p.pending:

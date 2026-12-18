@@ -14,7 +14,8 @@ from PySide6.QtWidgets import QApplication
 
 from desktop_control import CANVAS_Z, ToolProfile
 from gaze_overlay import OverlayApplication, paint_annotation
-from task_layers import LayerTasks, canvas
+from task_layers import canvas
+from test_task_access import GrantedTasks as LayerTasks
 
 
 class LiveTests(unittest.TestCase):
