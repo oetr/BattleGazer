@@ -114,6 +114,31 @@ class NativeConsent(unittest.TestCase):
         self.button('Allow Capture screen').click()
         self.assertEqual(self.p.require(AGENT, 'capture').terms.total, 1)
 
+    def test_refresh_preserves_backward_selections_when_narrowing_limits(self):
+        keyboard = Terms.parse(dict(kind='keyboard_write', operations=['tap'], keys=['x', 'y', 'z'], total=1000))
+        self.p.current = lambda request: True
+        self.p.propose([keyboard])
+        self.panel.refresh()
+        self.window.activateWindow()
+        self.app.processEvents()
+        for kind, name, end, steps in [(QSpinBox, 'total', 4, 2), (QLineEdit, 'Allowed keys', 5, 3)]:
+            widget = self.editor(kind, name)
+            widget.setFocus()
+            edit = widget.lineEdit() if isinstance(widget, QSpinBox) else widget
+            edit.setCursorPosition(end)
+            for _ in range(steps):
+                QTest.keyClick(widget, Qt.Key.Key_Left, Qt.KeyboardModifier.ShiftModifier)
+            self.p.propose([Terms('gaze')], owner=name)
+            self.panel.refresh()
+            self.app.processEvents()
+            widget = self.editor(kind, name)
+            self.assertTrue(widget.hasFocus())
+            QTest.keyClick(widget, Qt.Key.Key_Left, Qt.KeyboardModifier.ShiftModifier)
+            QTest.keyClick(widget, Qt.Key.Key_Backspace)
+        self.button('Allow Press keys').click()
+        grant, = self.p.grants.values()
+        self.assertEqual((grant.terms.total, grant.terms.keys), (1, ('x',)))
+
     def test_wheel_scrolls_past_limits_without_changing_consent_or_focus(self):
         self.window.resize(480, 400)
         self.p.propose([self.tap, Terms('overlay')])

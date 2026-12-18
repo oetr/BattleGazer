@@ -84,8 +84,12 @@ class LimitDraft:
                 self.focus = field
                 edit = widget.lineEdit() if isinstance(widget, QSpinBox) else widget
                 if isinstance(edit, QLineEdit):
-                    start = edit.selectionStart() if edit.hasSelectedText() else edit.cursorPosition()
-                    self.typing = edit.text(), start, edit.selectionLength()
+                    cursor = edit.cursorPosition()
+                    length = edit.selectionLength()
+                    # Qt needs a negative length to keep the cursor at the left end.
+                    if cursor == edit.selectionStart():
+                        length = -length
+                    self.typing = edit.text(), cursor - length, length
         self.editors.clear()
 
     def restore_focus(self):
@@ -96,9 +100,9 @@ class LimitDraft:
         edit = widget.lineEdit() if isinstance(widget, QSpinBox) else widget
         if isinstance(edit, QLineEdit):
             # A spin box normalizes unfinished input when shown, so restore it afterwards.
-            text, start, length = self.typing
+            text, anchor, length = self.typing
             edit.setText(text)
-            edit.setSelection(start, length)
+            edit.setSelection(anchor, length)
 
 
 def limits(layout, terms, draft, *, managing=False):
