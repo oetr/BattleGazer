@@ -524,7 +524,7 @@ class LayerTasks(TaskAccess, TaskManager):
         target, approved_at = task.target, task.approved_at
         task.approved_at = task.target = None
         if frame.get("tap_grant") != (target, approved_at):
-            self.permissions.revoke(task.id, 'keyboard_write')
+            self.permissions.revoke(task.id, 'keyboard_write', 'Invalidated')
             return {"tap": "stopped", "reason": "Approved target not verified at capture"}
         try:
             self.approved_tap(task, target, min(approved_at + 30, captured_at + .25))

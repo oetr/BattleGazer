@@ -227,6 +227,7 @@ class Grant(Usage):
     since: float
     enabled: bool
     automatic: bool = False
+    restricted: bool = False
     blocked: Counter = field(default_factory=Counter)
 
     def info(self, now):
@@ -539,10 +540,14 @@ class Permissions:
             t = replace(t, simultaneous=False)
         if enabled:
             self.prepare(t)
-        if grant.automatic and (enabled is False or t != grant.terms):
-            self.excluded.add((owner, t.kind))
-        elif grant.automatic and enabled and t == self.rules[t.kind]:
-            self.excluded.discard((owner, t.kind))
+        if grant.automatic:
+            # A revision-bound grant already differs from its saved rule before
+            # any user edits. Only an actual tightening survives Pause / Start.
+            grant.restricted |= t != grant.terms
+            if grant.restricted or enabled is False:
+                self.excluded.add((owner, t.kind))
+            elif enabled:
+                self.excluded.discard((owner, t.kind))
         grant.terms = t
         if enabled is not None:
             grant.enabled = enabled

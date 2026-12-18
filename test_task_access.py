@@ -107,6 +107,24 @@ class TaskContracts(unittest.TestCase):
         self.tasks.update(owner, 2, dict(action='configure', code=spec['code']))
         self.assertIsNone(self.p.get(owner, 'mouse_write'))
 
+    def test_pause_start_allows_revision_renewal_but_tightening_does_not(self):
+        self.enterContext(patch('live_tasks.LiveWorker'))
+        self.p.configure('custom', [Terms('task'), Terms('overlay'), Terms('python')])
+        task = self.tasks.start(dict(kind='live', sources=[], monitor=0, code='def on_frame(ctx): pass'))
+        for revision in (1, 2):
+            grant = self.p.require(task.id, 'python')
+            if revision == 2:
+                self.p.manage(grant, total=3)
+            self.p.manage(grant, enabled=False)
+            self.p.manage(grant, enabled=True)
+            result = self.tasks.execute('task_update', dict(id=task.id, revision=revision, change=dict(
+                action='configure', code=f'def on_frame(ctx): return {revision}')))
+            if revision == 1:
+                self.assertNotIn('pending', result)
+                self.assertIsNot(self.p.require(task.id, 'python'), grant)
+        self.assertIsNone(self.p.get(task.id, 'python'))
+        self.assertEqual([t.kind for t in self.p.pending[task.id].terms], ['python'])
+
     def test_saved_access_restores_definition_but_does_not_run_worker(self):
         workers = self.enterContext(patch('live_tasks.LiveWorker'))
         self.p.configure('custom', [Terms('task'), Terms('overlay'), Terms('python')])
@@ -170,6 +188,12 @@ class TaskContracts(unittest.TestCase):
         self.tasks.arm_saved_tap(task)
         grant = self.p.require(task.id, 'keyboard_write')
         self.assertEqual((grant.terms.window, grant.terms.pid), target[:2])
+        result = self.tasks.react(task, 'matched', dict(captured_at=task.approved_at, tap_grant=None))
+        self.assertEqual(result['tap'], 'stopped')
+        d.task_tap.assert_not_called()
+        self.assertIsNone(self.p.get(task.id, 'keyboard_write'))
+        self.tasks.arm_saved_tap(task)
+        self.assertIsNot(self.p.require(task.id, 'keyboard_write'), grant)
         stamp = task.approved_at
         self.assertEqual(self.tasks.react(task, 'matched', dict(captured_at=stamp, tap_grant=(target, stamp))),
                          {'tap': 'sent'})
