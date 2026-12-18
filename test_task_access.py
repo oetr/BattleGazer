@@ -245,6 +245,67 @@ class TaskContracts(unittest.TestCase):
         self.assertIsNone(task.approved_at)
         self.assertEqual(self.p.health('agent')['shared_remaining'], {'keyboard_write': 0})
 
+    def test_restarted_watcher_requires_a_fresh_capture_without_extending_the_tap(self):
+        d = self.desktop
+        monitor = d.control_bridge.access.monitor
+        monitor.open = monitor.sync = Mock()
+        monitor.focused = Mock(return_value=True)
+        now = 100
+        self.tasks.clock = self.p.clock = lambda: now
+        target = d.task_target.return_value = (123, 456, 'Player')
+        tap = Terms.parse(dict(kind='keyboard_write', keys=['x'], operations=['tap'], simultaneous=True))
+        self.p.configure('custom', [Terms('task'), Terms('capture'), tap])
+        task = self.tasks.start(dict(kind='color_watcher', monitor=0, region=[2, 4, 20, 10], color='red', press='x'))
+
+        def capture(monitor, *, request, raw, check_task):
+            check_task()
+            return dict(monitor=monitor, region=request, width=20, height=10, pixel_format='RGBA', captured_at=now)
+
+        d.capture_monitor.side_effect = capture
+        self.tasks.captures = {}
+        old = self.tasks.sample(task)
+        grant = self.p.require(task.id, tap.kind)
+        self.p.manage(grant, enabled=False)
+        self.tasks.arm_saved_tap(task)
+        self.assertIsNone(task.approved_at)
+        self.p.manage(grant, enabled=True)
+        for other in ((321, 456, 'Player'), (123, 654, 'Player')):
+            d.task_target.return_value = other
+            self.tasks.arm_saved_tap(task)
+            self.assertIsNone(task.approved_at)
+        d.task_target.return_value = target
+        now = 129.9
+        self.tasks.captures.clear()
+        fresh = self.tasks.sample(task)
+        self.assertIs(self.p.require(task.id, tap.kind), grant)
+        self.assertEqual(self.tasks.react(task, 'matched', old), {})
+        self.assertEqual(self.tasks.react(task, 'matched', fresh), {'tap': 'sent'})
+        self.assertEqual(self.tasks.react(task, 'matched', fresh), {})
+        d.task_tap.assert_called_once_with(task.spec, target, 130)
+        self.assertEqual(grant.count, 1)
+        self.assertEqual(self.p.health('agent')['shared_remaining'], {'keyboard_write': 0})
+
+    def test_watcher_keeps_stricter_priority_but_cannot_rearm_manual_consent(self):
+        d = self.desktop
+        monitor = d.control_bridge.access.monitor
+        monitor.open = monitor.sync = Mock()
+        target = d.task_target.return_value = (123, 456, 'Player')
+        self.p.configure('custom', [Terms('task'), Terms('capture'), Terms.unrestricted('keyboard_write')])
+        task = self.tasks.start(dict(kind='color_watcher', monitor=0, region=[2, 4, 20, 10], color='red', press='x'))
+        self.tasks.arm_saved_tap(task)
+        grant = self.p.require(task.id, 'keyboard_write')
+        self.p.manage(grant, priority=True)
+        self.tasks.arm_saved_tap(task)
+        self.assertIsNotNone(task.approved_at)
+        self.assertFalse(self.p.require(task.id, 'keyboard_write').terms.simultaneous)
+        self.tasks.approve(task.id, task.revision, target)
+        manual = self.p.require(task.id, 'keyboard_write')
+        self.assertFalse(manual.automatic)
+        self.p.manage(manual, enabled=False)
+        self.p.manage(manual, enabled=True)
+        self.tasks.arm_saved_tap(task)
+        self.assertIsNone(task.approved_at)
+
     def test_last_shared_tap_stops_reporting_active_and_allows_renewal(self):
         self.enterContext(patch('live_tasks.LiveWorker'))
         access = self.desktop.control_bridge.access

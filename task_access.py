@@ -288,16 +288,24 @@ class TaskAccess:
     def arm_saved_tap(self, task):
         p = self.permissions
         rule = p.rules.get('keyboard_write')
-        if (not rule or task.approved_at is not None or (task.id, 'keyboard_write') in p.grants
+        if (not rule or task.approved_at is not None or self.tasks.get(task.id) is not task
                 or task.status != 'running' or not self.permitted(task)):
+            return
+        grant = p.grants.get((task.id, 'keyboard_write'))
+        if grant and (not grant.automatic or grant.request.revision != task.contract_revision or not p.active(grant)):
             return
         target = self.eligible_target(task)
         if not target:
             return
         # Pin the target before capture, just as for one-off consent in Tasks.
         tap = replace(self.watcher_tap(task, target), simultaneous=rule.simultaneous)
-        if not p.cover([tap], task.id, task.contract_revision, task.spec.get('name', task.kind), native_watcher=True):
-            task.target, task.approved_at = target, self.clock()
+        if grant:
+            # Start may reuse a narrower grant, never a different window or PID.
+            if not tap.permits(grant.terms):
+                return
+        elif p.cover([tap], task.id, task.contract_revision, task.spec.get('name', task.kind), native_watcher=True):
+            return
+        task.target, task.approved_at = target, self.clock()
 
     def approve(self, identifier, revision, target):
         task = self.tasks.get(identifier)
@@ -320,7 +328,7 @@ class TaskAccess:
                 g.deny('stale target')
             self.desktop.control_bridge.access.priority(g, time.monotonic_ns())
             self.permissions.check(g)
-            self.desktop.task_tap(task.spec, target, deadline)
+            self.desktop.task_tap(task.spec, target, min(deadline, g.since + g.terms.seconds))
             self.permissions.sent(g)
         finally:
             self.permissions.revoke(task.id, 'keyboard_write', 'Consumed')
