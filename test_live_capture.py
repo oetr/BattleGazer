@@ -34,6 +34,38 @@ class CaptureTests(unittest.TestCase):
         d.sync()
         self.capture = self.enterContext(closing(XCapture(self.name)))
 
+    def test_raw_input_ignores_xtest_and_drains_real_xi_packets(self):
+        from unittest.mock import patch
+        from PySide6.QtWidgets import QApplication
+        from Xlib import X, XK
+        from input_monitor import InputMonitor
+
+        app = QApplication.instance() or QApplication([])
+        seen = []
+        monitor = self.enterContext(closing(InputMonitor(seen.append, self.fail)))
+        with patch.dict(os.environ, DISPLAY=self.name, XDG_SESSION_TYPE='x11'):
+            monitor.open()
+        d = self.display
+        key = d.keysym_to_keycode(XK.XK_Right)
+        def sequence():
+            d.xtest_fake_input(X.KeyPress, key)
+            d.xtest_fake_input(X.MotionNotify, x=20, y=15)
+            d.xtest_fake_input(X.ButtonPress, 1)
+            d.sync()
+            monitor.sync()
+        sequence()
+        self.assertFalse(seen)
+        d.xtest_fake_input(X.KeyRelease, key)
+        d.xtest_fake_input(X.ButtonRelease, 1)
+        d.sync()
+        monitor.sync()
+        # Xvfb has no physical source. Exercise the same packets through the physical branch.
+        monitor.sources = dict.fromkeys(monitor.sources, False)
+        sequence()
+        self.assertEqual(monitor.down, {'keyboard': {'right'}, 'mouse': {'left'}})
+        self.assertIn('keyboard', seen)
+        self.assertGreaterEqual(seen.count('mouse'), 2)
+
     def test_covered_client_follows_resize_and_rejects_retargeting(self):
         self.assertEqual(list_windows(self.name), [dict(window=self.app.id, pid=self.pid, title='Movie',
                                                        width=80, height=60)])
