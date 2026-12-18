@@ -73,6 +73,24 @@ class LiveTests(unittest.TestCase):
         self.wait(lambda: one.id in self.manager.layers)
         self.assertEqual(self.manager.tasks[one.id].revision, 2)
 
+    def test_window_crops_share_a_bounded_read_with_client_local_coordinates(self):
+        def capture(requests, excluded):
+            self.assertEqual(requests, {(42, 80): QRect(17, 8, 6, 3)})
+            image = canvas(6, 3)
+            image.setPixelColor(0, 0, QColor('blue'))
+            image.setPixelColor(5, 2, QColor('yellow'))
+            return {(42, 80): image}
+
+        self.backend.grab.side_effect = capture
+        source = dict(window=42, pid=80)
+        task = self.manager.start(dict(self.spec, output=[0, 0, 2, 1], sources=[
+            dict(source, name='left', region=[17, 8, 1, 1]),
+            dict(source, name='right', region=[22, 10, 1, 1])], views=[
+                dict(source='left', rect=[0, 0, 1, 1]), dict(source='right', rect=[1, 0, 1, 1])]))
+        self.wait(lambda: task.asset)
+        self.assertEqual(task.asset.pixelColor(0, 0), QColor('blue'))
+        self.assertEqual(task.asset.pixelColor(1, 0), QColor('yellow'))
+
     def test_hidden_drawing_contributes_no_pixels_until_shown(self):
         ink = self.manager.start(dict(kind='drawing', monitor=0, elements=[
             dict(type='line', x1=0, x2=20, y1=5, y2=5, stroke_width=6, color='blue')]))

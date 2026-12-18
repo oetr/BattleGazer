@@ -134,16 +134,21 @@ def _requests(streams, screens):
     for stream in streams:
         for src in stream.task.spec['sources']:
             if 'window' in src:
-                requests[src['window'], src['pid']] = None
+                key = src['window'], src['pid']
+                region = QRect(*src['region']) if 'region' in src else None
             elif 'desktop' in capture_options(src)[0]:
-                monitor = src['monitor']
+                key = src['monitor']
                 region = _region(src, screens)
-                requests[monitor] = requests.get(monitor, QRect()).united(region)
+            else:
+                continue
+            # A whole client has no fixed size and subsumes any crops of that client.
+            previous = requests.get(key, QRect())
+            requests[key] = None if previous is None or region is None else previous.united(region)
     return requests
 
 
 class FrameBatch:
-    """One read per window or union of requested regions per monitor, before layer selection."""
+    """Read the bounds of requested regions once per window or monitor, before layer selection."""
     def __init__(self, streams, screens, scene):
         self.streams = streams
         self.screens = screens
@@ -169,7 +174,9 @@ class FrameBatch:
             if window:
                 crop = QRect(*src['region']) if 'region' in src else image.rect()
             else:
-                crop = _region(src, self.screens).translated(-self.requests[key].topLeft())
+                crop = _region(src, self.screens)
+            if self.requests[key] is not None:
+                crop = crop.translated(-self.requests[key].topLeft())
             if not image.rect().contains(crop):
                 raise ValueError('Live source crop no longer fits')
             if image.rect() != crop:

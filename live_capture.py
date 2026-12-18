@@ -209,7 +209,7 @@ class XCapture:
             np.frombuffer(image.bits(), np.uint8)[3::4] = 255
         return image
 
-    def window(self, xid, pid):
+    def window(self, xid, pid, region=None):
         from Xlib import X
 
         self._events()
@@ -223,7 +223,12 @@ class XCapture:
         if attrs.map_state != X.IsViewable or attrs.visual not in self.visuals:
             raise ValueError("Live window is minimized or has an unsupported visual")
         g = window.get_geometry()
-        return self._read(self._pixmap(window, g), QRect(g.border_width, g.border_width, g.width, g.height))
+        bounds = QRect(0, 0, g.width, g.height)
+        # A resize can invalidate one crop without invalidating others in the batch.
+        crop = bounds if region is None else bounds.intersected(region)
+        if crop.isEmpty():
+            raise ValueError('Live source crop no longer fits')
+        return self._read(self._pixmap(window, g), crop.translated(g.border_width, g.border_width))
 
     def desktop(self, rect, excluded, *, used=None):
         """Recompose the stack without the overlay. Never sample our own presented pixels."""
@@ -294,8 +299,8 @@ class XCapture:
         for key, rect in requests.items():
             for attempt in range(2):
                 try:
-                    if rect is None:
-                        result[key] = self.window(*key)
+                    if isinstance(key, tuple):
+                        result[key] = self.window(*key, region=rect)
                     else:
                         self.monitor_windows[key] = set()
                         result[key] = self.desktop(rect, excluded, used=self.monitor_windows[key])

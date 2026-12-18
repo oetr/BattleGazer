@@ -66,6 +66,21 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(after[0].pixelColor(0, 0), QColor('lime'))
         self.assertEqual(after[client].pixelColor(10, 5), QColor('lime'))
 
+    def test_window_crop_reads_only_requested_client_pixels(self):
+        client = self.app.id, self.pid
+        self.app.configure(border_width=2)
+        self.display.sync()
+        self.capture.window(*client)
+        gc = self.app.create_gc(foreground=0x00ff00)
+        self.app.fill_rectangle(gc, 25, 12, 5, 5)
+        gc.free()
+        self.display.sync()
+        self.capture.read_budget = 25
+        crop = self.capture.window(*client, region=QRect(25, 12, 5, 5))
+        self.assertEqual(crop.rect(), QRect(0, 0, 5, 5))
+        self.assertEqual(crop.pixelColor(0, 0), QColor('lime'))
+        self.assertEqual(crop.pixelColor(4, 4), QColor('lime'))
+
     def test_frames_outlive_shared_buffer_reuse_growth_and_fallback(self):
         shared = self.capture.shm
         first = self.capture.desktop(QRect(20, 10, 4, 4), set())
