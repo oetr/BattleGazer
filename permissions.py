@@ -1,0 +1,307 @@
+"""Session-only, desktop-thread authority. Only the native UI decides requests."""
+
+from collections import Counter, deque
+from dataclasses import dataclass, field, replace
+import time
+import uuid
+
+from desktop_control import ToolProfile, key_identity
+
+
+AGENT = 'agent'
+WRITES = {'keyboard_write', 'mouse_write'}
+INPUT = WRITES | {'keyboard_read', 'mouse_read'}
+NAMES = dict(keyboard_read='Read keyboard', keyboard_write='Press keys',
+             mouse_read='Read mouse', mouse_write='Control mouse', capture='Capture screen',
+             overlay='Draw overlays', windows='List window titles and IDs',
+             python='Execute sandboxed Python', task='Run background task',
+             microphone='Send microphone audio for transcription', gaze='Use cameras and share gaze position')
+OPERATIONS = dict(keyboard_write={'tap', 'hold', 'type'}, mouse_write={'move', 'click', 'hold', 'scroll'},
+                  mouse_read={'position', 'motion', 'buttons', 'scroll'})
+
+
+def number(value, name, minimum=1, maximum=2**31 - 1):
+    if type(value) is not int or not minimum <= value <= maximum:
+        raise ValueError(f'{name} must be an integer in {minimum}..{maximum}')
+    return value
+
+
+def choices(values, name, allowed=None):
+    if not isinstance(values, list) or not 1 <= len(values) <= 64:
+        raise ValueError(f'Specify a nonempty {name} list')
+    if not all(isinstance(v, str) and v.isascii() and v.isprintable() and 0 < len(v) <= 40
+               and (allowed is None or v in allowed) for v in values):
+        raise ValueError(f'Invalid {name}')
+    return tuple(sorted(set(values)))
+
+
+@dataclass(frozen=True)
+class Terms:
+    kind: str
+    seconds: int = 0
+    monitor: int | None = None
+    region: tuple = ()
+    window: int | None = None
+    pid: int | None = None
+    keys: tuple = ()
+    operations: tuple = ()
+    rate: int = 0
+    total: int = 0
+    hold_ms: int = 0
+    simultaneous: bool = False
+    detail: str = ''  # Computed locally for a fixed task revision, never request prose.
+
+    @classmethod
+    def parse(cls, raw):
+        if not isinstance(raw, dict) or not isinstance(raw.get('kind'), str) or raw['kind'] not in NAMES:
+            raise ValueError('Unknown permission')
+        kind = raw['kind']
+        fields = {'kind', 'seconds'}
+        values = dict(kind=kind, seconds=number(raw.get('seconds', 0), 'seconds', 0, 86400))
+        if kind in INPUT | {'capture'} and ('window' in raw or 'pid' in raw):
+            fields.update(('window', 'pid'))
+            values.update(window=number(raw.get('window'), 'window', 1, 0xffffffff), pid=number(raw.get('pid'), 'pid'))
+        elif kind in ('overlay', 'capture') and 'monitor' in raw:
+            fields.add('monitor')
+            values['monitor'] = number(raw['monitor'], 'monitor', 0, 65535)
+            if kind == 'capture' and 'region' in raw:
+                fields.add('region')
+                rect = raw['region']
+                if not isinstance(rect, list) or len(rect) != 4:
+                    raise ValueError('Expected [x,y,width,height]')
+                values['region'] = tuple(number(v, 'coordinate', int(i >= 2)) for i, v in enumerate(rect))
+        if kind.startswith('keyboard'):
+            fields.add('keys')
+            keys = choices(raw.get('keys'), 'keys')
+            if keys != ('*',) and any(k == '*' or k.strip() != k or key_identity(k) is None for k in keys):
+                raise ValueError('Use named keys, characters or ["*"] for all keys')
+            values['keys'] = keys
+        if kind in OPERATIONS:
+            fields.add('operations')
+            values['operations'] = choices(raw.get('operations'), 'operations', OPERATIONS[kind])
+            if 'type' in values['operations'] and values['keys'] != ('*',):
+                raise ValueError('Typing requires all keys')
+        if kind in WRITES | {'capture', 'python'}:
+            fields.update(('rate', 'total'))
+            values.update(rate=number(raw.get('rate', 1), 'rate', 1, 360),
+                          total=number(raw.get('total', 1), 'total'))
+        if kind in WRITES:
+            if 'hold' in values['operations']:
+                fields.add('hold_ms')
+                values['hold_ms'] = number(raw.get('hold_ms'), 'hold_ms', 1, 1000)
+            fields.add('simultaneous')
+            if type(raw.get('simultaneous', False)) is not bool:
+                raise ValueError('Expected boolean simultaneous')
+            values['simultaneous'] = raw.get('simultaneous', False)
+        if set(raw) - fields:
+            raise ValueError(f'Unexpected terms for {kind}: {sorted(set(raw) - fields)}')
+        return cls(**values)
+
+    @property
+    def continuous(self):
+        return self.kind in WRITES and (self.total != 1 or 'hold' in self.operations)
+
+    def describe(self):
+        parts = [NAMES[self.kind]]
+        if self.keys:
+            parts.append('ALL keys (including sensitive typing)' if self.keys == ('*',) else ', '.join(self.keys))
+        if self.operations:
+            parts.append(', '.join(self.operations))
+        if self.window is not None:
+            parts.append(f'window {self.window:#x} / PID {self.pid}' + (' while focused' if self.kind in INPUT else ''))
+        elif self.monitor is not None:
+            parts.append(f'monitor {self.monitor}' + (f' crop {self.region}' if self.region else ''))
+        elif self.kind in INPUT | {'capture', 'overlay'} and not self.detail:
+            parts.append('desktop-wide')
+        if self.detail:
+            parts.append(self.detail)
+        if self.hold_ms:
+            parts.append(f'holds up to {self.hold_ms} ms')
+        if self.total:
+            parts.append('once' if self.total == 1 else f'{self.rate}/s, {self.total} total')
+        if self.kind in WRITES:
+            parts.append('alongside you' if self.simultaneous else 'yields to you + 1s')
+        parts.append(f'{self.seconds}s or exit' if self.seconds else 'until exit')
+        return ' · '.join(parts)
+
+
+@dataclass(frozen=True)
+class Request:
+    id: str
+    owner: str
+    revision: int
+    label: str
+    terms: tuple[Terms, ...]
+
+
+@dataclass
+class Grant:
+    id: str
+    request: Request
+    terms: Terms
+    since: float
+    enabled: bool
+    count: int = 0
+    recent: deque = field(default_factory=deque)
+    blocked: Counter = field(default_factory=Counter)
+
+    def rate(self, now):
+        while self.recent and self.recent[0] <= now - 1:
+            self.recent.popleft()
+        return len(self.recent)
+
+    def info(self, now):
+        t = self.terms
+        return dict(id=self.id, owner=self.request.owner, kind=t.kind, terms=t.describe(),
+                    enabled=self.enabled, total=self.count, last_second=self.rate(now),
+                    remaining_s=max(0, round(self.since+t.seconds-now, 1)) if t.seconds else None,
+                    blocked=dict(self.blocked))
+
+    def deny(self, reason):
+        self.blocked[reason] += 1
+        raise PermissionError(reason)
+
+
+class Permissions:
+    def __init__(self, profile, python_mode=None, clock=time.monotonic):
+        self.profile, self.python_mode, self.clock = profile, python_mode, clock
+        self.pending = {}
+        self.grants = {}
+        self.history = deque(maxlen=512)
+        self.version = 0
+        self.changed = lambda owner, kind, event: None
+        self.current = lambda request: request.owner == AGENT
+        self.prepare = lambda terms: None
+        self.usage = {}
+
+    def _record(self, request, event, grant=None):
+        self.version += 1
+        self.history.append(dict(at=time.strftime('%H:%M:%S'), event=event, owner=request.owner,
+                                 label=request.label, request=request.id,
+                                 contracts=[grant.terms.describe()] if grant else [t.describe() for t in request.terms],
+                                 usage=grant.info(self.clock()) if grant else None))
+
+    def propose(self, terms, owner=AGENT, revision=0, label='Main agent'):
+        self.expire()
+        terms = tuple(terms)
+        if not terms or len(terms) > len(NAMES) or len({t.kind for t in terms}) != len(terms):
+            raise ValueError('Request each permission once')
+        for t in terms:
+            if self.profile is not ToolProfile.DESKTOP and t.kind not in (
+                    {'microphone', 'task', 'overlay'} if self.profile is ToolProfile.COMPANION else {'microphone'}):
+                raise ValueError('Permission unavailable in this profile')
+            if t.kind == 'python' and not self.python_mode or owner == AGENT and t.kind == 'task':
+                raise ValueError('Permission unavailable; tasks require a defined recipient')
+            if owner != AGENT and t.kind in WRITES and self.python_mode != 'control':
+                raise ValueError('Task control requires the control sandbox')
+        previous = self.pending.get(owner)
+        if previous:
+            if previous.revision == revision and previous.terms == terms:
+                return previous
+            raise ValueError('A request is already pending for this recipient')
+        request = Request(uuid.uuid4().hex, owner, revision, label, terms)
+        if not self.current(request):
+            raise ValueError('Stale permission request')
+        self.pending[owner] = request
+        self._record(request, 'Pending')
+        self.changed(owner, None, 'Pending')
+        return request
+
+    def decide(self, request, selected):
+        if self.pending.get(request.owner) is not request or not self.current(request):
+            raise ValueError('Request is no longer current')
+        if not set(selected) <= set(request.terms) or len(selected) != len(set(selected)):
+            raise ValueError('Not requested')
+        for t in selected:
+            self.prepare(t)
+        del self.pending[request.owner]
+        status = 'Rejected' if not selected else 'Granted' if len(selected) == len(request.terms) else 'Partially granted'
+        self._record(request, status)
+        for t in selected:
+            key = request.owner, t.kind
+            self.revoke(*key, 'Replaced')
+            g = Grant(uuid.uuid4().hex, request, t, self.clock(), not t.continuous)
+            self.grants[key] = g
+            self._record(request, 'Ready' if not g.enabled else 'Allowed', g)
+        self.changed(request.owner, None, status)
+
+    def invalidate(self, owner=None):
+        for key, req in list(self.pending.items()):
+            if owner is None or key == owner:
+                del self.pending[key]
+                self._record(req, 'Invalidated')
+        for key in list(self.grants):
+            if owner is None or key[0] == owner:
+                self.revoke(*key)
+
+    def revoke(self, owner, kind, reason='Revoked'):
+        grant = self.grants.pop((owner, kind), None)
+        if grant:
+            self._record(grant.request, reason, grant)
+            self.changed(owner, kind, reason)
+
+    def expire(self):
+        now = self.clock()
+        for key, grant in list(self.grants.items()):
+            if grant.terms.seconds and now >= grant.since + grant.terms.seconds:
+                self.revoke(*key, 'Expired')
+
+    def manage(self, grant, *, enabled=None, rate=None, total=None, priority=False):
+        self.expire()
+        owner, t = grant.request.owner, grant.terms
+        if self.grants.get((owner, t.kind)) is not grant:
+            raise ValueError('Stale grant')
+        if rate is not None:
+            t = replace(t, rate=number(rate, 'rate', 1, t.rate))
+        if total is not None:
+            t = replace(t, total=number(total, 'total', 1, t.total))
+        if priority:
+            t = replace(t, simultaneous=False)
+        if enabled:
+            self.prepare(t)
+        grant.terms = t
+        if enabled is not None:
+            grant.enabled = enabled
+        event = 'Restricted' if enabled is None else 'Started' if enabled else 'Paused'
+        self._record(grant.request, event, grant)
+        if t.total and grant.count >= t.total:
+            self.revoke(owner, t.kind, 'Consumed')
+        else:
+            self.changed(owner, t.kind, event)
+
+    def get(self, owner, kind):
+        g = self.grants.get((owner, kind))
+        if g and g.enabled and (not g.terms.seconds or self.clock() < g.since + g.terms.seconds):
+            return g
+
+    def require(self, owner, kind):
+        grant = self.get(owner, kind)
+        if not grant:
+            raise PermissionError(f'{kind} permission required or paused for {owner}')
+        return grant
+
+    def charge(self, g, amount=1):
+        t, now = g.terms, self.clock()
+        if self.require(g.request.owner, t.kind) is not g:
+            raise PermissionError('Stale grant')
+        if t.total and g.count + amount > t.total:
+            g.deny('total limit')
+        if t.rate and g.rate(now) + amount > t.rate:
+            g.deny('rate limit')
+        g.count += amount
+        if t.rate:
+            g.recent.extend([now] * amount)
+
+    def finish(self, g):
+        if g and g.terms.total and g.count >= g.terms.total:
+            key = g.request.owner, g.terms.kind
+            if self.grants.get(key) is g:
+                self.revoke(*key, 'Consumed')
+
+    def health(self, owner):
+        self.expire()
+        now = self.clock()
+        req = self.pending.get(owner)
+        return dict(owner=owner, grants=[g.info(now) for (who, _), g in self.grants.items() if who == owner],
+                    pending=[t.describe() for t in req.terms] if req else [],
+                    last_decision=next((e for e in reversed(self.history) if e['owner'] == owner), None))
