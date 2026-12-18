@@ -424,7 +424,6 @@ class InputMonitor(QObject):
         for key in frozen:
             if reader := self.readers.get(key):
                 reader.frozen = True
-                reader.contacts.clear()
                 active[key] = reader.grant
         for key in self.readers.keys() - active.keys():
             del self.readers[key]
@@ -505,12 +504,15 @@ class InputMonitor(QObject):
         self.takeover(device)
         for reader in self.readers.values():
             t = reader.grant.terms
-            if reader.frozen or t.kind != device + '_read' or not self.allowed(t, name):
+            if t.kind != device + '_read':
+                continue
+            # A frozen reader may lose a verified hold, never acquire a new one.
+            if t.window and value is False and reader.contacts.pop(source, None) != name:
+                continue
+            if reader.frozen or not self.allowed(t, name):
                 continue
             if t.window:
                 if reader.grabbed or repeat or name == 'motion' and self.down['mouse']:
-                    continue
-                if value is False and reader.contacts.pop(source, None) != name:
                     continue
                 if device == 'keyboard' and delivered != t.window:
                     continue

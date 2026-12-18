@@ -56,6 +56,36 @@ class PhysicalInput(unittest.TestCase):
             self.now += 1
             self.assertFalse(self.m.yielding(device, self.now))
 
+    def test_scoped_retry_preserves_only_uninterrupted_verified_holds(self):
+        p = Permissions(ToolProfile.DESKTOP)
+        terms = [Terms('keyboard_read', window=5, pid=8, keys=('right',)),
+                 Terms('mouse_read', window=5, pid=8, operations=('buttons',))]
+        p.decide(p.propose(terms), terms)
+        grants = list(p.grants.values())
+        self.m.focused = lambda t, pointer: True
+        self.m.subscribe(grants)
+        self.m.delivery = SimpleNamespace(active=True, windows={5: 8})
+
+        for g, device, key in zip(grants, ('keyboard', 'mouse'), ('right', 'left')):
+            def edge(pressed):
+                self.m.record(device, key, pressed, (1, 2), delivered=5)
+
+            for interruption in ('none', 'repress', 'focus'):
+                with self.subTest(device=device, interruption=interruption):
+                    edge(True)
+                    self.m.subscribe([], frozen={r.id for r in grants})
+                    if interruption == 'repress':
+                        edge(False)
+                        edge(True)
+                    elif interruption == 'focus':
+                        self.m.boundary(5)
+                    self.m.subscribe(grants)
+                    held = interruption == 'none'
+                    self.assertEqual(self.m.read(g), dict(pressed=[key] if held else [],
+                                     events=[] if interruption == 'focus' else [(key, True)]))
+                    edge(False)
+                    self.assertEqual(self.m.read(g), dict(pressed=[], events=[(key, False)] if held else []))
+
     def test_tightening_filters_already_buffered_events(self):
         p = Permissions(ToolProfile.DESKTOP)
         both = Terms.parse(dict(kind='keyboard_read', keys=['left', 'right']))
