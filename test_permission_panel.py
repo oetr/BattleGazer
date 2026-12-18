@@ -272,6 +272,24 @@ class NativeConsent(unittest.TestCase):
         self.assertFalse(grant.enabled)
         self.assertFalse(self.button('Start mouse control').isEnabled())
 
+    def test_history_expands_the_matching_grant_not_a_neighbour_with_the_same_time(self):
+        terms = [self.tap, Terms('microphone')]
+        self.p.decide(self.p.propose(terms), terms)
+        self.p.manage(self.p.grants[AGENT, 'keyboard_write'], total=3)
+        self.panel.show_page('History')
+        self.app.processEvents()
+        self.assertNotIn('Revoke all', [b.text() for b in self.panel.findChildren(QPushButton)])
+        def expanded():
+            return [l.text() for l in self.panel.findChildren(QLabel) if l.isVisible() and 'Before:' in l.text()]
+        self.assertFalse(expanded())
+        self.button('Details').click()
+        self.p.revoke(AGENT, 'microphone')
+        self.panel.refresh()
+        self.app.processEvents()
+        change, = expanded()
+        self.assertIn('100 total', change)
+        self.assertIn('3 total', change)
+
     def test_start_identifies_its_permission_without_the_group_heading(self):
         self.window.resize(480, 400)
         terms = [Terms('microphone'), Terms('gaze')]

@@ -65,6 +65,29 @@ def usage(info, quota=None):
     return ' · '.join(parts)
 
 
+def history_events(records):
+    previous = {}
+    for event in records:
+        if event['event'] == 'Pending':
+            continue
+        info = event['usage']
+        contracts = '\n'.join(event['contracts'])
+        if info:
+            name = permission_name(info['kind'])
+            before = previous.get(info['id'])
+            previous[info['id']] = contracts
+            if before and before != contracts:
+                contracts = f'Before: {before}\nAfter: {contracts}'
+            details = contracts + '\n' + usage(info)
+        else:
+            count = len(event['contracts'])
+            name = '1 permission' if count == 1 else f'{count} permissions'
+            details = 'Requested:\n' + contracts
+        who = 'Main agent' if event['owner'] == AGENT else f"{event['label']} · Task {event['owner'][:10]}"
+        action = 'Approved, paused' if event['event'] == 'Ready' else event['event']
+        yield event, f'{name}  ·  {action}\n{who}', details
+
+
 class LimitSpinBox(QSpinBox):
     def __init__(self):
         super().__init__()
@@ -282,6 +305,8 @@ class PermissionPanel(ConversationPanel):
         self.deferred = set()
         self.request_owner = None
         self.footer = None
+        self.history_limit = 40
+        self.expanded_events = {}
         self.drafts = {}
         self.detail = None
         self.version = None
@@ -418,13 +443,7 @@ class PermissionPanel(ConversationPanel):
                     self.button(row, 'Next request →', advance)
                 self.request(layout, request)
         elif page == 'History':
-            for e in reversed(p.history):
-                if e['event'] == 'Pending':
-                    continue
-                label(layout, f"{e['at']} · {e['event']} · {e['owner'][:10]} · {e['label']}", 'title')
-                label(layout, '\n'.join(e['contracts']), 'muted')
-                if e['usage']:
-                    label(layout, usage(e['usage']))
+            self.history(layout)
         elif ready:
             box = card(layout)
             label(box, permission_name(ready.terms.kind), 'title')
@@ -453,6 +472,44 @@ class PermissionPanel(ConversationPanel):
     def defer(self, obj):
         self.deferred.add(obj.id)
         self.show_page(None)
+
+    def history(self, layout):
+        label(layout, 'Access history', 'title')
+        events = list(history_events(self.store.history))
+        if not events:
+            label(layout, 'No permission decisions this session.', 'muted')
+            return
+        # Timestamps can repeat within a second. Only expand the original record.
+        self.expanded_events = {id(e): e for e, _, _ in events if id(e) in self.expanded_events}
+        for event, summary, details in reversed(events[-self.history_limit:]):
+            row = line(layout)
+            label(row, event['at'], 'muted').setWordWrap(False)
+            label(row, summary)
+            row.setStretch(1, 1)
+            toggle = QPushButton('Details')
+            toggle.setProperty('role', 'disclosure')
+            toggle.setAccessibleName('Details: ' + summary)
+            toggle.setCheckable(True)
+            row.addWidget(toggle)
+            detail = label(layout, details, 'muted')
+            detail.hide()
+
+            def expand(checked, record=event, widget=detail):
+                if checked:
+                    self.expanded_events[id(record)] = record
+                else:
+                    self.expanded_events.pop(id(record), None)
+                widget.setVisible(checked)
+
+            toggle.toggled.connect(expand)
+            toggle.setChecked(id(event) in self.expanded_events)
+        if len(events) > self.history_limit:
+            def earlier():
+                self.history_limit += 40
+                position = self.scroll.verticalScrollBar().value()
+                self.refresh(force=True)
+                self.scroll.verticalScrollBar().setValue(position)
+            self.button(layout, 'Show older events', earlier)
 
     def request(self, layout, req):
         if req.owner == AGENT:
