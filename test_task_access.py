@@ -195,6 +195,43 @@ class TaskContracts(unittest.TestCase):
         self.assertEqual(self.p.require(task.id, 'python').terms.total, 2)
         workers.assert_called_once()
 
+    def test_rejected_device_recovery_closes_only_unowned_monitoring(self):
+        access = self.desktop.control_bridge.access
+        monitor = access.monitor
+        displays = []
+
+        def open_monitor():
+            if monitor.display is None:
+                monitor.display = Mock()
+                displays.append(monitor.display)
+
+        monitor.open = open_monitor
+        monitor.sync = Mock()
+        self.desktop.gaze_enabled = False
+        gaze = Terms('gaze')
+        read = Terms('keyboard_read', keys=('right',))
+        mouse = Terms('mouse_read', operations=('scroll',))
+        self.p.configure('custom', [read, mouse, gaze])
+        access.lost()
+        pending = self.p.propose([Terms('overlay')])
+        version = self.p.version
+        with self.assertRaisesRegex(ValueError, 'already pending'):
+            self.p.propose([read, gaze])
+        self.assertIsNone(monitor.display)
+        displays[-1].close.assert_called_once()
+        self.assertFalse(self.p.grants)
+        self.assertEqual(self.p.version, version)
+
+        self.assertIsNone(self.p.propose([mouse]))
+        monitor.record('mouse', 'scroll', 5)
+        with self.assertRaisesRegex(ValueError, 'already pending'):
+            self.p.propose([gaze, read])
+        self.assertIs(self.p.pending['agent'], pending)
+        displays[-1].close.assert_not_called()
+        self.assertEqual(access.read('agent', 'mouse')['events'], [('scroll', 5)])
+        reply = access.command('request_permissions', dict(permissions=[read.rule_data()]))
+        self.assertEqual(reply['activated'], ['keyboard_read'])
+
     def test_saving_access_notifies_only_outstanding_requests_and_starts_once(self):
         workers = self.enterContext(patch('live_tasks.LiveWorker'))
         spec = dict(kind='live', sources=[], monitor=0, code='def on_frame(ctx): pass')

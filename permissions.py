@@ -260,6 +260,7 @@ class Permissions:
         self.decision = lambda owner, event: None
         self.current = lambda request: request.owner == AGENT
         self.prepare = lambda terms: None
+        self.discard_preparation = lambda: None
         self.cutoff = {}
 
     @property
@@ -384,9 +385,16 @@ class Permissions:
                 unavailable.append(t.kind)
         if unavailable:
             missing = tuple(t for t in req.terms if t in missing or t.kind in unavailable)
-            self._check_pending(pending, revision, missing)
+            try:
+                self._check_pending(pending, revision, missing)
+            except ValueError:
+                self.discard_preparation()
+                raise
             for kind in unavailable:
                 self._record(replace(req, terms=(selected.pop(kind),)), 'Unavailable')
+            if not selected:
+                # No grant notification will reconcile a partially opened backend.
+                self.discard_preparation()
         for t in selected.values():
             self._grant(req, t, automatic=True)
         if owner != AGENT and selected.keys() <= WRITES:
@@ -573,7 +581,11 @@ class Permissions:
         if priority:
             t = replace(t, simultaneous=False)
         if enabled:
-            self.prepare(t)
+            try:
+                self.prepare(t)
+            except Exception:
+                self.discard_preparation()
+                raise
         if grant.automatic:
             # A revision-bound grant already differs from its saved rule before
             # any user edits. Only an actual tightening survives Pause / Start.

@@ -24,6 +24,7 @@ class DesktopAccess:
         self.sandbox_timers = set()
         self.updated = lambda owner, kind, event: None
         p.prepare = self.prepare
+        p.discard_preparation = self.refresh_inputs
         p.changed = self.changed
         p.decision = self.decision
 
