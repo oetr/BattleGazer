@@ -180,6 +180,35 @@ class TaskContracts(unittest.TestCase):
         self.assertEqual(workers.call_count, 2)
         self.assertIn(owner, self.tasks.live.streams)
 
+    def test_retry_after_resume_keeps_revoked_python_pending_when_keyboard_recovers(self):
+        self.enterContext(patch('live_tasks.LiveWorker'))
+        access = self.desktop.control_bridge.access
+        access.monitor.open = Mock(side_effect=ConnectionError('offline'))
+        access.monitor.sync = Mock()
+        read = Terms('keyboard_read', keys=('left',))
+        self.p.configure('custom', [Terms('task'), Terms('overlay'), Terms('python'), read])
+        spec = dict(kind='live', sources=[], monitor=0, code='def on_frame(ctx): pass', inputs=[read.rule_data()])
+        owner = self.tasks.execute('task_start', dict(spec=spec))['id']
+        self.tasks.update(owner, 1, dict(action='pause'))
+        self.p.revoke(owner, 'python')
+        self.tasks.update(owner, 2, dict(action='resume'))
+        offer = self.p.pending[owner]
+        self.assertEqual([t.kind for t in offer.terms], ['keyboard_read', 'python'])
+        version = self.p.version
+        args = dict(recipient=owner, permissions=[])
+        retry = access.command('request_permissions', args)
+        self.assertEqual((retry['pending'], retry['activated']), (offer.id, []))
+        self.assertIs(self.p.pending[owner], offer)
+        self.assertEqual(self.p.version, version)
+
+        access.monitor.open.side_effect = None
+        recovered = access.command('request_permissions', args)
+        self.assertEqual((recovered['pending'], recovered['activated']), (offer.id, ['keyboard_read']))
+        self.assertEqual(self.p.pending[owner].terms, (offer.terms[1],))
+        self.assertNotIn(owner, self.tasks.live.streams)
+        with self.assertRaises(ValueError):
+            self.p.decide(offer, offer.terms)
+
     def test_resume_preserves_narrow_offer_and_renews_only_missing_kinds(self):
         workers = self.enterContext(patch('live_tasks.LiveWorker'))
         self.p.configure('custom', [Terms('task'), Terms('overlay')])

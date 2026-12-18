@@ -328,15 +328,21 @@ class Permissions:
         self.cover([t for k, t in self.rules.items() if k not in ('microphone', 'gaze', 'task')])
         for owner, req in list(self.pending.items()):
             remaining = self.cover(req.terms, owner, req.revision, req.label)
-            if remaining != req.terms:
-                if remaining:
-                    self.pending[owner] = replace(req, terms=remaining)
-                else:
-                    del self.pending[owner]
-                    self._record(req, 'Granted')
-                    self.decision(owner, 'Granted')
-                self.version += 1
+            self._resolve_pending(req, set(req.terms) - set(remaining))
         self.refresh_tasks()
+
+    def _resolve_pending(self, request, covered):
+        # Preserve the native offer's order and identity unless its contents change.
+        remaining = tuple(t for t in request.terms if t not in covered)
+        if remaining == request.terms:
+            return
+        if remaining:
+            self.pending[request.owner] = replace(request, terms=remaining)
+        else:
+            del self.pending[request.owner]
+            self._record(request, 'Granted')
+            self.decision(request.owner, 'Granted')
+        self.version += 1
 
     def _coverage(self, req, native_watcher):
         if self.paused or not self.rules or not self.current(req):
@@ -366,16 +372,21 @@ class Permissions:
         return tuple(missing), selected
 
     @staticmethod
-    def _check_pending(previous, revision, missing):
-        # Resume appends to the native offer; a retry derives the same terms in task order.
-        if previous and missing and (previous.revision != revision or set(previous.terms) != set(missing)):
+    def _check_pending(previous, requested, missing):
+        if not previous:
+            return
+        if not missing and {t.kind for t in previous.terms}.isdisjoint(t.kind for t in requested):
+            return  # Unrelated saved access needs no change to the open offer.
+        # A retry must include the complete offer. Some of it may be covered by
+        # saved rules, but which devices are available is only known after preparation.
+        if not set(missing) <= set(previous.terms) <= set(requested):
             raise ValueError('A request is already pending for this recipient')
 
     def cover(self, terms, owner=AGENT, revision=0, label='Main agent', *, native_watcher=False, pending=None):
         """Issue new revision-bound grants only for the parts covered by native rules."""
         req = Request(uuid.uuid4().hex, owner, revision, label, tuple(terms))
         missing, selected = self._coverage(req, native_watcher)
-        self._check_pending(pending, revision, missing)
+        self._check_pending(pending, req.terms, missing)
         # A backend failure can change which terms need consent. Resolve that
         # conflict before publishing any grants, history or operation cutoffs.
         unavailable = []
@@ -387,12 +398,14 @@ class Permissions:
         if unavailable:
             missing = tuple(t for t in req.terms if t in missing or t.kind in unavailable)
             try:
-                self._check_pending(pending, revision, missing)
+                self._check_pending(pending, req.terms, missing)
             except ValueError:
                 self.discard_preparation()
                 raise
             for kind in unavailable:
-                self._record(replace(req, terms=(selected.pop(kind),)), 'Unavailable')
+                failed = selected.pop(kind)
+                if not pending:
+                    self._record(replace(req, terms=(failed,)), 'Unavailable')
             if not selected:
                 # No grant notification will reconcile a partially opened backend.
                 self.discard_preparation()
@@ -434,9 +447,9 @@ class Permissions:
             if owner != AGENT and t.kind in WRITES and self.python_mode != 'control' and not native_watcher:
                 raise ValueError('Task control requires the control sandbox')
         previous = self.pending.get(owner)
+        if previous and (previous.revision != revision or not self.current(previous)):
+            raise ValueError('Stale permission request')
         if resume and previous:
-            if previous.revision != revision or not self.current(previous):
-                raise ValueError('Stale permission request')
             offered = {t.kind for t in previous.terms}
             additions = self.cover([t for t in terms if t.kind not in offered], owner, revision, label)
             if not additions:
@@ -444,13 +457,16 @@ class Permissions:
             # Keep the native editor's drafts, but reject decisions on the old form.
             return self._pend(replace(previous, terms=previous.terms + additions))
         if native_watcher:
-            self._check_pending(previous, revision, terms)
+            self._check_pending(previous, terms, terms)
         else:
-            terms = self.cover(terms, owner, revision, label, pending=previous)
-            if not terms:
+            missing = self.cover(terms, owner, revision, label, pending=previous)
+            if previous:
+                self._resolve_pending(previous, set(terms) - set(missing))
+            if not missing:
                 return None
+            terms = missing
         if previous:
-            return previous
+            return self.pending[owner]
         return self._pend(Request(uuid.uuid4().hex, owner, revision, label, terms))
 
     def _pend(self, request):

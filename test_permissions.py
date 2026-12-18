@@ -107,6 +107,34 @@ class Contracts(unittest.TestCase):
         self.assertTrue(self.p.require(AGENT, 'gaze').automatic)
         self.assertIs(self.p.propose([gaze, overlay]), pending)
 
+    def test_offline_retry_preserves_history_until_saved_devices_recover(self):
+        keyboard = Terms('keyboard_read', keys=('left',))
+        mouse = Terms('mouse_read', operations=('scroll',))
+        offline = {keyboard, mouse}
+
+        def prepare(term):
+            if term in offline:
+                raise ConnectionError('offline')
+
+        self.p.prepare = prepare
+        self.p.configure('custom', [keyboard, mouse])
+        offer = self.p.propose([mouse, keyboard])
+        before = self.p.version, list(self.p.history), self.p.cutoff.copy()
+        self.assertIs(self.p.propose([keyboard, mouse]), offer)
+        self.assertEqual((self.p.version, list(self.p.history), self.p.cutoff), before)
+        self.assertFalse(self.p.grants)
+
+        offline.clear()
+        with self.assertRaisesRegex(ValueError, 'already pending'):
+            self.p.propose([Terms('keyboard_read', keys=('left',), seconds=10), mouse])
+        self.assertFalse(self.p.grants)
+        self.assertIsNone(self.p.propose([keyboard, mouse]))
+        self.assertNotIn(AGENT, self.p.pending)
+        for term in (keyboard, mouse):
+            self.assertTrue(self.p.require(AGENT, term.kind).automatic)
+        with self.assertRaises(ValueError):
+            self.p.decide(offer, offer.terms)
+
     def test_partial_coverage_invalidates_old_decision_and_preserves_manual_fallback(self):
         overlay = Terms('overlay')
         pending = self.p.propose([self.tap, overlay])
