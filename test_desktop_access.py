@@ -137,6 +137,45 @@ class Access(unittest.TestCase):
         self.assertEqual(self.call('screenshot_pointer')['pointer'], 'inside')
         self.assertEqual(grant.count, 1)
 
+    def test_speech_checks_sample_and_turn_independently_for_each_device(self):
+        import time
+        from voice_input import VoiceInput
+        authorize(self.b, [dict(kind='microphone'), dict(kind='gaze'),
+                           dict(kind='mouse_read', window=12, pid=34, operations=['position'])])
+        monitor = self.b.access.monitor
+        monitor.focused = Mock(return_value=True)
+        gaze, pointer = dict(monitor=0, x=1, y=2), dict(monitor=0, x=3, y=4)
+        self.desktop.desktop_state.return_value = dict(gaze=gaze, mouse=pointer)
+        sample = self.b.access.voice_snapshot()
+        voice = self.desktop.voice = VoiceInput(snapshot=lambda: sample)
+        mouse = self.p.require(AGENT, 'mouse_read')
+        voice._finalize('open that')
+        self.assertEqual(mouse.count, 0)
+        def poll(since, **kwargs):
+            event, = self.call('speech_events', since=since, **kwargs)['events']
+            self.assertFalse(any(k.startswith('_') for k in event))
+            return event['text'], event['gaze'], event['pointer']
+        self.assertEqual(poll(0), ('open that', gaze, pointer))
+        self.assertEqual(mouse.count, 1)
+        monitor.boundary(12, pointer=True)
+        self.assertEqual(poll(0), ('open that', gaze, None))
+        self.assertEqual(mouse.count, 1)
+        old_turn = time.monotonic_ns()
+        sample = self.b.access.voice_snapshot()
+        voice._finalize('queued')
+        self.p.revoke(AGENT, 'gaze')
+        authorize(self.b, [dict(kind='gaze')])
+        self.assertEqual(poll(1), ('queued', None, pointer))
+        voice._finalize('cached')
+        self.assertEqual(poll(2), ('cached', None, pointer))
+        sample = self.b.access.voice_snapshot()
+        voice._finalize('new')
+        self.assertEqual(poll(3, turn_start=old_turn), ('new', None, pointer))
+        self.assertEqual(poll(3), ('new', gaze, pointer))
+        self.p.manage(mouse, enabled=False)
+        self.p.manage(mouse, enabled=True)
+        self.assertEqual(poll(3), ('new', gaze, None))
+
     def test_late_pointer_denial_retires_spent_capture(self):
         authorize(self.b, [dict(kind='mouse_read', window=12, pid=34, operations=['position']),
                            dict(kind='capture')])

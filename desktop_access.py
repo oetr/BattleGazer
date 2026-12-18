@@ -170,13 +170,36 @@ class DesktopAccess:
             if epoch is not None:
                 return g, epoch
 
+    def voice_snapshot(self):
+        if not self.store.get(AGENT, 'microphone'):
+            return dict(gaze=None, mouse=None)
+        sampled = time.monotonic_ns()
+        position = self.position(sampled)
+        state = self.desktop.desktop_state()
+        return dict(gaze=state['gaze'] if self.observation('gaze', sampled) else None,
+                    mouse=state['mouse'] if position else None, _sampled_ns=sampled,
+                    _pointer_epoch=position[1] if position else None)
+
+    def filter_speech(self, events, submitted):
+        for event in events:
+            # Both the GUI sample and the requesting turn must postdate the grant.
+            since = min(event.pop('_sampled_ns', 0), submitted or 0)
+            epoch = event.pop('_pointer_epoch', None)
+            if not self.observation('gaze', since):
+                event['gaze'] = None
+            if event.get('pointer') is not None:
+                position = self.position(since)
+                if position and position[1] == epoch:
+                    self.store.charge(position[0])
+                else:
+                    event['pointer'] = None
+
     def filter(self, result, submitted=None, owner=AGENT, pointer_scope=None):
         if 'events' in result and 'instance_id' in result:
-            if not self.store.get(AGENT, 'microphone'):
+            if owner != AGENT or not self.store.get(AGENT, 'microphone'):
                 result.update(events=[], muted=True, available=False)
             else:
-                for event in result['events']:
-                    self.filter(event, submitted, owner)
+                self.filter_speech(result['events'], submitted)
         if 'gaze' in result and (owner != AGENT or not self.observation('gaze', submitted)):
             result['gaze'] = None
         if 'mouse' in result or 'pointer' in result:

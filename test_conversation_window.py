@@ -77,8 +77,7 @@ class ConversationWindowTests(unittest.TestCase):
         voice._transcription_callback = updates.append
         voice._audio_generation = voice._generation
         voice._notify_transcription({"type": "speech", "id": "voice-draft-1", "status": "draft", "text": "Open"})
-        with patch.object(voice, "_snapshot", return_value=(None, None)):
-            voice._finalize("Open the correct page", voice._generation, event_id="voice-draft-1")
+        voice._finalize("Open the correct page", voice._generation, event_id="voice-draft-1")
         self.assertEqual(updates[-1]["status"], "final")
         self.assertEqual(updates[-1]["text"], "Open the correct page")
         self.assertEqual(voice.events_since(0)[0].event_id, "voice-draft-1")

@@ -46,6 +46,7 @@ class RemoteVoice:
     def __init__(self, socket: Path, on_listening: Callable[[bool], None] = lambda active: None) -> None:
         self.socket = socket
         self.on_listening = on_listening
+        self.turn_start: int | None = None
         self._revision: int | None = None
         self._remote_revision: int | None = None
         self._revision_offset = 0
@@ -79,7 +80,10 @@ class RemoteVoice:
             else:
                 logical_since = max(revision, self._baseline_revision or 0)
                 since = max(0, logical_since - self._revision_offset)
-            response = send_command({"command": "speech_events", "since": since}, self.socket, timeout=0.5)
+            request = {"command": "speech_events", "since": since}
+            if self.turn_start is not None:
+                request["turn_start"] = self.turn_start
+            response = send_command(request, self.socket, timeout=0.5)
             if not response.get("ok"):
                 self._available = False
                 return []
@@ -2769,6 +2773,7 @@ def main() -> None:
         metrics = TurnMetrics()
         show_status(user=user, agent="thinking", action="")
         try:
+            voice.turn_start = turn_start
             answer = run_turn(
                 history,
                 ask=(lambda messages, tools: codex_chat(
@@ -2809,6 +2814,7 @@ def main() -> None:
             show_status(agent="error", action=str(exc)[:72])
             continue
         finally:
+            voice.turn_start = None
             if profile is ToolProfile.DESKTOP:
                 print("[turn] " + json.dumps({**metrics.snapshot(), "tokens": token_totals}), flush=True)
         show_status(agent="ready", action="")

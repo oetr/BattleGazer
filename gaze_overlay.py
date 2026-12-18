@@ -1915,8 +1915,7 @@ class OverlayApplication:
         return dict(self._voice_snapshot)
 
     def _refresh_voice_snapshot(self) -> None:
-        self._voice_snapshot = self.control_bridge.access.filter(self.desktop_state()) if (
-            self.control_bridge.permissions.get(AGENT, 'microphone')) else dict(gaze=None, mouse=None)
+        self._voice_snapshot = self.control_bridge.access.voice_snapshot()
 
     @property
     def microphone_requested_muted(self) -> bool:

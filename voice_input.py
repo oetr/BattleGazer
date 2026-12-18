@@ -33,6 +33,12 @@ class SpeechEvent:
     silence_before_ms: int | None = None
 
 
+@dataclass(frozen=True)
+class _QueuedSpeech(SpeechEvent):
+    _sampled_ns: int = 0
+    _pointer_epoch: int | None = None
+
+
 def join_speech(prefix: str, continuation: str) -> str:
     return " ".join(part.strip() for part in (prefix, continuation) if part.strip())
 
@@ -420,20 +426,21 @@ class VoiceInput:
             self._thread = None
         self._notify_state("Voice stopped", available=False)
 
-    def _snapshot(self) -> tuple[dict[str, int] | None, dict[str, int] | None]:
+    def _snapshot(self) -> dict[str, object]:
         if not callable(self._snapshot_callback):
-            return None, None
+            return {}
         try:
             state = self._snapshot_callback()
         except Exception as exc:
             self._log(f"desktop state snapshot unavailable: {exc}", always=True)
-            return None, None
+            return {}
         gaze = state.get("gaze")
         pointer = state.get("mouse")
         gaze = gaze if isinstance(gaze, dict) and {"monitor", "x", "y"} <= gaze.keys() else None
         pointer = pointer if isinstance(pointer, dict) and {"monitor", "x", "y"} <= pointer.keys() else None
         self._log(f"utterance-end desktop snapshot: gaze={gaze}, pointer={pointer}")
-        return gaze, pointer
+        return dict(gaze=gaze, pointer=pointer, _sampled_ns=state.get('_sampled_ns', 0),
+                    _pointer_epoch=state.get('_pointer_epoch'))
 
     def _finalize(self, text: object, generation: int | None = None,
                   timing: tuple[int, int, int] | None = None,
@@ -453,7 +460,7 @@ class VoiceInput:
             return False
         text = text.strip()
         self._log(f"final transcript: {text!r}")
-        gaze, pointer = self._snapshot()
+        snapshot = self._snapshot()
         with self._speech_condition:
             paused_session = (allow_paused and generation is not None
                               and generation == self._paused_source_generation)
@@ -463,9 +470,9 @@ class VoiceInput:
             self._revision += 1
             event_id = event_id or f"voice-draft-{self._utterance_number + 1}"
             start_ms, end_ms, silence_before_ms = timing or (None, None, None)
-            self._events.append(SpeechEvent(
-                self._revision, text, gaze, pointer, event_id,
-                start_ms, end_ms, silence_before_ms,
+            self._events.append(_QueuedSpeech(
+                self._revision, text, event_id=event_id, start_ms=start_ms, end_ms=end_ms,
+                silence_before_ms=silence_before_ms, **snapshot,
             ))
             revision = self._revision
             if transcription_key is not None:

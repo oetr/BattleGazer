@@ -65,9 +65,7 @@ class VoiceInputTests(unittest.TestCase):
             voice = VoiceInput(on_transcription=callback, endpointing_mode=endpointing_mode)
         else:
             voice._transcription_callback = callback
-        with patch.dict("sys.modules", {"websocket": FakeWebSocket}), patch.object(
-            voice, "_snapshot", return_value=(None, None)
-        ), patch.object(voice, "_send_audio"):
+        with patch.dict("sys.modules", {"websocket": FakeWebSocket}), patch.object(voice, "_send_audio"):
             voice._listen_session()
         return voice, updates, FakeWebSocket.instances[-1]
 
@@ -209,12 +207,11 @@ class VoiceInputTests(unittest.TestCase):
             waiting.set()
             result.append(voice.wait_for_events_since(0, 500))
 
-        with patch.object(voice, "_snapshot", return_value=(None, None)):
-            listener = threading.Thread(target=wait_for_speech)
-            listener.start()
-            self.assertTrue(waiting.wait(0.5))
-            voice._finalize("continue the request", timing=(1200, 1700, 800))
-            listener.join(0.5)
+        listener = threading.Thread(target=wait_for_speech)
+        listener.start()
+        self.assertTrue(waiting.wait(0.5))
+        voice._finalize("continue the request", timing=(1200, 1700, 800))
+        listener.join(0.5)
 
         self.assertFalse(listener.is_alive())
         self.assertEqual(result[0][0], "speech")
@@ -371,7 +368,6 @@ class VoiceInputTests(unittest.TestCase):
         FakeWebSocket.WebSocket = FakeWebSocket
         voice = VoiceInput()
         with patch.dict("sys.modules", {"websocket": FakeWebSocket}), \
-                patch.object(voice, "_snapshot", return_value=(None, None)), \
                 patch.object(voice, "_send_audio"):
             voice._listen_session()
 
@@ -628,7 +624,6 @@ class VoiceInputTests(unittest.TestCase):
         voice = VoiceInput(on_transcription=lambda event: updates.append(dict(event)))
         updates = []
         with patch.dict("sys.modules", {"websocket": FakeWebSocket}), \
-                patch.object(voice, "_snapshot", return_value=(None, None)), \
                 patch.object(voice, "_send_audio"):
             voice._listen_session()
 

@@ -159,7 +159,7 @@ class QwenAgentTests(unittest.TestCase):
 
         companion = qwen_agent.MODEL_PROFILES[ToolProfile.COMPANION]
         incoming = [{"id": "fragment", "text": "I was thinking we could…"}]
-        states, events = [], []
+        states, events, polls = [], [], []
 
         def send(request, *args, **kwargs):
             command = request["command"]
@@ -168,6 +168,7 @@ class QwenAgentTests(unittest.TestCase):
             if command == "take_typed_messages":
                 return {"ok": True, "messages": [incoming.pop()] if incoming else []}
             if command == "speech_events":
+                polls.append(request.get('turn_start'))
                 return {"ok": True, "instance_id": "mic", "revision": 0, "available": True,
                         "muted": False, "events": []}
             if command == "status":
@@ -203,6 +204,10 @@ class QwenAgentTests(unittest.TestCase):
             qwen_agent.main()
         self.assertEqual(ask.call_count, 2)
         self.assertEqual(states, ["thinking", "listening", "thinking", "ready"])
+        self.assertIsNone(polls[0])  # Initial baseline
+        self.assertGreater(len(polls), 2)
+        self.assertIsInstance(polls[1], int)
+        self.assertEqual(set(polls[1:]), {polls[1]})
         self.assertEqual([(event["type"], event["role"]) for event in events], [("message", "user")])
 
     def test_remote_voice_baselines_after_temporarily_unavailable_qt_service(self) -> None:
@@ -1201,11 +1206,10 @@ class QwenAgentTests(unittest.TestCase):
         self.assertEqual(actions, ["move_pointer"])
 
     def test_finalized_voice_event_increments_revision_and_is_retrievable(self) -> None:
-        voice = VoiceInput()
-        with patch.object(voice, "_snapshot", return_value=(
-            {"monitor": 0, "x": 1, "y": 2}, {"monitor": 1, "x": 3, "y": 4})):
-            voice._finalize("  open that one  ")
-            voice._finalize("   ")
+        voice = VoiceInput(snapshot=lambda: dict(gaze={"monitor": 0, "x": 1, "y": 2},
+                                                mouse={"monitor": 1, "x": 3, "y": 4}))
+        voice._finalize("  open that one  ")
+        voice._finalize("   ")
         self.assertEqual(voice.revision, 1)
         events = voice.events_since(0)
         self.assertEqual(len(events), 1)
