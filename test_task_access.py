@@ -228,6 +228,40 @@ class TaskContracts(unittest.TestCase):
         self.assertEqual(self.p.require(task.id, 'python').terms.total, 2)
         workers.assert_called_once()
 
+    def test_input_recovery_requires_a_live_monitor_after_both_preparations(self):
+        from Xlib.ext import ge, xinput as xi
+
+        access = self.desktop.control_bridge.access
+        monitor = access.monitor
+        terms = [Terms('keyboard_read', keys=('left',)), Terms('mouse_read', operations=('scroll',))]
+        args = dict(permissions=[t.rule_data() for t in terms])
+        with patch.object(monitor, 'open', side_effect=ConnectionError('offline')):
+            self.p.configure('custom', terms)
+            offer = self.p.propose(terms)
+        before = self.p.version, list(self.p.history), self.p.cutoff.copy()
+
+        monitor.display = display = Mock()
+        monitor.errors = Mock()
+        monitor.errors.get_error.return_value = None
+        monitor.opcode = 123
+        display.pending_events.side_effect = [0, 1]
+        display.next_event.return_value = Mock(type=ge.GenericEventCode, send_event=False,
+                                               extension=monitor.opcode, evtype=xi.HierarchyChanged)
+        reply = access.command('request_permissions', args)
+        display.close.assert_called_once()
+        self.assertEqual((reply['pending'], reply['activated'], reply['active']), (offer.id, [], []))
+        self.assertIs(self.p.pending['agent'], offer)
+        self.assertFalse(self.p.grants)
+        self.assertEqual((self.p.version, list(self.p.history), self.p.cutoff), before)
+
+        monitor.display = Mock()
+        monitor.display.pending_events.return_value = 0
+        recovered = access.command('request_permissions', args)
+        self.assertIsNone(recovered['pending'])
+        self.assertCountEqual(recovered['activated'], ['keyboard_read', 'mouse_read'])
+        monitor.record('keyboard', 'left', True)
+        self.assertEqual(access.read('agent', 'keyboard')['events'], [('left', True)])
+
     def test_rejected_device_recovery_closes_only_unowned_monitoring(self):
         access = self.desktop.control_bridge.access
         monitor = access.monitor

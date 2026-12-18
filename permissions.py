@@ -346,9 +346,9 @@ class Permissions:
 
     def _coverage(self, req, native_watcher):
         if self.paused or not self.rules or not self.current(req):
-            return req.terms, {}
+            return {}, {}
         owner = req.owner
-        missing = []
+        covered = {}
         selected = {}
         for t in req.terms:
             key = owner, t.kind
@@ -358,18 +358,16 @@ class Permissions:
                     or owner == AGENT and t.kind == 'task'
                     or owner != AGENT and t.kind in WRITES and self.python_mode != 'control' and not native_watcher
                     or rule.total and self.budgets[t.kind].count >= rule.total):
-                missing.append(t)
                 continue
             if existing:
-                if (not self.active(existing) or not existing.terms.covers(t)
-                        or not existing.automatic and t.kind != 'microphone'):
-                    missing.append(t)
+                if existing.terms.covers(t) and (existing.automatic or t.kind == 'microphone'):
+                    covered[t.kind] = existing
                 continue
             if owner == AGENT:
                 selected[t.kind] = rule
             else:
                 selected[t.kind] = replace(t, rate=self._cap(t.rate, rule.rate), total=self._cap(t.total, rule.total))
-        return tuple(missing), selected
+        return covered, selected
 
     @staticmethod
     def _check_pending(previous, requested, missing):
@@ -385,30 +383,34 @@ class Permissions:
     def cover(self, terms, owner=AGENT, revision=0, label='Main agent', *, native_watcher=False, pending=None):
         """Issue new revision-bound grants only for the parts covered by native rules."""
         req = Request(uuid.uuid4().hex, owner, revision, label, tuple(terms))
-        missing, selected = self._coverage(req, native_watcher)
-        self._check_pending(pending, req.terms, missing)
-        # A backend failure can change which terms need consent. Resolve that
-        # conflict before publishing any grants, history or operation cutoffs.
-        unavailable = []
-        for t in selected.values():
+        covered, candidates = self._coverage(req, native_watcher)
+
+        def missing(preparing):
+            return tuple(t for t in req.terms if t.kind not in preparing
+                         and (t.kind not in covered or not self.active(covered[t.kind])))
+
+        self._check_pending(pending, req.terms, missing(candidates))
+        checks = {}
+        for kind, t in candidates.items():
             try:
-                self.prepare(t)
+                checks[kind] = self.prepare(t)
             except Exception:
-                unavailable.append(t.kind)
-        if unavailable:
-            missing = tuple(t for t in req.terms if t in missing or t.kind in unavailable)
-            try:
-                self._check_pending(pending, req.terms, missing)
-            except ValueError:
-                self.discard_preparation()
-                raise
-            for kind in unavailable:
-                failed = selected.pop(kind)
-                if not pending:
-                    self._record(replace(req, terms=(failed,)), 'Unavailable')
-            if not selected:
-                # No grant notification will reconcile a partially opened backend.
-                self.discard_preparation()
+                continue  # Unavailable devices still need a native decision.
+        # A shared backend can invalidate both earlier preparations and existing grants.
+        selected = {k: candidates[k] for k, valid in checks.items() if valid is None or valid()}
+        remaining = missing(selected)
+        try:
+            self._check_pending(pending, req.terms, remaining)
+        except ValueError:
+            self.discard_preparation()
+            raise
+        if not pending:
+            for kind, t in candidates.items():
+                if kind not in selected:
+                    self._record(replace(req, terms=(t,)), 'Unavailable')
+        if candidates and not selected:
+            # No grant notification will reconcile a partially opened backend.
+            self.discard_preparation()
         for t in selected.values():
             self._grant(req, t, automatic=True)
         if owner != AGENT and selected.keys() <= WRITES:
@@ -417,7 +419,7 @@ class Permissions:
                 self.changed(owner, kind, 'Automatic')
         elif selected:
             self.changed(owner, None, 'Automatic')
-        return missing
+        return remaining
 
     @staticmethod
     def _cap(value, ceiling):
