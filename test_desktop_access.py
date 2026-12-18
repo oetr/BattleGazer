@@ -219,6 +219,19 @@ class Access(unittest.TestCase):
         active.return_value = False
         self.assertEqual(self.call('permission_status')['held']['mouse'], [])
 
+    def test_missing_delivery_support_denies_only_window_scoped_keyboard(self):
+        monitor = self.b.access.monitor
+        monitor.display = Mock(has_extension=Mock(return_value=False))
+        monitor.close = Mock()
+        with self.assertRaisesRegex(PermissionError, 'RECORD'):
+            authorize(self.b, [dict(kind='keyboard_read', window=12, pid=34, keys=['x'])])
+        self.assertNotIn((AGENT, 'keyboard_read'), self.p.grants)
+        monitor.display = None
+        self.p.invalidate()
+        authorize(self.b, [dict(kind='keyboard_read', keys=['x'])])
+        monitor.record('keyboard', 'x', True)
+        self.assertEqual(self.call('read_input', arguments=dict(device='keyboard'))['pressed'], ['x'])
+
     def test_stale_read_leaves_replacement_events_for_a_fresh_turn(self):
         import time
         specs = [dict(kind='keyboard_read', keys=['x'])]

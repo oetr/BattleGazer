@@ -4,12 +4,13 @@ from collections import deque
 from dataclasses import dataclass, field
 from functools import partial
 import os
+import select
 import struct
 import time
 
 from PySide6.QtCore import QObject, QSocketNotifier
 from Xlib import X, XK, error
-from Xlib.ext import ge, xinput as xi
+from Xlib.ext import ge, record, xinput as xi
 from Xlib.protocol import rq
 
 from desktop_control import key_identity
@@ -79,6 +80,118 @@ def motion(data):
     return tuple(deltas)
 
 
+def _delivered(first, last):
+    # No client requests, replies, device events or client lifecycle traffic.
+    return [dict(core_requests=(0, 0), core_replies=(0, 0), ext_requests=(0, 0, 0, 0),
+                 ext_replies=(0, 0, 0, 0), delivered_events=(first, last), device_events=(0, 0),
+                 errors=(0, 0), client_started=False, client_died=False)]
+
+
+def _key_tag(event, previous):
+    # Several raw edges can share both the server time and request sequence.
+    master, timestamp, code, source = struct.unpack_from('=HIIH', event.data)
+    group = event.sequence_number, timestamp
+    index = previous[1] + 1 if previous and previous[0] == group else 0
+    return group, index, master, source, code, event.evtype
+
+
+class KeyDelivery:
+    """Verify routing without selecting keys on another application's window."""
+
+    @staticmethod
+    def validate(display, window, pid):
+        if not display.has_extension(record.extname):
+            raise PermissionError('Window-scoped keyboard reads require X11 RECORD')
+        # Never pass RECORD's special client selectors or a server resource as a client.
+        info = display.display.info
+        client = window & ~info.resource_id_mask
+        if window <= record.AllClients or client in (0, info.resource_id_base) or pid == os.getpid():
+            raise PermissionError('Cannot verify keyboard window and PID')
+        try:
+            if _pid(display, display.create_resource_object('window', window)) != pid:
+                raise PermissionError('Keyboard window PID changed')
+        except error.XError as exc:
+            raise PermissionError('Keyboard window unavailable') from exc
+
+    def __init__(self, display, windows):
+        from Xlib.display import Display
+
+        for window, pid in windows.items():
+            self.validate(display, window, pid)
+        self.windows = windows
+        self.control = display
+        self.client_mask = ~display.display.info.resource_id_mask
+        self.opcode = display.display.get_extension_major(xi.extname)
+        self.active = False
+        self.raw = self.mirrored = self.pending = None
+        self.confirmed = deque(maxlen=64)
+        self.stream = Display(display.get_display_name())
+        self.context = None
+        try:
+            # Only the approved client connections, never an all-clients context.
+            self.context = display.record_create_context(0, list(windows), _delivered(X.KeyPress, X.KeyRelease))
+            # Put our own XI2 headers in the same server order as the receipts.
+            display.record_register_clients(self.context, 0, [display.display.info.resource_id_base],
+                                            _delivered(ge.GenericEventCode, ge.GenericEventCode))
+            display.sync()
+            data = self.stream.display
+            record.EnableContext(self.receive, display=data, opcode=data.get_extension_major(record.extname),
+                                 context=self.context, defer=True)
+            self.stream.flush()
+            if select.select([self.stream], [], [], .25)[0]:
+                self.stream.pending_events()
+            if not self.active:
+                raise PermissionError('Keyboard delivery verification unavailable')
+        except Exception:
+            self.close()
+            raise
+
+    def close(self):
+        try:
+            if self.context is not None:
+                self.control.record_free_context(self.context)
+                self.control.flush()
+        finally:
+            self.stream.close()
+
+    def receive(self, packet):
+        if packet.category != record.FromServer:
+            self.active = packet.category == record.StartOfData
+            return
+        if packet.client_swapped or len(packet.data) % 32:
+            self.active = False
+            return
+        for offset in range(0, len(packet.data), 32):
+            data = packet.data[offset:offset + 32]
+            if data[0] == ge.GenericEventCode and data[1] == self.opcode:
+                event = ge.GenericEvent(binarydata=data)
+                if event.evtype in (xi.RawKeyPress, xi.RawKeyRelease):
+                    # Every raw key, including synthetic input, replaces the candidate.
+                    self.pending = _key_tag(event, self.mirrored)
+                    self.mirrored = self.pending[:2]
+            elif data[0] in (X.KeyPress, X.KeyRelease) and self.pending:
+                window, = struct.unpack_from('=I', data, 12)
+                if window not in self.windows or window & self.client_mask != packet.id_base:
+                    continue
+                group, _, _, _, code, edge = self.pending
+                timestamp, = struct.unpack_from('=I', data, 4)
+                if (timestamp, data[1], data[0] == X.KeyPress) == (group[1], code, edge == xi.RawKeyPress):
+                    self.confirmed.append((self.pending, window))
+                    self.pending = None
+
+    def window_for(self, event):
+        current = _key_tag(event, self.raw)
+        self.raw = current[:2]
+        self.stream.pending_events()
+        if self.pending == current:
+            self.pending = None
+        if self.active:
+            for index, (tag, window) in enumerate(self.confirmed):
+                if tag == current:
+                    del self.confirmed[index]
+                    return window
+
+
 @dataclass
 class Subscription:
     grant: Grant
@@ -86,24 +199,11 @@ class Subscription:
     contacts: dict = field(default_factory=dict)
     epoch: int = 0
     grabbed: bool = False
-    pending_key: tuple | None = None
 
     def boundary(self):
         self.events.clear()
         self.contacts.clear()
-        self.pending_key = None
         self.epoch += 1
-
-    def confirm_key(self, event):
-        if not self.pending_key:
-            return
-        timestamp, source, name, pressed = self.pending_key
-        if (event.time, event.detail, event.type == X.KeyPress) != (timestamp, source[1], pressed):
-            return
-        self.pending_key = None
-        if pressed:
-            self.contacts[source] = name
-        self.events.append((name, pressed))
 
     def consume_through(self, last):
         # A later focus check may enqueue new events, including identical key edges.
@@ -124,7 +224,7 @@ class InputMonitor(QObject):
         self.until = dict(keyboard=0, mouse=0)
         self.readers = {}
         self.windows = set()
-        self.key_windows = set()
+        self.delivery = None
         self.destroyed = set()
 
     def open(self):
@@ -179,7 +279,9 @@ class InputMonitor(QObject):
         d, self.display = self.display, None
         self.readers.clear()
         self.windows.clear()
-        self.key_windows.clear()
+        if self.delivery:
+            self.delivery.close()
+            self.delivery = None
         self.destroyed.clear()
         self.contacts.clear()
         for held in self.down.values():
@@ -203,6 +305,8 @@ class InputMonitor(QObject):
                 d.sync()
             if self.errors.get_error():
                 raise self.errors.get_error()
+            if self.delivery:
+                self.delivery.stream.pending_events()
             while self.display and d.pending_events():
                 e = d.next_event()
                 if e.type == X.MappingNotify and not e.send_event:
@@ -227,11 +331,8 @@ class InputMonitor(QObject):
                     window, = struct.unpack_from('=I', e.data, 14)
                     self.boundary(window, pointer=True)
                     continue
-                master, timestamp, code, source = struct.unpack_from('=HIIH', e.data)
-                if master == self.keyboard:
-                    # Server timestamps are not unique, even across physical and synthetic keys.
-                    for reader in self.readers.values():
-                        reader.pending_key = None
+                master, _, code, source = struct.unpack_from('=HIIH', e.data)
+                delivered = self.delivery.window_for(e) if master == self.keyboard and self.delivery else None
                 if e.evtype == xi.RawMotion and self.down['mouse']:
                     # Some implicit grabs suppress crossings entirely during a drag.
                     self.boundary(pointer=True)
@@ -240,7 +341,7 @@ class InputMonitor(QObject):
                 if master == self.keyboard:
                     flags, = struct.unpack_from('=I', e.data, 14)
                     self.record('keyboard', self.names[code], e.evtype == xi.RawKeyPress, (source, code),
-                                repeat=bool(flags & xi.KeyRepeat), timestamp=timestamp)
+                                repeat=bool(flags & xi.KeyRepeat), delivered=delivered)
                 elif master == self.pointer:
                     if e.evtype == xi.RawMotion:
                         self.record('mouse', 'motion', motion(e.data))
@@ -267,11 +368,7 @@ class InputMonitor(QObject):
                 reader.grabbed = mode == X.NotifyGrab
 
     def window_event(self, event):
-        if event.type in (X.KeyPress, X.KeyRelease):
-            for reader in self.readers.values():
-                if reader.grant.terms.window == event.window.id:
-                    reader.confirm_key(event)
-        elif event.type == X.PropertyNotify:
+        if event.type == X.PropertyNotify:
             if event.atom == self.active_atom and event.window == self.display.screen().root:
                 self.boundary()
             elif event.atom == self.pid_atom:
@@ -322,35 +419,32 @@ class InputMonitor(QObject):
     def subscribe(self, grants):
         active = {g.id: g for g in grants if g.enabled and g.terms.kind in ('keyboard_read', 'mouse_read')}
         windows = {g.terms.window for g in active.values() if g.terms.window}
-        keys = {g.terms.window for g in active.values() if g.terms.window and g.terms.kind == 'keyboard_read'}
+        keys = {g.terms.window: g.terms.pid for g in active.values()
+                if g.terms.window and g.terms.window not in self.destroyed and g.terms.kind == 'keyboard_read'}
         d = self.display
-        changed = (windows ^ self.windows) | (keys ^ self.key_windows)
+        changed = windows ^ self.windows
+        if self.delivery and self.delivery.windows != keys:
+            self.delivery.close()
+            self.delivery = None
         if d and changed:
             # Passive boundaries share the raw stream's server ordering. Selecting routed XI2
             # keys/buttons on a client window can steal its normal core input delivery.
             root = d.screen().root
             root.change_attributes(event_mask=X.PropertyChangeMask if windows else 0)
             mask = X.PropertyChangeMask | X.FocusChangeMask | X.EnterWindowMask | X.LeaveWindowMask | X.StructureNotifyMask
-            key_mask = X.KeyPressMask | X.KeyReleaseMask
             for identifier in changed - self.destroyed:
                 w = d.create_resource_object('window', identifier)
                 enabled = identifier in windows
-                # Never introduce a key selection that would stop propagation to a parent.
-                if identifier in keys:
-                    try:
-                        if w.get_attributes().all_event_masks & key_mask != key_mask:
-                            keys.remove(identifier)
-                    except error.BadWindow:
-                        self.destroyed.add(identifier)
-                        continue
-                selected = mask | key_mask if identifier in keys else mask
-                w.change_attributes(event_mask=selected if enabled else 0)
+                w.change_attributes(event_mask=mask if enabled else 0)
                 w.xinput_select_events([(xi.AllMasterDevices, xi.EnterMask | xi.LeaveMask if enabled else 0)])
             self.windows = windows
-            self.key_windows = keys - self.destroyed
             self.destroyed.intersection_update(windows)
-            self.sync()
-        elif d and active.keys() - self.readers.keys():
+        if d and keys and not self.delivery:
+            try:
+                self.delivery = KeyDelivery(d, keys)
+            except (PermissionError, error.XError):
+                pass  # Only scoped keyboard reads require this verification.
+        if d and (changed or active.keys() - self.readers.keys()):
             self.sync()
         self.readers = {key: self.readers.get(key) or Subscription(g) for key, g in active.items()}
 
@@ -372,7 +466,7 @@ class InputMonitor(QObject):
                 del self.contacts[device, name]
                 self.down[device].discard(name)
 
-    def record(self, device, name, value, source=None, *, repeat=False, timestamp=None):
+    def record(self, device, name, value, source=None, *, repeat=False, delivered=None):
         if isinstance(value, bool):
             repeat = repeat or value and source in self.contacts.get((device, name), ())
             self.contact(device, name, value, source)
@@ -387,11 +481,7 @@ class InputMonitor(QObject):
                     continue
                 if value is False and reader.contacts.pop(source, None) != name:
                     continue
-                if device == 'keyboard':
-                    # A grab predating subscription is invisible to focus checks. Require
-                    # both physical provenance and server delivery to the approved window.
-                    if t.window in self.key_windows:
-                        reader.pending_key = timestamp, source, name, value
+                if device == 'keyboard' and delivered != t.window:
                     continue
                 if value is True:
                     reader.contacts[source] = name
@@ -423,7 +513,8 @@ class InputMonitor(QObject):
         t = g.terms
         device = t.kind.split('_')[0]
         reader = self.readers[g.id]
-        if t.window and device == 'keyboard' and t.window not in self.key_windows:
+        if (t.window and device == 'keyboard' and (not self.delivery or not self.delivery.active
+                                                  or self.delivery.windows.get(t.window) != t.pid)):
             g.deny('cannot verify keyboard delivery to approved window')
         epoch = reader.epoch
         held = set(reader.contacts.values()) if t.window else self.down[device]

@@ -492,7 +492,8 @@ def permission_tools(profile):
 
 
 ACTION_TOOLS.extend([
-    tool('read_input', 'Read permitted physical state and events since the previous read. Results are visible only in the next model request.',
+    tool('read_input', 'Read permitted physical state and events since the previous read. Window-scoped keyboard reads '
+         'require X11 RECORD and confirmed key delivery to that window. Results are visible only in the next model request.',
          {'device': {'type': 'string', 'enum': ['keyboard', 'mouse']}}, ['device']),
     tool('screenshot_window', 'Capture only the granted X11 window and PID. No click coordinates.')])
 

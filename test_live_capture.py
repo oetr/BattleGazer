@@ -219,21 +219,37 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(monitor.read(keyboard)['events'], [('right', True), ('right', False)])
         self.assertIn(X.KeyPress, [d.next_event().type for _ in range(d.pending_events())])
 
-        monitor.subscribe([mouse])
+        # Leave both subscriptions active. Changing the application's selection
+        # back before polling must not manufacture a delivery receipt.
+        w.change_attributes(event_mask=0)
+        d.sync()
+        listener = other.create_resource_object('window', w.id)
+        listener.change_attributes(event_mask=mask)
+        other.sync()
+        d.xtest_fake_input(X.KeyPress, key)
+        d.xtest_fake_input(X.KeyRelease, key)
+        w.change_attributes(event_mask=mask)
+        d.sync()
+        other.sync()
+        self.assertIn(X.KeyPress, [other.next_event().type for _ in range(other.pending_events())])
+        self.assertEqual(monitor.read(keyboard), dict(pressed=[], events=[]))
+        listener.change_attributes(event_mask=0)
+        other.sync()
         w.change_attributes(event_mask=0)
         w.raise_window()
         root.change_attributes(event_mask=mask)
         root.set_input_focus(X.RevertToParent, X.CurrentTime)
         d.xtest_fake_input(X.MotionNotify, x=25, y=15)
         d.sync()
-        monitor.subscribe([mouse, keyboard])
         d.xtest_fake_input(X.KeyPress, key)
         d.xtest_fake_input(X.KeyRelease, key)
         d.sync()
         with self.assertRaises(PermissionError):
             monitor.read(keyboard)
-        self.assertIn(root, [e.window for e in (d.next_event() for _ in range(d.pending_events()))
-                             if e.type == X.KeyPress])
+        received = [d.next_event() for _ in range(d.pending_events())]
+        self.assertEqual([e.type for e in received if getattr(e, 'window', None) == root],
+                         [X.KeyPress, X.KeyRelease])
+        monitor.subscribe([mouse])
 
     def test_covered_client_follows_resize_and_rejects_retargeting(self):
         self.assertEqual(list_windows(self.name), [dict(window=self.app.id, pid=self.pid, title='Movie',

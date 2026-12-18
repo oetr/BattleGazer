@@ -4,7 +4,7 @@ from functools import partial
 import time
 
 from desktop_control import CAPTURE_TOOLS, checked_screens, key_identity
-from input_monitor import InputMonitor
+from input_monitor import InputMonitor, KeyDelivery
 from permissions import AGENT, INPUT, WRITES, Permissions, Terms, number
 
 
@@ -33,6 +33,8 @@ class DesktopAccess:
     def prepare(self, t):
         if t.kind in INPUT:
             self.monitor.open()
+            if t.kind == 'keyboard_read' and t.window:
+                KeyDelivery.validate(self.monitor.display, t.window, t.pid)
         if t.kind == 'capture' and t.monitor is not None:
             if t.monitor >= len(checked_screens(self.desktop)):
                 raise ValueError('Unknown monitor')
