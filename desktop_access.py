@@ -154,33 +154,37 @@ class DesktopAccess:
         return {device: list(self.keys) if device == 'keyboard' else buttons
                 for device, g in self.holders.items() if g.request.owner == owner}
 
-    def position(self, submitted=None):
-        g = self.store.get(AGENT, 'mouse_read')
-        if (g and 'position' in g.terms.operations
-                and (submitted is None or submitted >= self.store.cutoff[AGENT, 'mouse_read'])
-                and self.monitor.focused(g.terms, True)):
-            return g
+    def observation(self, kind, submitted):
+        if submitted is None or submitted >= self.store.cutoff.get((AGENT, kind), 0):
+            return self.store.get(AGENT, kind)
 
-    def filter(self, result, submitted=None, owner=AGENT):
+    def position(self, submitted):
+        g = self.observation('mouse_read', submitted)
+        if g and 'position' in g.terms.operations:
+            epoch = self.monitor.pointer_epoch(g)
+            if epoch is not None:
+                return g, epoch
+
+    def filter(self, result, submitted=None, owner=AGENT, pointer_scope=None):
         if 'events' in result and 'instance_id' in result:
             if not self.store.get(AGENT, 'microphone'):
                 result.update(events=[], muted=True, available=False)
             else:
                 for event in result['events']:
                     self.filter(event, submitted, owner)
-        if 'gaze' in result and (owner != AGENT or not self.store.get(AGENT, 'gaze')):
+        if 'gaze' in result and (owner != AGENT or not self.observation('gaze', submitted)):
             result['gaze'] = None
         if 'mouse' in result or 'pointer' in result:
             # Task intents receive acknowledgments, not the main agent's observations.
-            g = self.position(submitted) if owner == AGENT else None
-            if not g:
+            position = self.position(submitted) if owner == AGENT else None
+            if not position or 'pointer' in result and position != pointer_scope:
                 for name in ('mouse', 'pointer'):
                     if name in result:
                         result[name] = None
                 if 'button' in result:
                     result.pop('monitor', None)
             elif submitted is not None and any(result.get(k) is not None for k in ('mouse', 'pointer')):
-                self.store.charge(g)
+                self.store.charge(position[0])
         return result
 
     def live(self, g, submitted):
@@ -279,14 +283,20 @@ class DesktopAccess:
                 g.deny('outside capture scope')
             if t.region and tuple(r.get(k) for k in ('x', 'y', 'width', 'height')) != t.region:
                 g.deny('outside approved crop')
-            if cmd == 'screenshot_pointer' and not self.position(turn_start):
+            # Capture can pump the GUI loop after sampling the cursor. Require the
+            # same uninterrupted scope both before sampling and on delivery.
+            pointer = env['pointer_scope'] = self.position(turn_start) if cmd in CAPTURE_TOOLS else None
+            if cmd == 'screenshot_pointer' and not pointer:
                 g.deny('pointer position required')
-            if cmd == 'screenshot_gaze':
-                self.store.require(owner, 'gaze')
+            gaze = self.store.require(owner, 'gaze') if cmd == 'screenshot_gaze' else None
             def recheck():
-                self.live(g, submitted)
-                if cmd == 'screenshot_pointer' and not self.position(turn_start) or cmd == 'screenshot_gaze' and not self.store.get(owner, 'gaze'):
-                    raise PermissionError('Position permission expired')
+                self.live(g, turn_start)
+                if gaze:
+                    self.live(gaze, turn_start)
+                if cmd == 'screenshot_pointer' and self.position(turn_start) != pointer:
+                    g.deny('pointer scope changed')
+            if gaze:
+                self.live(gaze, turn_start)
             r['_check_access'] = recheck
         elif cmd == 'draw_overlay':
             g = self.store.require(owner, 'overlay')
@@ -311,7 +321,10 @@ class DesktopAccess:
             for k in env.get('release_keys', ()):
                 self.keys.pop(k, None)
             if g:
-                self.live(g, env['posted'])
+                if g.terms.kind == 'capture':
+                    env['request']['_check_access']()
+                else:
+                    self.live(g, env['posted'])
                 if 'amount' in env:
                     self.sent(g, env['amount'])
                     for k in env.get('held_keys', ()):
@@ -329,7 +342,7 @@ class DesktopAccess:
         if g and not env.get('job'):
             if g.terms.kind not in WRITES or not self.busy(g.terms.kind.split('_')[0]):
                 self.store.finish(g)
-        return self.filter(response, env.get('submitted'), env.get('owner', AGENT))
+        return self.filter(response, env.get('submitted'), env.get('owner', AGENT), env.get('pointer_scope'))
 
     def sent(self, g, amount):
         self.store.sent(g, amount)

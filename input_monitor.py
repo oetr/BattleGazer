@@ -391,6 +391,24 @@ class InputMonitor(QObject):
     def yielding(self, device, submitted):
         return bool(self.down[device]) or min(self.clock(), submitted) < self.until[device]
 
+    def in_scope(self, reader, epoch, pointer):
+        g = reader.grant
+        try:
+            valid = not reader.grabbed and self.focused(g.terms, pointer)
+        except (RuntimeError, error.XError):
+            valid = False
+        # A boundary can arrive while the X server answers the focus queries.
+        self.sync()
+        return valid and epoch == reader.epoch and self.readers.get(g.id) is reader
+
+    def pointer_epoch(self, g):
+        if not g.terms.window:
+            return 0
+        self.sync()
+        reader = self.readers.get(g.id)
+        if reader and self.in_scope(reader, reader.epoch, True):
+            return reader.epoch
+
     def read(self, g):
         self.sync()
         t = g.terms
@@ -406,14 +424,7 @@ class InputMonitor(QObject):
         if 'position' in t.operations:
             p = self.display.screen().root.query_pointer()
             result['position'] = [p.root_x, p.root_y]
-        if t.window:
-            try:
-                valid = not reader.grabbed and self.focused(t, device == 'mouse')
-            except (RuntimeError, error.XError):
-                valid = False
-            # Do not publish provisional events if focus changed during the queries.
-            self.sync()
-            if not valid or epoch != reader.epoch or self.readers.get(g.id) is not reader:
-                reader.boundary()
-                g.deny('outside approved focus')
+        if t.window and not self.in_scope(reader, epoch, device == 'mouse'):
+            reader.boundary()
+            g.deny('outside approved focus')
         return result

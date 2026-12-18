@@ -112,6 +112,49 @@ class Access(unittest.TestCase):
         self.assertFalse(response['ok'])
         self.assertNotIn('image', response)
 
+    def test_screenshot_pointer_requires_uninterrupted_scope_from_sampling(self):
+        authorize(self.b, [dict(kind='mouse_read', window=12, pid=34, operations=['position']),
+                           dict(kind='capture', total=10, rate=10)])
+        monitor = self.b.access.monitor
+        monitor.focused = Mock(return_value=False)
+        def capture(*args, **kwargs):
+            monitor.focused.return_value = True
+            return dict(image='pixels', pointer='outside')
+        self.desktop.capture_monitor.side_effect = capture
+        response = self.call('screenshot_monitor', monitor=0)
+        self.assertEqual(response['image'], 'pixels')
+        self.assertIsNone(response['pointer'])
+        def crossing(*args, **kwargs):
+            monitor.boundary(12, pointer=True)
+            return dict(image='pixels', pointer='old')
+        self.desktop.capture_monitor.side_effect = self.desktop.capture_crop.side_effect = crossing
+        self.assertIsNone(self.call('screenshot_monitor', monitor=0)['pointer'])
+        self.assertFalse(self.call('screenshot_pointer')['ok'])
+        grant = self.p.require(AGENT, 'mouse_read')
+        self.assertEqual(grant.count, 0)
+        self.desktop.capture_crop.side_effect = None
+        self.desktop.capture_crop.return_value = dict(pointer='inside')
+        self.assertEqual(self.call('screenshot_pointer')['pointer'], 'inside')
+        self.assertEqual(grant.count, 1)
+
+    def test_old_turn_cannot_observe_or_center_on_replacement_gaze(self):
+        import time
+        authorize(self.b, [dict(kind='gaze'), dict(kind='capture', total=5, rate=5)])
+        old = time.monotonic_ns()
+        authorize(self.b, [dict(kind='gaze')])
+        self.assertIsNone(self.call('state', turn_start=old)['gaze'])
+        self.assertFalse(self.call('screenshot_gaze', turn_start=old)['ok'])
+        self.desktop.capture_crop.assert_not_called()
+        self.assertEqual(self.call('state')['gaze'], 'secret')
+        def replace_gaze(*args, **kwargs):
+            authorize(self.b, [dict(kind='gaze')])
+            return dict(image='secret')
+        self.desktop.capture_crop.side_effect = replace_gaze
+        self.assertFalse(self.call('screenshot_gaze')['ok'])
+        self.desktop.capture_crop.side_effect = None
+        self.desktop.capture_crop.return_value = dict(image='fresh')
+        self.assertEqual(self.call('screenshot_gaze')['image'], 'fresh')
+
     def test_timed_click_appears_in_health_until_release(self):
         authorize(self.b)
         self.desktop.click.return_value = {}
