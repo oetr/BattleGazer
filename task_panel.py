@@ -2,9 +2,9 @@
 
 from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import QCheckBox, QListWidget, QPushButton, QSizePolicy, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QListWidget, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
-from conversation_panel import ConversationPanel, card, label, line
+from conversation_panel import CheckBox, ConversationPanel, card, label, line
 from task_layers import PICTURES
 
 
@@ -36,7 +36,7 @@ class TaskPanel(ConversationPanel):
         self.visibility = QPushButton()
         self.remove = QPushButton("Remove")
         self.remove.setProperty('role', 'danger')
-        self.restore = QCheckBox("Restore on launch")
+        self.restore = CheckBox("Restore on launch")
         self.pictures = QPushButton("Pictures…")
         actions = line(self.controls)
         actions.addWidget(self.pause)

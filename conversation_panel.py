@@ -1,37 +1,74 @@
 """Exclusive native panels over the conversation, below its always-available header."""
 
 import re
+from pathlib import Path
 
 from PySide6.QtCore import QEvent, QSize, Qt, Signal
 from PySide6.QtGui import QShortcut
-from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea, QSizePolicy,
+from PySide6.QtWidgets import (QCheckBox, QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea, QSizePolicy,
                                QVBoxLayout)
 
 
-STYLE = '''
-QWidget { background:#151b24; color:#e7edf5; }
-QFrame[role="card"] { background:#1c2531; border:1px solid #344250; border-radius:9px; }
-QLabel, QCheckBox { background:transparent; }
+SCROLL_STYLE = '''
+QScrollBar:vertical { width:10px; background:transparent; margin:2px; }
+QScrollBar::handle:vertical { background:#56697b; border-radius:3px; min-height:28px; }
+QScrollBar::handle:vertical:hover { background:#8499ac; }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height:0; }
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background:transparent; }
+'''
+
+STYLE = SCROLL_STYLE + '''
+QWidget { background:#131b25; color:#e7edf5; }
+QFrame[role="card"] { background:#1c2734; border:1px solid #354555; border-radius:10px; }
+QWidget[role="content"], QLabel, QCheckBox { background:transparent; }
+QCheckBox { spacing:8px; padding:4px 2px; border:1px solid transparent; border-radius:5px; }
+QCheckBox::indicator { width:18px; height:18px; }
+QCheckBox::indicator:unchecked { width:16px; height:16px; background:#111923; border:1px solid #8499ad; border-radius:4px; }
+QCheckBox::indicator:checked { image:url("CHECK_ICON"); }
+QCheckBox[role="permission"] { font-weight:600; }
 QScrollArea { border:0; }
-QListWidget { background:#121923; border:1px solid #344250; border-radius:6px; }
-QListWidget::item { padding:6px 10px; }
-QListWidget::item:selected { background:#27534e; color:white; }
-QPushButton, QSpinBox, QLineEdit { background:#263240; border:1px solid #394859; padding:5px 9px; border-radius:6px; }
-QPushButton[role="approve"], QPushButton:checked { background:#226859; color:white; }
+QListWidget { background:#111923; border:1px solid #354555; border-radius:8px; }
+QListWidget::item { padding:8px 12px; border-left:3px solid transparent; }
+QListWidget::item:selected { background:#223b43; border-left-color:#85dfcc; color:white; }
+QPushButton, QSpinBox, QLineEdit { background:#293848; border:1px solid #45586b; padding:6px 8px; border-radius:6px; }
+QSpinBox, QLineEdit { background:#111923; border-color:#72889e; selection-background-color:#296f65; }
+QPushButton[role="approve"] { background:#81dfca; color:#092c28; border-color:#81dfca; font-weight:600; }
+QPushButton[role="approve"]:hover { background:#a1eddb; }
+QPushButton[role="tab"] { background:transparent; border-color:transparent; color:#b6c4d4; }
+QPushButton[role="tab"]:checked { background:#26394b; color:white; border-bottom:2px solid #85dfcc; }
+QPushButton[role="disclosure"] { background:transparent; color:#9ce3d6; border-color:transparent; padding:4px 6px; }
 QPushButton[role="pause"] { background:#4a3925; color:#ffd089; }
-QPushButton[role="danger"] { background:#48242e; color:#ffb1b8; }
-QPushButton:hover, QPushButton:focus, QLineEdit:focus, QSpinBox:focus { border-color:#8adbc9; }
-QPushButton:disabled { background:#272e38; color:#8995a2; }
-QLabel[role="title"] { color:#91e2d2; font-weight:600; }
-QLabel[role="heading"] { font-weight:600; }
+QPushButton[role="danger"] { background:#352633; border-color:#794453; color:#ffb6bf; }
+QPushButton[role]:hover, QPushButton:hover, QCheckBox:hover { border-color:#83b8bd; }
+QPushButton[role]:focus, QPushButton:focus, QCheckBox:focus, QLineEdit:focus, QSpinBox:focus,
+QListWidget:focus { border-color:#9ce3d6; }
+QPushButton[role="approve"]:focus { border:2px solid white; padding:5px 7px; }
+QPushButton:disabled, QPushButton[role]:disabled { background:#272e38; border-color:#394653; color:#9caab9; }
+QLabel[role="title"], QLabel[role="heading"] { color:#f3f7fc; font-weight:600; }
+QLabel[role="accent"] { color:#91e2d2; font-weight:600; }
 QLabel[role="active"] { color:#85e6af; font-weight:600; }
 QLabel[role="warning"] { color:#ffc579; font-weight:600; }
-QLabel[role="muted"] { color:#aab8ca; }
-'''
+QLabel[role="muted"] { color:#afc0d3; }
+'''.replace('CHECK_ICON', Path(__file__).with_name('assets').joinpath('check.svg').as_posix())
+
+
+class CheckBox(QCheckBox):
+    def hitButton(self, pos):
+        return self.rect().contains(pos)
+
+
+def scale_type(widget, factor):
+    font = widget.font()
+    if font.pointSizeF() > 0:
+        font.setPointSizeF(font.pointSizeF() * factor)
+    else:
+        font.setPixelSize(round(font.pixelSize() * factor))
+    widget.setFont(font)
 
 
 def line(layout):
     row = QHBoxLayout()
+    row.setSpacing(8)
     layout.addLayout(row)
     return row
 
@@ -41,7 +78,7 @@ def card(layout):
     frame.setProperty('role', 'card')
     layout.addWidget(frame)
     box = QVBoxLayout(frame)
-    box.setContentsMargins(12, 10, 12, 10)
+    box.setContentsMargins(16, 12, 16, 12)
     box.setSpacing(8)
     return box
 
@@ -59,6 +96,8 @@ def label(layout, text, role=''):
     widget.setWordWrap(True)
     widget.setText(text)
     widget.setProperty('role', role)
+    if role in ('title', 'heading'):
+        scale_type(widget, 1.4 if role == 'title' else 1.15)
     layout.addWidget(widget)
     return widget
 
@@ -164,8 +203,9 @@ class ConversationPanel(QFrame):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
         bar = QHBoxLayout()
-        bar.setContentsMargins(16, 10, 16, 6)
+        bar.setContentsMargins(12, 12, 12, 8)
         self.navigation = QHBoxLayout()
+        self.navigation.setSpacing(2)
         bar.addLayout(self.navigation)
         bar.addStretch()
         self.close_button = QPushButton('Close  ·  Esc')

@@ -6,7 +6,7 @@ from itertools import groupby
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QCheckBox, QLineEdit, QPushButton, QSpinBox, QVBoxLayout, QWidget
 
-from conversation_panel import ConversationPanel, card, label, line
+from conversation_panel import CheckBox, ConversationPanel, card, label, line, scale_type
 from permissions import AGENT, NAMES, WRITES, keyboard_keys
 
 
@@ -117,7 +117,7 @@ def limits(layout, terms, draft, *, managing=False):
     if len(terms.operations) > 1:
         row = line(layout)
         for op in terms.operations:
-            check = QCheckBox(op)
+            check = CheckBox(op)
             check.setChecked(True)
             draft.bind(op, check)
             operations[op] = check
@@ -139,7 +139,7 @@ def limits(layout, terms, draft, *, managing=False):
             draft.bind(field, edit)
             fields[field] = edit
             row.addWidget(edit)
-    priority = QCheckBox('My input takes priority during use and for 1s after')
+    priority = CheckBox('My input takes priority during use and for 1s after')
     if terms.kind in WRITES:
         priority.setChecked(not managing or not terms.simultaneous)
         priority.setEnabled(terms.simultaneous)
@@ -170,6 +170,7 @@ class PermissionPanel(ConversationPanel):
         self.tabs = {}
         for page in ('Overview', 'Requests', 'History'):
             tab = QPushButton(page)
+            tab.setProperty('role', 'tab')
             tab.setCheckable(True)
             tab.clicked.connect(lambda checked, page=page: self.show_page(page))
             self.navigation.addWidget(tab)
@@ -319,13 +320,14 @@ class PermissionPanel(ConversationPanel):
         options = []
         for t in sorted(req.terms, key=lambda x: x.kind not in WRITES):
             draft = self.drafts.setdefault((req.id, t), LimitDraft())
-            row = line(layout)
-            check = QCheckBox()
+            check = CheckBox(NAMES[t.kind])
+            check.setProperty('role', 'permission')
+            scale_type(check, 1.1)
             check.setAccessibleName(NAMES[t.kind])
             check.setChecked(True)
             draft.bind('selected', check)
-            row.addWidget(check)
-            label(row, t.describe(), 'warning' if t.kind in WRITES else '')
+            layout.addWidget(check)
+            label(layout, t.describe().split(' · ', 1)[1], 'warning' if t.kind in WRITES else 'muted')
             options.append((check, t, limits(layout, t, draft)))
         row = line(layout)
         def selected():
