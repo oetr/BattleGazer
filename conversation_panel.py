@@ -105,10 +105,12 @@ def label(layout, text, role=''):
 
 class PanelOverlay(QFrame):
     covered = Signal(bool)
+    compact_changed = Signal(bool)
 
     def __init__(self, header):
         super().__init__()
         self.header = header
+        self.compact = False
         self.active = None
         self.setObjectName('panelOverlay')
         self.setStyleSheet('#panelOverlay { background:rgba(5, 9, 15, 175); }')
@@ -120,6 +122,11 @@ class PanelOverlay(QFrame):
         layout.addStretch(1)
         QShortcut(Qt.Key.Key_Escape, self, self.dismiss)
         self.hide()
+
+    def set_compact(self, compact):
+        if compact != self.compact:
+            self.compact = compact
+            self.compact_changed.emit(compact)
 
     def present(self, panel):
         if self.active is panel:
@@ -190,12 +197,18 @@ class ConversationPanel(QFrame):
         self.overlay = overlay
         overlay.layout().insertWidget(0, self)
         self.hide()
+        self.title = title
+        self.badge = ''
+        overlay.compact_changed.connect(self.render_toggle)
         self.toggle = QPushButton(title, overlay.header)
         self.toggle.setCheckable(True)
         self.toggle.setAccessibleName(title)
         self.toggle.setStyleSheet('''
-            QPushButton { color:#a7e8dc; background:#21383c; padding:6px; border-radius:6px; }
-            QPushButton:checked, QPushButton:hover { background:#365e58; color:white; }
+            QPushButton { color:#e7edf5; background:#1e2c3a; padding:7px 8px;
+                          border:1px solid #354555; border-radius:8px; }
+            QPushButton:hover { background:#2a3c4e; }
+            QPushButton:checked { background:#25463f; border-color:#81dfca; }
+            QPushButton:focus { border-color:#e7edf5; }
         ''')
         header = overlay.header.layout()
         header.insertWidget(min(1, header.count()), self.toggle)
@@ -218,6 +231,16 @@ class ConversationPanel(QFrame):
         self.scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.scroll.setWidgetResizable(True)
         layout.addWidget(self.scroll)
+
+    def set_badge(self, badge):
+        self.badge = badge
+        self.render_toggle()
+
+    def render_toggle(self):
+        text = f'{self.title}  {self.badge}'.strip()
+        self.toggle.setText(self.badge if self.overlay.compact else text)
+        self.toggle.setToolTip(text)
+        self.toggle.setAccessibleName(text)
 
     def toggle_panel(self):
         if self.overlay.active is self:

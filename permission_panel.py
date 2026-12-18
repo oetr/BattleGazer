@@ -373,7 +373,7 @@ class PermissionPanel(ConversationPanel):
         self.version = version
         self.stats = []
         count = len(p.pending)
-        self.toggle.setText('Permissions' + (f'  ● {count}' if count else ''))
+        self.set_badge(f'● {count}' if count else '')
         bar = self.scroll.verticalScrollBar()
         position = bar.value() if not force and self.overlay.active is self else 0
         # Snapshot before hiding the body: focus loss can normalize a half-typed number.

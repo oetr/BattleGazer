@@ -139,7 +139,7 @@ def create_conversation_window(history: ConversationHistory, settings: object,
         QApplication, QMainWindow, QWidget, QGridLayout, QVBoxLayout, QHBoxLayout, QLabel,
         QPushButton, QToolButton, QTextEdit, QSizePolicy,
     )
-    from conversation_panel import PanelOverlay
+    from conversation_panel import PanelOverlay, SCROLL_STYLE, scale_type
 
     def header_icon(size: int, artwork: str) -> QIcon:
         svg = f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">{artwork}</svg>'
@@ -162,15 +162,10 @@ def create_conversation_window(history: ConversationHistory, settings: object,
         )
 
     def clown_icon() -> QIcon:
-        return header_icon(22,
-            '<g fill="#ff66b6"><circle cx="5" cy="7" r="4"/><circle cx="4" cy="13" r="4"/></g>'
-            '<g fill="#00e8ff"><circle cx="19" cy="7" r="4"/><circle cx="20" cy="13" r="4"/></g>'
-            '<circle cx="12" cy="13" r="9" fill="#fff7ed"/>'
-            '<path d="M9 5l3-5 3 5Z" fill="#fff552"/>'
-            '<g fill="none" stroke-width="1.7" stroke-linecap="round">'
-            '<path d="M7 11q1.5-3 3 0M14 11q1.5-3 3 0" stroke="#360964"/>'
-            '<path d="M8 16q4 5 8 0" stroke="#d92950"/></g>'
-            '<circle cx="12" cy="13" r="2.5" fill="#ff304b"/>'
+        return header_icon(20,
+            '<g fill="none" stroke="#d7e0eb" stroke-width="1.7" stroke-linejoin="round">'
+            '<path d="M2 13Q12 1 22 13Q12 25 2 13Z"/><circle cx="12" cy="13" r="3"/>'
+            '<path d="M17 2v5M14.5 4.5h5" stroke="#bca6f5" stroke-linecap="round"/></g>'
         )
 
     application = QApplication.instance()
@@ -406,10 +401,11 @@ def create_conversation_window(history: ConversationHistory, settings: object,
             layout.setSpacing(0)
             header = QWidget(root)
             header.setObjectName("conversationHeader")
-            header.setFixedHeight(56)
+            header.setMinimumHeight(60)
+            header.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
             header_layout = QHBoxLayout(header)
-            header_layout.setContentsMargins(18, 6, 18, 6)
-            header_layout.setSpacing(10)
+            header_layout.setContentsMargins(16, 8, 16, 8)
+            header_layout.setSpacing(8)
             identity = QVBoxLayout()
             identity.setContentsMargins(0, 0, 0, 0)
             identity.setSpacing(2)
@@ -418,12 +414,15 @@ def create_conversation_window(history: ConversationHistory, settings: object,
             model_row.setSpacing(8)
             self.provider_model = QLabel("Provider · Model", header)
             self.provider_model.setObjectName("providerModel")
+            self.provider_model.setTextFormat(Qt.TextFormat.PlainText)
+            scale_type(self.provider_model, 1.08)
             self.provider_model.setTextInteractionFlags(
                 Qt.TextInteractionFlag.TextSelectableByMouse
                 | Qt.TextInteractionFlag.TextSelectableByKeyboard
             )
             self.context_tokens = QLabel("Context unavailable", header)
             self.context_tokens.setObjectName("contextTokens")
+            scale_type(self.context_tokens, 0.92)
             self.provider_model.setMinimumWidth(1)
             self.context_tokens.setMinimumWidth(1)
             self.agent_status = QLabel("● Ready", header)
@@ -441,12 +440,11 @@ def create_conversation_window(history: ConversationHistory, settings: object,
             self.agent_toggle_button.setObjectName("agentToggleButton")
             self.agent_toggle_button.setCheckable(True)
             self.agent_toggle_button.clicked.connect(self._set_agent_enabled)
-            header_layout.addWidget(self.agent_toggle_button)
             self.clown_vision_button = QToolButton(header)
             self.clown_vision_button.setObjectName("clownVisionButton")
             self.clown_vision_button.setCheckable(True)
             self.clown_vision_button.setIcon(clown_icon())
-            self.clown_vision_button.setIconSize(QSize(22, 22))
+            self.clown_vision_button.setIconSize(QSize(20, 20))
             self.clown_vision_button.setAccessibleName("Clown Vision")
             self.clown_vision_button.setToolTip("Clown Vision: toggle candy colors for the model’s screenshots")
             self.clown_vision_button.setVisible(screenshots_enabled)
@@ -458,9 +456,10 @@ def create_conversation_window(history: ConversationHistory, settings: object,
             self.microphone_button.clicked.connect(self._toggle_microphone)
             for button in (self.clown_vision_button, self.microphone_button):
                 button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
-                button.setFixedSize(34, 34)
+                button.setFixedSize(36, 36)
                 button.setAutoRaise(True)
                 header_layout.addWidget(button)
+            header_layout.addWidget(self.agent_toggle_button)
             layout.addWidget(header, 0, 0)
             layout.addWidget(self.view, 1, 0)
             layout.setRowStretch(1, 1)
@@ -468,11 +467,14 @@ def create_conversation_window(history: ConversationHistory, settings: object,
             composer = QWidget(root)
             composer.setObjectName("nativeComposer")
             composer_layout = QHBoxLayout(composer)
-            composer_layout.setContentsMargins(18, 10, 18, 10)
-            composer_layout.setSpacing(10)
+            composer_layout.setContentsMargins(16, 12, 16, 12)
+            composer_layout.setSpacing(12)
             self.message_input = MessageComposer(composer)
             self.message_input.setObjectName("messageInput")
-            self.message_input.setPlaceholderText("Write a message…")
+            self.message_input.setPlaceholderText("Message BattleGazer…")
+            self.message_input.setAccessibleName("Message")
+            self.message_input.setToolTip("Enter to send · Shift+Enter for a new line")
+            scale_type(self.message_input, 1.08)
             input_palette = self.message_input.palette()
             input_palette.setColor(QPalette.ColorRole.Text, QColor("#edf1f6"))
             input_palette.setColor(QPalette.ColorRole.PlaceholderText, QColor("#929dab"))
@@ -484,6 +486,7 @@ def create_conversation_window(history: ConversationHistory, settings: object,
             self.message_input.send_requested.connect(self._submit_message)
             self.send_button = QPushButton("Send", composer)
             self.send_button.setObjectName("sendButton")
+            self.send_button.setMinimumHeight(42)
             self.send_button.clicked.connect(self._submit_message)
             composer_layout.addWidget(self.message_input, 1)
             composer_layout.addWidget(self.send_button)
@@ -493,33 +496,30 @@ def create_conversation_window(history: ConversationHistory, settings: object,
             self.panels.covered.connect(composer.setDisabled)
             layout.addWidget(self.panels, 1, 0, 2, 1)
             self.setCentralWidget(root)
-            self.setStyleSheet("""
-                QMainWindow { background: #101319; color: #edf1f6; }
-                #conversationRoot { background: #101319; color: #edf1f6; }
-                #conversationHeader, #nativeComposer { background: #171b23; }
-                #conversationHeader { border-bottom: 1px solid #28303a; }
+            self.setStyleSheet(SCROLL_STYLE + """
+                QMainWindow, #conversationRoot { background: #0e151e; color: #edf1f6; }
+                #conversationHeader, #nativeComposer { background: #151f2b; }
+                #conversationHeader { border-bottom: 1px solid #304052; }
                 #conversationHeader QLabel { background: transparent; }
-                #nativeComposer { border-top: 1px solid #28303a; }
-                #providerModel { color: #929dab; font-size: 13px; font-weight: 600; }
-                #contextTokens, #agentStatus { color: #929dab; font-size: 11px; }
-                #conversationHeader QToolButton { border: none; border-radius: 10px;
+                #nativeComposer { border-top: 1px solid #304052; }
+                #providerModel { color: #929dab; font-weight: 600; }
+                #contextTokens { color: #afc0d3; }
+                #agentStatus { color: #9ce3d6; }
+                #conversationHeader QToolButton { border: 1px solid transparent; border-radius: 8px;
                     background: transparent; padding: 0px; }
-                #conversationHeader QToolButton:hover { background: #222a34; }
-                QToolButton#clownVisionButton:checked { background: #702e86; border: 1px solid #ff66b6; }
-                QToolButton#clownVisionButton:checked:hover { background: #8a388d; }
-                #sendButton { border: 1px solid #3a4651; border-radius: 10px;
-                    background: #222a34; padding: 8px 12px; }
-                #sendButton:hover { background: #2b3540; }
-                #agentToggleButton { border: 1px solid #3a4651; border-radius: 6px;
-                    background: #365e58; color: #ffffff; padding: 8px 12px; font-weight: 600; }
-                #agentToggleButton:hover { background: #477c70; }
-                #agentToggleButton:checked { background: #a63240; }
-                #agentToggleButton:checked:hover { background: #c13d4c; }
-                #messageInput { border: 1px solid #37414d; border-radius: 10px;
-                    background: #11151b; color: #edf1f6; selection-background-color: #365e58;
+                #conversationHeader QToolButton:hover { background: #293848; }
+                #clownVisionButton:checked { background: #45395e; border-color: #bca6f5; }
+                #sendButton, #agentToggleButton { border: 1px solid transparent; border-radius: 8px;
+                    background: #81dfca; color: #092c28; padding: 8px 16px; font-weight: 600; }
+                #sendButton:hover, #agentToggleButton:hover { background: #a1eddb; }
+                #sendButton:disabled { background: #293848; color: #9caab9; }
+                #agentToggleButton:checked { background: #ac3445; color: white; }
+                #agentToggleButton:checked:hover { background: #c13d50; }
+                #conversationHeader QToolButton:focus, #agentToggleButton:focus, #sendButton:focus { border-color: white; }
+                #messageInput { border: 1px solid #72889e; border-radius: 10px;
+                    background: #0e151e; color: #edf1f6; selection-background-color: #365e58;
                     selection-color: #edf1f6; padding: 8px 10px; }
-                #messageInput:focus { border-color: #5d998b; }
-                #sendButton { background: #365e58; }
+                #messageInput:focus { border-color: #81dfca; }
             """)
             initial_metadata = conversation_metadata() if conversation_metadata else {}
             self.set_conversation_metadata(initial_metadata)
@@ -555,6 +555,15 @@ def create_conversation_window(history: ConversationHistory, settings: object,
         def install_tasks(self, tasks):
             from task_panel import TaskPanel
             self.task_panel = TaskPanel(tasks, self.panels)
+            self.task_panel.toggle.setIcon(header_icon(18,
+                '<path d="M4 5h3v3H4zM4 11h3v3H4zM4 17h3v3H4zM11 6.5h9M11 12.5h9M11 18.5h6" '
+                'fill="none" stroke="#a7e8dc" stroke-width="1.7" stroke-linecap="round"/>'))
+
+        def resizeEvent(self, event):
+            super().resizeEvent(event)
+            compact = self.width() < max(660, self.fontMetrics().height() * 38)
+            self.context_tokens.setVisible(not compact)
+            self.panels.set_compact(compact)
 
         def _show_link_preview(self, destination: str) -> None:
             url = QUrl(destination)
@@ -695,6 +704,7 @@ def create_conversation_window(history: ConversationHistory, settings: object,
                 self.context_tokens.setText(f"≈{compact} context")
             else:
                 self.context_tokens.setText("Context unavailable")
+            self.provider_model.setToolTip(f'<qt>{escape(self.provider_model.text())}<br>{self.context_tokens.text()}</qt>')
 
         def closeEvent(self, event: object) -> None:
             settings.setValue("geometry", self.saveGeometry())

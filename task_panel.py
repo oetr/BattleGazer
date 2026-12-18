@@ -25,7 +25,7 @@ class TaskList(QListWidget):
 
 class TaskPanel(ConversationPanel):
     def __init__(self, tasks, overlay):
-        super().__init__(overlay, 'Background tasks')
+        super().__init__(overlay, 'Tasks')
         self.tasks = tasks
         label(self.navigation, 'Background tasks', 'title')
         body = QWidget()
@@ -151,7 +151,7 @@ class TaskPanel(ConversationPanel):
 
     def refresh(self):
         tasks = self.tasks
-        self.toggle.setText(f"Tasks {len(tasks.tasks)}")
+        self.set_badge(str(len(tasks.tasks)) if tasks.tasks else '')
         if not self.toggle.isChecked():
             self.set_offer(None)
             return
