@@ -34,6 +34,42 @@ class CaptureTests(unittest.TestCase):
         d.sync()
         self.capture = self.enterContext(closing(XCapture(self.name)))
 
+    def test_initial_holds_use_physical_sources_and_priority_starts_on_fresh_open(self):
+        from unittest.mock import patch
+        from PySide6.QtWidgets import QApplication
+        from Xlib import X, XK
+        from input_monitor import InputMonitor
+
+        app = QApplication.instance() or QApplication([])
+        self.enterContext(patch.dict(os.environ, DISPLAY=self.name, XDG_SESSION_TYPE='x11'))
+        now = 10
+        monitor = self.enterContext(closing(InputMonitor(lambda _: None, self.fail, lambda: now)))
+        d = self.display
+        key = d.keysym_to_keycode(XK.XK_Right)
+        for physical in (False, True):
+            d.xtest_fake_input(X.KeyPress, key)
+            d.xtest_fake_input(X.ButtonPress, 1)
+            d.sync()
+            if physical:
+                # Simulate physical slaves with Xvfb's only injectable devices.
+                with patch('input_monitor.synthetic', return_value=False):
+                    monitor.open()
+            else:
+                monitor.open()
+            for device in ('keyboard', 'mouse'):
+                self.assertTrue(monitor.yielding(device, now))
+            now += 1
+            monitor.open()
+            for device in ('keyboard', 'mouse'):
+                self.assertEqual(monitor.yielding(device, now), physical)
+            d.xtest_fake_input(X.KeyRelease, key)
+            d.xtest_fake_input(X.ButtonRelease, 1)
+            d.sync()
+            monitor.sync()
+            now += 1
+            self.assertFalse(any(monitor.yielding(device, now) for device in monitor.down))
+            monitor.close()
+
     def test_raw_input_ignores_xtest_and_drains_real_xi_packets(self):
         from unittest.mock import patch
         from PySide6.QtWidgets import QApplication

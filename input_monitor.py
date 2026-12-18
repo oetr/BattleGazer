@@ -8,6 +8,7 @@ import time
 from PySide6.QtCore import QObject, QSocketNotifier
 from Xlib import X, XK, error
 from Xlib.ext import ge, xinput as xi
+from Xlib.protocol import rq
 
 from desktop_control import key_identity
 from live_capture import _pid
@@ -34,6 +35,29 @@ def key_name(symbol):
 def synthetic(device):
     # XTEST is shared by clients. XI2 distinguishes devices, not sending processes.
     return device.name.startswith('Virtual core XTEST ') or device.name == 'BattleGazer Smooth Scroll'
+
+
+class QueryDeviceState(rq.ReplyRequest):
+    # XI2 lists supported keys, not held keys. XI1 exposes the per-slave down bitmaps.
+    _request = rq.Struct(rq.Card8('opcode'), rq.Opcode(30), rq.RequestLength(), rq.Card8('deviceid'), rq.Pad(3))
+    _reply = rq.Struct(rq.ReplyCode(), rq.Pad(1), rq.Card16('sequence_number'), rq.ReplyLength(),
+                       rq.Card8('classes'), rq.Pad(23), rq.Binary('state'))
+
+    def held(self):
+        data = self.state
+        for _ in range(self.classes):
+            kind, size = data[:2]
+            if not 4 <= size <= len(data) or kind in (0, 1) and size != 36:
+                raise RuntimeError('Invalid XInput device state')
+            if kind in (0, 1):
+                for code in range(1, 256):
+                    if data[4 + code // 8] & (1 << (code % 8)):
+                        yield kind, code
+            data = data[size:]
+
+
+def button_name(code):
+    return MOUSE_BUTTONS[code-1] if 1 <= code <= 3 else f'button{code}'
 
 
 def motion(data):
@@ -88,11 +112,17 @@ class InputMonitor(QObject):
                                         xi.RawButtonPressMask | xi.RawButtonReleaseMask | xi.RawMotionMask),
                                        (xi.AllDevices, xi.HierarchyChangedMask)])
             self.names = {i: key_name(d.keycode_to_keysym(i, 0)) for i in range(8, 256)}
-            keys = d.query_keymap()
-            self.down['keyboard'] = {self.names[i] for i in self.names if keys[i//8] & (1 << (i % 8))}
-            mask = root.query_pointer().mask
-            self.down['mouse'] = {b for i, b in enumerate(MOUSE_BUTTONS) if mask & (X.Button1Mask << i)}
+            for source, virtual in self.sources.items():
+                if virtual:
+                    continue
+                state = QueryDeviceState(display=d.display, opcode=self.opcode, deviceid=source)
+                for kind, code in state.held():
+                    if kind == 0:
+                        self.contact('keyboard', self.names[code], True, (source, code))
+                    elif not 4 <= code <= 7:
+                        self.contact('mouse', button_name(code), True, (source, code))
             self.sync()
+            self.until = dict.fromkeys(self.down, self.clock() + 1)
             self.reader = QSocketNotifier(d.fileno(), QSocketNotifier.Type.Read, self)
             self.reader.activated.connect(self.drain)
         except Exception:
@@ -154,8 +184,7 @@ class InputMonitor(QObject):
                         if e.evtype == xi.RawButtonPress:
                             self.record('mouse', 'scroll', code)
                     else:
-                        button = MOUSE_BUTTONS[code-1] if 1 <= code <= 3 else f'button{code}'
-                        self.record('mouse', button, e.evtype == xi.RawButtonPress, (source, code))
+                        self.record('mouse', button_name(code), e.evtype == xi.RawButtonPress, (source, code))
         except Exception:
             try:
                 self.close()
@@ -196,17 +225,20 @@ class InputMonitor(QObject):
                                            for k in map(key_identity, t.keys))
         return (name if name in ('motion', 'scroll') else 'buttons') in t.operations
 
+    def contact(self, device, name, pressed, source):
+        contacts = self.contacts.setdefault((device, name), set())
+        if pressed:
+            contacts.add(source)
+            self.down[device].add(name)
+        else:
+            contacts.discard(source)
+            if not contacts:
+                del self.contacts[device, name]
+                self.down[device].discard(name)
+
     def record(self, device, name, value, source=None):
         if isinstance(value, bool):
-            contacts = self.contacts.setdefault((device, name), set())
-            if value:
-                contacts.add(source)
-                self.down[device].add(name)
-            else:
-                contacts.discard(source)
-                if not contacts:
-                    del self.contacts[device, name]
-                    self.down[device].discard(name)
+            self.contact(device, name, value, source)
         self.until[device] = self.clock() + 1
         self.takeover(device)
         for key, g in list(self.readers.items()):
