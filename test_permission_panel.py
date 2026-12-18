@@ -37,7 +37,6 @@ class NativeConsent(unittest.TestCase):
     def test_partial_grant_tightening_start_and_revoke(self):
         self.p.propose([self.tap, Terms('overlay')])
         self.panel.refresh()
-        self.button('Edit limits').click()
         body = self.panel.scroll.widget()
         next(c for c in body.findChildren(QCheckBox) if c.accessibleName() == 'Draw overlays').click()
         next(c for c in body.findChildren(QSpinBox) if c.accessibleName() == 'rate').setValue(2)
@@ -94,11 +93,30 @@ class NativeConsent(unittest.TestCase):
         replacement, = self.p.grants.values()
         self.assertFalse(replacement.enabled)
 
+    def test_escape_from_limits_defers_only_existing_requests(self):
+        first = self.p.propose([self.tap])
+        self.panel.refresh()
+        self.window.activateWindow()
+        self.app.processEvents()
+        keys = next(k for k in self.panel.findChildren(QLineEdit) if k.accessibleName() == 'Allowed keys')
+        keys.setFocus()
+        QTest.keyClick(keys, Qt.Key.Key_Escape)
+        self.assertFalse(self.panel.isVisible())
+        self.p.current = lambda request: True
+        self.p.propose([Terms('overlay')], owner='second')
+        self.panel.refresh()
+        self.assertTrue(self.panel.isVisible())
+        self.button('Reject').click()
+        self.assertFalse(self.panel.isVisible())
+        self.assertEqual(self.p.pending, {AGENT: first})
+        self.assertFalse(self.p.grants)
+        self.panel.toggle.click()
+        self.assertTrue(self.button('Allow Press keys').isEnabled())
+
     def test_select_keys_and_actions_without_widening_the_offer(self):
         self.p.propose([Terms.parse(dict(kind='keyboard_write', operations=['hold', 'tap'],
                                          keys=['x', 'y'], hold_ms=500, total=10))])
         self.panel.refresh()
-        self.button('Edit limits').click()
         body = self.panel.scroll.widget()
         next(c for c in body.findChildren(QCheckBox) if c.text() == 'hold').click()
         keys = next(k for k in body.findChildren(QLineEdit) if k.accessibleName() == 'Allowed keys')

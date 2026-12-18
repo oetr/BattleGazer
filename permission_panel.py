@@ -187,6 +187,7 @@ class PermissionPanel(ConversationPanel):
             except Exception as exc:
                 self.error.setText(str(exc)[:240])
                 self.error.show()
+                self.scroll.verticalScrollBar().setValue(0)
         button.clicked.connect(click)
         return button
 
@@ -208,52 +209,55 @@ class PermissionPanel(ConversationPanel):
             old.setEnabled(False)
             old.hide()
             old.deleteLater()
+        self.deferred.intersection_update({r.id for r in p.pending.values()} | {g.id for g in p.grants.values()})
+        requests = list(p.pending.values())
+        ready = None
+        if not self.page:
+            requests = [r for r in requests if r.id not in self.deferred]
+            if not requests:
+                ready = next((g for g in p.grants.values() if not g.enabled and g.terms.continuous
+                              and g.id not in self.deferred), None)
+            if self.bridge.stopped or not (requests or ready):
+                if self.overlay.active is self:
+                    self.overlay.dismiss()
+                return
+        page = self.page or ('Overview' if ready else 'Requests')
         body = QWidget()
         layout = QVBoxLayout(body)
         layout.setContentsMargins(16, 10, 16, 10)
         self.error = label(layout, '', 'warning')
         self.error.hide()
-        self.deferred.intersection_update({r.id for r in p.pending.values()} | {g.id for g in p.grants.values()})
-        if not self.page:
-            req = next((r for r in p.pending.values() if r.id not in self.deferred), None)
-            ready = next((g for g in p.grants.values() if not g.enabled and g.terms.continuous
-                          and g.id not in self.deferred), None)
-            if self.bridge.stopped or not (req or ready):
-                if self.overlay.active is self:
-                    self.overlay.dismiss()
-                return
-            if req:
-                self.request(layout, req)
-            else:
-                label(layout, 'Waiting for you  ·  ' + recipient(ready.request), 'warning')
-                label(layout, ready.terms.describe())
-                row = line(layout)
-                self.start(row, ready)
-                self.button(row, 'Later', lambda: self.defer(ready))
-                self.button(row, 'Manage', lambda: self.show_page('Overview', ready))
-        else:
+        if self.page:
             heading = line(layout)
             label(heading, 'Permissions', 'title')
             heading.addStretch()
             self.button(heading, 'Revoke all', self.store.invalidate, 'danger')
-            if self.page == 'Requests':
-                if not count:
-                    label(layout, 'No pending requests.', 'muted')
-                for r in list(p.pending.values()):
-                    self.request(layout, r, expanded=True)
-            elif self.page == 'History':
-                for e in reversed(p.history):
-                    if e['event'] == 'Pending':
-                        continue
-                    label(layout, f"{e['at']} · {e['event']} · {e['owner'][:10]} · {e['label']}", 'title')
-                    label(layout, '\n'.join(e['contracts']), 'muted')
-                    if e['usage']:
-                        label(layout, usage(e['usage']))
-            else:
-                self.overview(layout)
+        if page == 'Requests':
+            if not requests:
+                label(layout, 'No pending requests.', 'muted')
+            for request in requests:
+                self.request(card(layout), request)
+        elif page == 'History':
+            for e in reversed(p.history):
+                if e['event'] == 'Pending':
+                    continue
+                label(layout, f"{e['at']} · {e['event']} · {e['owner'][:10]} · {e['label']}", 'title')
+                label(layout, '\n'.join(e['contracts']), 'muted')
+                if e['usage']:
+                    label(layout, usage(e['usage']))
+        elif ready:
+            box = card(layout)
+            label(box, 'Approved but paused  ·  ' + recipient(ready.request), 'warning')
+            label(box, ready.terms.describe())
+            row = line(box)
+            self.start(row, ready)
+            self.button(row, 'Later', lambda: self.defer(ready))
+            self.button(row, 'Manage', lambda: self.show_page('Overview', ready))
+        else:
+            self.overview(layout)
         layout.addStretch()
-        for page, tab in self.tabs.items():
-            tab.setChecked(page == self.page)
+        for name, tab in self.tabs.items():
+            tab.setChecked(name == page)
         self.scroll.setWidget(body)
         self.scroll.updateGeometry()
         self.overlay.present(self)
@@ -263,8 +267,10 @@ class PermissionPanel(ConversationPanel):
         self.deferred.add(obj.id)
         self.show_page(None)
 
-    def request(self, layout, req, expanded=False):
+    def request(self, layout, req):
         label(layout, 'Permission requested  ·  ' + recipient(req), 'warning')
+        if any(t.continuous for t in req.terms):
+            label(layout, 'Continuous control stays paused until you press Start.', 'muted')
         options = []
         for t in sorted(req.terms, key=lambda x: x.kind not in WRITES):
             row = line(layout)
@@ -273,9 +279,7 @@ class PermissionPanel(ConversationPanel):
             check.setChecked(True)
             row.addWidget(check)
             label(row, t.describe(), 'warning' if t.kind in WRITES else '')
-            options.append((check, t, limits(layout, t) if expanded else lambda t=t: replace(t, simultaneous=False)))
-            if t.simultaneous and not expanded:
-                label(layout, 'User priority retained. Open Edit limits to opt into simultaneous control.', 'muted')
+            options.append((check, t, limits(layout, t)))
         row = line(layout)
         def selected():
             return [get() for check, _, get in options if check.isChecked()]
@@ -303,8 +307,6 @@ class PermissionPanel(ConversationPanel):
         title()
         row = line(layout)
         row.addStretch()
-        if not expanded:
-            self.button(row, 'Edit limits', lambda: self.show_page('Requests'))
         self.button(row, 'Later', lambda: self.defer(req))
         self.button(row, 'Reject', lambda: decide([]), 'danger')
 
