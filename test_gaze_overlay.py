@@ -88,10 +88,13 @@ class OverlayStartupTests(unittest.TestCase):
         self.voice.stop.assert_called_once_with()
         self.window.close.assert_called_once_with()
 
-    def test_default_mode_starts_checkpoint_cameras_and_prediction(self) -> None:
+    def test_cameras_and_prediction_start_only_on_grant(self) -> None:
         desktop = gaze_overlay.OverlayApplication(self.args)
         self.assertTrue(desktop.gaze_enabled)
         self.mocks["load_checkpoint"].assert_called_once_with(self.args.checkpoint)
+        self.mocks['discover_cameras'].assert_not_called()
+        desktop.timer.start.assert_not_called()
+        desktop.set_gaze_active(True)
         self.mocks["discover_cameras"].assert_called_once_with()
         self.assertEqual(self.mocks["CameraThread"].call_args_list, [
             call("one", "/dev/one", self.args.landmarker),
@@ -100,12 +103,17 @@ class OverlayStartupTests(unittest.TestCase):
         for thread in desktop.camera_threads:
             thread.start.assert_called_once_with()
         desktop.timer.start.assert_called_once_with(30)
+        cameras = list(desktop.camera_threads)
+        desktop.set_gaze_active(False)
+        for thread in cameras:
+            thread.stop.assert_called_once()
+        self.assertFalse(desktop.camera_threads)
         desktop.shutdown()
 
     def test_default_mode_still_rejects_missing_cameras(self) -> None:
         self.mocks["discover_cameras"].return_value = {}
         with self.assertRaisesRegex(RuntimeError, "C920 camera IDs do not match checkpoint"):
-            gaze_overlay.OverlayApplication(self.args)
+            gaze_overlay.OverlayApplication(self.args).set_gaze_active(True)
         self.mocks["CameraThread"].assert_not_called()
 
     def test_default_mode_still_rejects_changed_monitor_geometry(self) -> None:

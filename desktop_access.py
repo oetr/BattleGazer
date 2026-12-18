@@ -129,6 +129,12 @@ class DesktopAccess:
         return g and 'position' in g.terms.operations and self.monitor.focused(g.terms, True)
 
     def filter(self, result):
+        if 'events' in result and 'instance_id' in result:
+            if not self.store.get(AGENT, 'microphone'):
+                result.update(events=[], muted=True, available=False)
+            else:
+                for event in result['events']:
+                    self.filter(event)
         if not self.store.get(AGENT, 'gaze') and 'gaze' in result:
             result['gaze'] = None
         if ('mouse' in result or 'pointer' in result) and not self.position():

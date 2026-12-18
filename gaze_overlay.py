@@ -38,6 +38,7 @@ from mouse_buttons import MouseHolds, button_number, check_released
 from python_sandbox import DEFAULT_SECONDS, MAX_PYTHON_KEYS, SandboxJob
 from screen_tools import ScreenJob
 from desktop_access import DesktopAccess, PERMISSION_TOOLS
+from permissions import AGENT, Terms
 from task_layers import LayerTasks, load_picture, paint_layers
 from smooth_scroll import MouseOutput
 
@@ -1633,7 +1634,6 @@ class OverlayApplication:
         self.microphone_request_generation = 0
         self.microphone_pending = False
         self._microphone_requested_muted = True
-        self._microphone_before_stop = True
         self.pending_typed_messages: list[str] = []
         self.pending_typed_ids: list[str] = []
         self.conversation_metadata_state: dict[str, object] = {}
@@ -1692,36 +1692,16 @@ class OverlayApplication:
         self.gaze_filter = OneEuroGazeFilter()
         self.filtered_point: tuple[float, float] | None = None
         self.last_prediction_log = 0.0
-        self._voice_snapshot = self.desktop_state()
-        cameras = discover_cameras() if self.gaze_enabled else {}
-        extra_cameras = sorted(set(cameras) - set(self.camera_ids))
-        if extra_cameras:
-            print(
-                f"Ignoring cameras not listed in checkpoint (they will not be opened): {extra_cameras}",
-                flush=True,
-            )
-        cameras = {serial: device for serial, device in cameras.items() if serial in self.camera_ids}
-        if set(cameras) != set(self.camera_ids):
-            raise RuntimeError(
-                f"C920 camera IDs do not match checkpoint. Expected {self.camera_ids}; "
-                f"found {sorted(cameras)}"
-            )
+        self.landmarker = args.landmarker
+        self.active_devices = {}
+        self.control_bridge.access.updated = self.permissions_changed
+        self.control_bridge.expiry_timer.start(25)
         self.bridge = HotkeyBridge()
         self.bridge.quit_requested.connect(self.application.quit)
         self.bridge.start()
 
-        for serial in self.camera_ids:
-            thread = CameraThread(serial, cameras[serial], args.landmarker)
-            thread.sample_ready.connect(self.on_camera_sample)
-            thread.failure.connect(self.on_camera_failure)
-            thread.status.connect(self.on_status)
-            self.camera_threads.append(thread)
-            thread.start()
-
         self.timer = QTimer()
         self.timer.timeout.connect(self.update_prediction)
-        if self.gaze_enabled:
-            self.timer.start(30)
         self.snapshot_timer = QTimer()
         self.snapshot_timer.timeout.connect(self._refresh_voice_snapshot)
         self.snapshot_timer.start(30)
@@ -1751,9 +1731,9 @@ class OverlayApplication:
                 "(no gaze models loaded or cameras opened).",
                 flush=True,
             )
-        marker_status = "click-through marker enabled" if self.gaze_enabled else "gaze marker disabled"
+        marker_status = "gaze requires permission" if self.gaze_enabled else "gaze marker disabled"
         control_status = (
-            "Screenshots are requested through desktop control; keyboard input is delivered to the focused app."
+            "Desktop control requires session permissions."
             if profile is ToolProfile.DESKTOP else "Screen capture and desktop input commands are disabled."
         )
         print(f"Gaze overlay running on {session}; {marker_status}. {control_status}", flush=True)
@@ -1764,6 +1744,52 @@ class OverlayApplication:
                 file=sys.stderr,
                 flush=True,
             )
+
+    def set_gaze_active(self, enabled):
+        if not enabled:
+            self.timer.stop()
+            for thread in self.camera_threads:
+                thread.stop()
+            self.camera_threads.clear()
+            self.latest.clear()
+            self.last_pair = self.filtered_point = None
+            self.gaze_filter.reset()
+            self.overlay.set_gaze(None)
+            return
+        cameras = discover_cameras()
+        if not set(self.camera_ids) <= cameras.keys():
+            raise RuntimeError('C920 camera IDs do not match checkpoint')
+        for serial in self.camera_ids:
+            thread = CameraThread(serial, cameras[serial], self.landmarker)
+            thread.sample_ready.connect(self.on_camera_sample)
+            thread.failure.connect(self.on_camera_failure)
+            thread.status.connect(self.on_status)
+            self.camera_threads.append(thread)
+            thread.start()
+        self.timer.start(30)
+
+    def permissions_changed(self, owner, kind, event):
+        if owner != AGENT:
+            return
+        p = self.control_bridge.permissions
+        for device in ('microphone', 'gaze'):
+            grant = p.get(AGENT, device)
+            if self.active_devices.get(device) is grant:
+                continue
+            self.active_devices[device] = grant
+            try:
+                if device == 'gaze':
+                    self.set_gaze_active(bool(grant))
+                else:
+                    self.set_microphone_muted(not grant)
+                    if not grant and self.voice:
+                        self.voice._clear_transcription_drafts()
+                        with self.voice._lock:
+                            self.voice._events.clear()
+            except Exception as exc:
+                p.revoke(AGENT, device, 'Device unavailable')
+                print(f'{device} unavailable: {exc}', file=sys.stderr)
+        self._refresh_voice_snapshot()
 
     def current_microphone_state(self) -> dict[str, object]:
         return {
@@ -1799,7 +1825,8 @@ class OverlayApplication:
                 self.microphone_status = "Muted" if self.microphone_muted else status
             self.conversation_window.set_microphone_state(self.current_microphone_state())
             return
-        self.conversation_event({"event": update})
+        if self.control_bridge.permissions.get(AGENT, 'microphone'):
+            self.conversation_event({"event": update})
 
     def _microphone_state_changed(self, state: str) -> None:
         if state not in ("ActiveState", "IdleState"):
@@ -1829,7 +1856,7 @@ class OverlayApplication:
         if self.control_bridge.cancelled.is_set() or getattr(self, "capturing_clean", False):
             return
         if self.tasks.tasks or self.tasks.inflight:
-            follows = any(t.visible and t.status == "running"
+            follows = any(t.visible and not t.waiting and t.status == "running"
                           and (t.kind == "pointer_trail" or t.spec.get("anchor") == "pointer")
                           for t in self.tasks.tasks.values())
             self.tasks.frame(QCursor.pos() if follows else None)
@@ -1838,7 +1865,8 @@ class OverlayApplication:
         return dict(self._voice_snapshot)
 
     def _refresh_voice_snapshot(self) -> None:
-        self._voice_snapshot = self.desktop_state()
+        self._voice_snapshot = self.control_bridge.access.filter(self.desktop_state()) if (
+            self.control_bridge.permissions.get(AGENT, 'microphone')) else dict(gaze=None, mouse=None)
 
     @property
     def microphone_requested_muted(self) -> bool:
@@ -1854,6 +1882,11 @@ class OverlayApplication:
         if generation < self.microphone_request_generation:
             return self.current_microphone_state()
         if not muted:
+            p = self.control_bridge.permissions
+            if self.control_bridge.stopped or not p.get(AGENT, 'microphone'):
+                if not self.control_bridge.stopped and AGENT not in p.pending:
+                    p.propose([Terms('microphone')])
+                return self.current_microphone_state()
             microphone = getattr(self, "microphone", None)
             if microphone is None:
                 raise RuntimeError("Microphone capture is unavailable")
@@ -1889,14 +1922,14 @@ class OverlayApplication:
         self.control_bridge.set_enabled(enabled)
         self.take_typed_messages()
         if not enabled:
-            self._microphone_before_stop = self.microphone_requested_muted
+            for g in list(self.control_bridge.permissions.grants.values()):
+                if g.enabled and (g.terms.continuous or g.terms.kind in ('microphone', 'gaze')):
+                    self.control_bridge.permissions.manage(g, enabled=False)
             self.set_microphone_muted(True)
         if self.voice is not None:
             self.voice._clear_transcription_drafts()
             with self.voice._lock:
                 self.voice._events.clear()
-        if enabled and not self._microphone_before_stop:
-            self.set_microphone_muted(False)
         self.conversation_window.set_agent_enabled(enabled)
 
     def submit_typed_message(self, text: str) -> None:
@@ -2503,6 +2536,9 @@ class OverlayApplication:
     def on_camera_sample(
         self, serial: str, eyes: np.ndarray, features: np.ndarray, timestamp: float
     ) -> None:
+        g = self.control_bridge.permissions.get(AGENT, 'gaze')
+        if not g or timestamp < g.since:
+            return
         self.latest[serial] = (eyes, features, timestamp)
 
     def update_prediction(self) -> None:
@@ -2547,7 +2583,7 @@ class OverlayApplication:
         sample_time = sum(timestamps) / len(timestamps)
         self.filtered_point = self.gaze_filter.filter(point, sample_time)
         self.overlay.set_gaze(self.filtered_point)
-        self._voice_snapshot = self.desktop_state()
+        self._refresh_voice_snapshot()
         if now - self.last_prediction_log >= 1.0:
             self.last_prediction_log = now
             print(
@@ -2564,6 +2600,8 @@ class OverlayApplication:
         self.timer.stop()
         self.snapshot_timer.stop()
         self.task_timer.stop()
+        self.control_bridge.expiry_timer.stop()
+        self.control_bridge.access.monitor.close()
         self.tasks.close()
         self.control_bridge.set_enabled(False)
         self.mouse_output.close()
@@ -2583,7 +2621,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--profile", choices=[profile.value for profile in ToolProfile],
-                       help="desktop: full control (default); companion: chat and annotations, no screen capture "
+                       help="Session permissions start empty. Profile ceiling: desktop (default); companion: chat and annotations, no screen capture "
                             "or desktop input; chat: conversation and listening only")
     modes.add_argument("--no-tools", dest="profile", action="store_const", const=ToolProfile.CHAT.value,
                        help="disable all model actions except listening (--profile chat)")
