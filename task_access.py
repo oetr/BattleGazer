@@ -23,7 +23,9 @@ def source_scope(s):
 
 def contracts(task):
     s = task.spec
-    description = f"{task.kind} · events: {s.get('delivery', 'local')}"
+    delivery = s.get('delivery', 'local')
+    destination = 'local events only' if delivery == 'local' else f'events and measurements to main agent: {delivery}'
+    description = f'{task.kind} · {destination}'
     if 'source_id' in s:
         description += f" · consumes events from {s['source_id']}"
     if s.get('simulate'):
@@ -61,11 +63,11 @@ class TaskAccess:
         task = self.tasks[owner]
         return dict(status='waiting' if task.waiting else task.status, revision=task.revision,
                     contract_revision=task.contract_revision, metrics=task.metrics.copy(), failed=bool(task.error),
-                    updated=task.updated, usage=task.usage.copy(), required=[t.describe() for t in contracts(task)])
+                    updated=task.updated, usage=task.usage.copy(), required=[t.describe() for t in task.requirements])
 
     def request_access(self, owner, terms):
         task = self.tasks[owner]
-        needed = {t.kind: t for t in contracts(task)}
+        needed = {t.kind: t for t in task.requirements}
         if not terms:
             terms = [t for k, t in needed.items() if (owner, k) not in self.permissions.grants]
         requested = []
@@ -81,7 +83,9 @@ class TaskAccess:
         return self.permissions.propose(requested, owner, task.contract_revision, task.spec.get('name', task.kind))
 
     def permitted(self, task):
-        for t in contracts(task):
+        if not task.requirements:
+            return False
+        for t in task.requirements:
             if t.kind in WRITES or task.kind == 'live' and t.kind.endswith('_read'):
                 continue  # Scripts receive empty observations and blocked intents without these.
             grant = self.permissions.get(task.id, t.kind)
@@ -199,6 +203,8 @@ class TaskAccess:
         self.refresh(task)
 
     def update_authority(self, old, new):
+        if new:
+            new.requirements = tuple(contracts(new))
         if old:
             self.release_task(old)
             if not new or security_spec(old.spec) != security_spec(new.spec):

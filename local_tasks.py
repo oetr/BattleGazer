@@ -158,6 +158,7 @@ class Task:
     approved_at: float | None = None
     probe_at: float = 0
     contract_revision: int = 1
+    requirements: tuple = ()
     waiting: bool = False
     usage: dict = field(default_factory=dict)
 
@@ -176,7 +177,7 @@ class Task:
     def seconds(self, now):
         return self.elapsed + (now - self.since if self.status == "running" and not self.waiting else 0)
 
-    def describe(self, now):
+    def describe(self, now, *, native=False):
         spec = self.spec
         permissions = ["crop"] if self.detector else ["draw"]
         if self.kind == "live":
@@ -191,7 +192,9 @@ class Task:
             permissions.append("wake")
         info = dict(id=self.id, revision=self.revision, name=spec.get("name", self.kind), kind=self.kind,
                     status=self.status, visible=self.visible, permissions=permissions, last_update=self.updated,
-                    delivery=delivery, last_event=self.last_event, error=self.error, restore=spec.get("restore", False))
+                    delivery=delivery, failed=bool(self.error), restore=spec.get("restore", False))
+        if native:
+            info.update(last_event=self.last_event, error=self.error)
         info.update({k: spec[k] for k in PLACEMENT if k in spec})
         if not self.detector:
             info["z_index"] = self.z_index
@@ -201,7 +204,7 @@ class Task:
         if "region" in spec:
             layers, color = self.capture
             info.update(region=spec["region"], layers=sorted(layers), color_mode=color)
-        if self.detector:
+        if self.detector and native:
             info.update(measurements=self.detector.measurements)
         if "press" in spec:
             info["requested_key"] = spec["press"]

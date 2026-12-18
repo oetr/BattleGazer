@@ -36,6 +36,7 @@ class TaskContracts(unittest.TestCase):
         self.app = QApplication.instance() or QApplication([])
         self.desktop = d = Mock(geometry=(0, 0, 640, 480), screen_geometries=[(0, 0, 640, 480)])
         d.overlay.task_layers = {}
+        d.overlay.canvas_z = CANVAS_Z.copy()
         d.control_bridge = DesktopControlBridge(DesktopController(d), python_mode='control')
         self.tasks = LayerTasks(d, paint_annotation)
         self.addCleanup(self.tasks.close)
@@ -80,7 +81,6 @@ class TaskContracts(unittest.TestCase):
     def test_last_callback_delivers_without_buying_another_frame(self):
         d = self.desktop
         d.overlay.winId.return_value = 99
-        d.overlay.canvas_z = CANVAS_Z.copy()
         d.overlay.temporary_canvas = d.overlay.annotation_canvas = None
         d.application.screens.return_value = [Mock(geometry=lambda: QRect(*d.geometry), devicePixelRatio=lambda: 1)]
         worker = self.enterContext(patch('live_tasks.LiveWorker')).return_value
@@ -106,7 +106,6 @@ class TaskContracts(unittest.TestCase):
     def test_isolated_worker_observes_only_approved_keys_and_taps_after_start(self):
         d = self.desktop
         d.overlay.winId.return_value = 99
-        d.overlay.canvas_z = CANVAS_Z.copy()
         d.overlay.temporary_canvas = d.overlay.annotation_canvas = None
         d.application.screens.return_value = [Mock(geometry=lambda: QRect(*d.geometry), devicePixelRatio=lambda: 1)]
         monitor = d.control_bridge.access.monitor
@@ -153,6 +152,21 @@ class TaskContracts(unittest.TestCase):
         self.assertFalse(self.p.grants)
         self.assertNotIn(identity, self.tasks.layers)
         self.assertTrue(self.tasks.tasks[identity].waiting)
+
+    def test_local_events_and_script_errors_stay_out_of_agent_reports(self):
+        s = self.stream(True)
+        task = s.task
+        self.tasks.fail(task, RuntimeError('private observation'))
+        self.tasks.emit(task, 'private_event')
+        native = task.describe(self.tasks.clock(), native=True)
+        self.assertEqual(native['last_event']['event'], 'private_event')
+        self.assertEqual(native['error'], 'private observation')
+        listing, = self.tasks.execute('task_list', {})['tasks']
+        self.assertCountEqual(listing['permissions'], ['task', 'overlay', 'python'])
+        for report in listing, self.tasks.health(task.id):
+            self.assertTrue(report['failed'])
+            self.assertNotIn('private', str(report))
+        self.assertNotIn('private', str(self.tasks.events.take(time.monotonic())))
 
     def test_no_worker_until_grant_and_script_edit_invalidates_but_move_does_not(self):
         worker = self.enterContext(patch('live_tasks.LiveWorker'))

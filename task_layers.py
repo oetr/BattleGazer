@@ -174,6 +174,10 @@ class LayerTasks(TaskAccess, TaskManager):
 
     def execute(self, name, args):
         result = super().execute(name, args)
+        for item in result.get('tasks', [result]):
+            if not item.get('removed'):
+                item['permissions'] = [kind for who, kind in self.permissions.grants
+                                       if who == item['id'] and self.permissions.get(who, kind)]
         if name == 'task_start' and result['status'] == 'waiting':
             result['pending'] = self.request_access(result['id'], []).id
         if name == "task_list":

@@ -100,7 +100,7 @@ class TaskPanel(QWidget):
         if not self.toggle.isChecked():
             self.set_offer(None)
             return
-        entries = [t.describe(tasks.clock()) for t in tasks.tasks.values()]
+        entries = [t.describe(tasks.clock(), native=True) for t in tasks.tasks.values()]
         role = Qt.ItemDataRole.UserRole
         current = self.rows.currentItem()
         selected = current.data(role) if current else None
