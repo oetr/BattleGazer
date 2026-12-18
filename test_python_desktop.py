@@ -17,7 +17,7 @@ from PySide6.QtCore import QRect, Qt
 from PySide6.QtGui import QColor, QImage
 from PySide6.QtWidgets import QApplication, QWidget
 
-from desktop_control import CANVAS_Z, ToolProfile
+from desktop_control import CANVAS_Z, ToolProfile, monitor_layout
 from gaze_overlay import (DesktopController, DesktopControlBridge, DesktopSocketServer, GazeOverlay,
                           KeyHolds, OverlayApplication)
 
@@ -64,6 +64,7 @@ class PythonDesktopTests(unittest.TestCase):
         desktop.screen_geometries = [desktop.geometry]
         desktop.application = Mock()
         desktop.application.screens.return_value = [Mock(geometry=lambda: QRect(*desktop.geometry))]
+        desktop.monitor_layout = monitor_layout(desktop.application.screens())
         desktop.conversation_window = Mock()
         desktop.conversation_window.isVisible.return_value = False
         desktop.conversation_window.clown_vision_enabled.return_value = False
@@ -1005,4 +1006,6 @@ print(bg.call('desktop_state', command='type', text='blocked')['gaze'])
         authorize(self.bridge, [dict(kind='keyboard_read', keys=['right'])])
         self.bridge.access.monitor.record('keyboard', 'x', True)
         self.bridge.access.monitor.record('keyboard', 'right', True)
-        self.assertEqual(self.result(self.script(code))['output'], "['right']\n")
+        result = self.result(self.script(code))
+        self.assertEqual(result['output'], "['right']\n")
+        self.assertTrue(result['input_observed'])

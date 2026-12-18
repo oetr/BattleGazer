@@ -1954,9 +1954,18 @@ def run_turn(messages: list[dict[str, object]],
             prompt.append(message)
         return prompt
 
+    def retained_result(name, result):
+        if (name == 'read_input' and result.get('ok') or name == 'run_python' and result.get('input_observed')):
+            status = {k: result[k] for k in ('ok', 'cancelled') if k in result}
+            return dict(status, observation='not retained')
+        if name == 'run_tools' and 'results' in result:
+            items = retained_results(result['results'])
+            if items != result['results']:
+                return dict(result, results=items)
+        return result
+
     def retained_results(results):
-        return [dict(item, result=dict(ok=True, observation='not retained'))
-                if item and item['name'] == 'read_input' and item['result'].get('ok') else item
+        return [dict(item, result=retained_result(item['name'], item['result'])) if item else None
                 for item in results]
 
     def event_identity(call: dict[str, object]) -> str:
@@ -2203,14 +2212,10 @@ def run_turn(messages: list[dict[str, object]],
                 if attachments:
                     messages[-1]["content"] = [{"type": "text", "text": messages[-1]["content"]}, *attachments]
             return
-        if name == 'read_input' and result.get('ok'):
+        retained = retained_result(name, result)
+        if retained is not result:
             observations.append((tool_message, tool_message['content']))
-            tool_message['content'] = json.dumps(dict(ok=True, observation='not retained'))
-        elif name == 'run_tools' and 'results' in result:
-            retained = retained_results(result['results'])
-            if retained != result['results']:
-                observations.append((tool_message, tool_message['content']))
-                tool_message['content'] = json.dumps(dict(result, results=retained), separators=(',', ':'))
+            tool_message['content'] = json.dumps(retained, separators=(',', ':'))
         messages.append({"role": "assistant", "tool_calls": [call]})
         messages.append(tool_message)
 

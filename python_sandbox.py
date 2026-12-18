@@ -89,9 +89,10 @@ class SandboxJob(DesktopJob):
 
     def run_desktop(self, send: Callable[[dict], dict], allow_input: bool) -> dict:
         next_frame = 0.0
+        input_observed = False
 
         def dispatch(name: str, arguments: dict) -> dict:
-            nonlocal next_frame
+            nonlocal next_frame, input_observed
             if name not in OBSERVATION_TOOLS and not (allow_input and name in INPUT_TOOLS):
                 return {"ok": False, "error": "Tool not permitted in this Python sandbox"}
             # One key chord is an atomic GUI operation, unlike chunked typing.
@@ -103,13 +104,19 @@ class SandboxJob(DesktopJob):
                 self.check()
                 next_frame = time.monotonic() + 1 / 60
             result = self.call(name, arguments, send)
+            if name == 'read_input' and result.get('ok'):
+                input_observed = True
             delay = input_delay(name, arguments)
             if result.get("ok") and delay:
                 self.cancelled.wait(min(delay, self.deadline - time.monotonic()))
                 self.check()
             return result
 
-        return self.with_capture_cost(self.run(dispatch))
+        result = self.with_capture_cost(self.run(dispatch))
+        if input_observed:
+            # Stdout and tracebacks can contain arbitrary copies of the observation.
+            result['input_observed'] = True
+        return result
 
     def run(self, dispatch: Callable[[str, dict], dict]) -> dict:
         output = bytearray()
