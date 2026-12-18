@@ -14,6 +14,30 @@ from PySide6.QtCore import QPoint, QRect
 import gaze_overlay
 
 
+class CameraCancellationTests(unittest.TestCase):
+    def test_stop_during_initialization_or_warmup_prevents_further_camera_work(self):
+        for phase in ('landmarker', 'warmup'):
+            thread = gaze_overlay.CameraThread('one', '/dev/mock', Path('mock'))
+            cv, mp, landmarker = Mock(), Mock(), Mock()
+            camera = cv.VideoCapture.return_value
+            camera.get.return_value = 640
+            def create(options):
+                if phase == 'landmarker':
+                    thread.stop()
+                return landmarker
+            mp.tasks.vision.FaceLandmarker.create_from_options.side_effect = create
+            camera.grab.side_effect = thread.stop
+            with self.subTest(phase=phase), patch.dict(sys.modules, cv2=cv, mediapipe=mp):
+                thread.run()
+                landmarker.close.assert_called_once()
+                if phase == 'landmarker':
+                    cv.VideoCapture.assert_not_called()
+                else:
+                    camera.grab.assert_called_once()
+                    camera.read.assert_not_called()
+                    camera.release.assert_called_once()
+
+
 class OverlayStartupTests(unittest.TestCase):
     def setUp(self) -> None:
         stack = ExitStack()
@@ -104,6 +128,10 @@ class OverlayStartupTests(unittest.TestCase):
             thread.start.assert_called_once_with()
         desktop.timer.start.assert_called_once_with(30)
         cameras = list(desktop.camera_threads)
+        def joined(timeout):
+            self.assertTrue(all(thread.stop.called for thread in cameras))
+            return True
+        cameras[0].wait.side_effect = joined
         desktop.set_gaze_active(False)
         for thread in cameras:
             thread.stop.assert_called_once()

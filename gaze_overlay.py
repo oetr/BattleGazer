@@ -1393,9 +1393,13 @@ class CameraThread(QThread):
         capture = None
         landmarker = None
         try:
+            if not self.running:
+                return
             import cv2
             import mediapipe as mp
 
+            if not self.running:
+                return
             landmarker = mp.tasks.vision.FaceLandmarker.create_from_options(
                 mp.tasks.vision.FaceLandmarkerOptions(
                     base_options=mp.tasks.BaseOptions(model_asset_path=str(self.landmarker_path)),
@@ -1404,7 +1408,11 @@ class CameraThread(QThread):
                     output_facial_transformation_matrixes=True,
                 )
             )
+            if not self.running:
+                return
             capture = cv2.VideoCapture(self.device, cv2.CAP_V4L2)
+            if not self.running:
+                return
             capture.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
             capture.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
             capture.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
@@ -1416,11 +1424,17 @@ class CameraThread(QThread):
             if width <= 0 or height <= 0:
                 raise RuntimeError("Camera reported invalid frame dimensions")
             for _ in range(15):
+                if not self.running:
+                    return
                 capture.grab()
+            if not self.running:
+                return
             self.status.emit(f"Camera {self.serial} ready ({width}x{height}).")
             frame_index = 0
             while self.running:
                 okay, bgr = capture.read()
+                if not self.running:
+                    return
                 timestamp = time.monotonic()
                 if not okay:
                     time.sleep(0.01)
@@ -1436,10 +1450,11 @@ class CameraThread(QThread):
                     result.face_landmarks[0], result.facial_transformation_matrixes[0], (width, height),
                 )
                 eyes = extract_eye_crops(rgb, points, cv2)
-                if features is not None and eyes is not None:
+                if self.running and features is not None and eyes is not None:
                     self.sample_ready.emit(self.serial, eyes, features, timestamp)
         except Exception as exc:
-            self.failure.emit(self.serial, str(exc))
+            if self.running:
+                self.failure.emit(self.serial, str(exc))
         finally:
             self.running = False
             if capture is not None:
@@ -1449,7 +1464,6 @@ class CameraThread(QThread):
 
     def stop(self) -> None:
         self.running = False
-        self.wait(5000)
 
 
 class GazeOverlay(QWidget):
@@ -1779,12 +1793,16 @@ class OverlayApplication:
             self.timer.stop()
             for thread in self.camera_threads:
                 thread.stop()
-            self.camera_threads.clear()
             self.latest.clear()
             self.last_pair = self.filtered_point = None
             self.gaze_filter.reset()
             self.overlay.set_gaze(None)
+        # Keep QThreads alive while native initialization or reads finish, without blocking revocation.
+        self.camera_threads = [thread for thread in self.camera_threads if not thread.wait(0)]
+        if not enabled:
             return
+        if self.camera_threads:
+            raise RuntimeError('Cameras are still stopping; try again shortly')
         cameras = discover_cameras()
         if not set(self.camera_ids) <= cameras.keys():
             raise RuntimeError('C920 camera IDs do not match checkpoint')
@@ -2626,6 +2644,8 @@ class OverlayApplication:
         if getattr(self, "shutdown_complete", False):
             return
         self.shutdown_complete = True
+        for thread in self.camera_threads:
+            thread.stop()
         self.timer.stop()
         self.snapshot_timer.stop()
         self.task_timer.stop()
@@ -2641,7 +2661,7 @@ class OverlayApplication:
         if self.microphone is not None:
             self.microphone.stop()
         for thread in self.camera_threads:
-            thread.stop()
+            thread.wait()
         self.conversation_window.close()
         self.overlay.close()
 
