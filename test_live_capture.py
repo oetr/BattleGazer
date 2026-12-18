@@ -171,6 +171,70 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(monitor.read(keyboard), empty)
         monitor.subscribe([])
 
+    def test_scoped_keyboard_requires_delivery_even_if_grab_predates_subscription(self):
+        from unittest.mock import patch
+        from PySide6.QtWidgets import QApplication
+        from Xlib import X, XK, Xatom
+        from Xlib.display import Display
+        from desktop_control import ToolProfile
+        from input_monitor import InputMonitor
+        from permissions import Permissions, Terms
+
+        qt = QApplication.instance() or QApplication([])
+        self.enterContext(patch.dict(os.environ, DISPLAY=self.name, XDG_SESSION_TYPE='x11'))
+        d, w = self.display, self.app
+        root = d.screen().root
+        root.change_property(d.intern_atom('_NET_ACTIVE_WINDOW'), Xatom.WINDOW, 32, [w.id])
+        w.set_input_focus(X.RevertToParent, X.CurrentTime)
+        mask = X.KeyPressMask | X.KeyReleaseMask
+        w.change_attributes(event_mask=mask)
+        d.sync()
+        other = self.enterContext(closing(Display(self.name)))
+        status = other.screen().root.grab_keyboard(False, X.GrabModeAsync, X.GrabModeAsync, X.CurrentTime)
+        self.assertEqual(status, X.GrabSuccess)
+        monitor = self.enterContext(closing(InputMonitor(lambda _: None, self.fail)))
+        monitor.open()
+        monitor.sources = dict.fromkeys(monitor.sources, False)
+        store = Permissions(ToolProfile.DESKTOP)
+        scope = dict(window=w.id, pid=self.pid)
+        terms = [Terms.parse(dict(kind='keyboard_read', keys=['right'], **scope)),
+                 Terms.parse(dict(kind='mouse_read', operations=['buttons'], **scope))]
+        store.decide(store.propose(terms), terms)
+        keyboard, mouse = store.grants.values()
+        monitor.subscribe([mouse])
+        monitor.subscribe([mouse, keyboard])
+        key = d.keysym_to_keycode(XK.XK_Right)
+        for edge in (X.KeyPress, X.KeyRelease):
+            d.xtest_fake_input(edge, key)
+            d.sync()
+            self.assertEqual(monitor.read(keyboard), dict(pressed=[], events=[]))
+            self.assertEqual('right' in monitor.down['keyboard'], edge == X.KeyPress)
+        other.sync()
+        self.assertIn(X.KeyPress, [other.next_event().type for _ in range(other.pending_events())])
+        other.ungrab_keyboard(X.CurrentTime)
+        other.sync()
+        d.xtest_fake_input(X.KeyPress, key)
+        d.xtest_fake_input(X.KeyRelease, key)
+        d.sync()
+        self.assertEqual(monitor.read(keyboard)['events'], [('right', True), ('right', False)])
+        self.assertIn(X.KeyPress, [d.next_event().type for _ in range(d.pending_events())])
+
+        monitor.subscribe([mouse])
+        w.change_attributes(event_mask=0)
+        w.raise_window()
+        root.change_attributes(event_mask=mask)
+        root.set_input_focus(X.RevertToParent, X.CurrentTime)
+        d.xtest_fake_input(X.MotionNotify, x=25, y=15)
+        d.sync()
+        monitor.subscribe([mouse, keyboard])
+        d.xtest_fake_input(X.KeyPress, key)
+        d.xtest_fake_input(X.KeyRelease, key)
+        d.sync()
+        with self.assertRaises(PermissionError):
+            monitor.read(keyboard)
+        self.assertIn(root, [e.window for e in (d.next_event() for _ in range(d.pending_events()))
+                             if e.type == X.KeyPress])
+
     def test_covered_client_follows_resize_and_rejects_retargeting(self):
         self.assertEqual(list_windows(self.name), [dict(window=self.app.id, pid=self.pid, title='Movie',
                                                        width=80, height=60)])

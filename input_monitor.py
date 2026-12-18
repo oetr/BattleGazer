@@ -85,11 +85,24 @@ class Subscription:
     contacts: dict = field(default_factory=dict)
     epoch: int = 0
     grabbed: bool = False
+    pending_key: tuple | None = None
 
     def boundary(self):
         self.events.clear()
         self.contacts.clear()
+        self.pending_key = None
         self.epoch += 1
+
+    def confirm_key(self, event):
+        if not self.pending_key:
+            return
+        timestamp, source, name, pressed = self.pending_key
+        if (event.time, event.detail, event.type == X.KeyPress) != (timestamp, source[1], pressed):
+            return
+        self.pending_key = None
+        if pressed:
+            self.contacts[source] = name
+        self.events.append((name, pressed))
 
 
 class InputMonitor(QObject):
@@ -102,6 +115,7 @@ class InputMonitor(QObject):
         self.until = dict(keyboard=0, mouse=0)
         self.readers = {}
         self.windows = set()
+        self.key_windows = set()
         self.destroyed = set()
 
     def open(self):
@@ -156,6 +170,7 @@ class InputMonitor(QObject):
         d, self.display = self.display, None
         self.readers.clear()
         self.windows.clear()
+        self.key_windows.clear()
         self.destroyed.clear()
         self.contacts.clear()
         for held in self.down.values():
@@ -203,7 +218,11 @@ class InputMonitor(QObject):
                     window, = struct.unpack_from('=I', e.data, 14)
                     self.boundary(window, pointer=True)
                     continue
-                master, _, code, source = struct.unpack_from('=HIIH', e.data)
+                master, timestamp, code, source = struct.unpack_from('=HIIH', e.data)
+                if master == self.keyboard:
+                    # Server timestamps are not unique, even across physical and synthetic keys.
+                    for reader in self.readers.values():
+                        reader.pending_key = None
                 if e.evtype == xi.RawMotion and self.down['mouse']:
                     # Some implicit grabs suppress crossings entirely during a drag.
                     self.boundary(pointer=True)
@@ -212,7 +231,7 @@ class InputMonitor(QObject):
                 if master == self.keyboard:
                     flags, = struct.unpack_from('=I', e.data, 14)
                     self.record('keyboard', self.names[code], e.evtype == xi.RawKeyPress, (source, code),
-                                repeat=bool(flags & xi.KeyRepeat))
+                                repeat=bool(flags & xi.KeyRepeat), timestamp=timestamp)
                 elif master == self.pointer:
                     if e.evtype == xi.RawMotion:
                         self.record('mouse', 'motion', motion(e.data))
@@ -239,7 +258,11 @@ class InputMonitor(QObject):
                 reader.grabbed = mode == X.NotifyGrab
 
     def window_event(self, event):
-        if event.type == X.PropertyNotify:
+        if event.type in (X.KeyPress, X.KeyRelease):
+            for reader in self.readers.values():
+                if reader.grant.terms.window == event.window.id:
+                    reader.confirm_key(event)
+        elif event.type == X.PropertyNotify:
             if event.atom == self.active_atom and event.window == self.display.screen().root:
                 self.boundary()
             elif event.atom == self.pid_atom:
@@ -290,19 +313,32 @@ class InputMonitor(QObject):
     def subscribe(self, grants):
         active = {g.id: g for g in grants if g.enabled and g.terms.kind in ('keyboard_read', 'mouse_read')}
         windows = {g.terms.window for g in active.values() if g.terms.window}
+        keys = {g.terms.window for g in active.values() if g.terms.window and g.terms.kind == 'keyboard_read'}
         d = self.display
-        if d and windows != self.windows:
+        changed = (windows ^ self.windows) | (keys ^ self.key_windows)
+        if d and changed:
             # Passive boundaries share the raw stream's server ordering. Selecting routed XI2
             # keys/buttons on a client window can steal its normal core input delivery.
             root = d.screen().root
             root.change_attributes(event_mask=X.PropertyChangeMask if windows else 0)
             mask = X.PropertyChangeMask | X.FocusChangeMask | X.EnterWindowMask | X.LeaveWindowMask | X.StructureNotifyMask
-            for identifier in (windows ^ self.windows) - self.destroyed:
+            key_mask = X.KeyPressMask | X.KeyReleaseMask
+            for identifier in changed - self.destroyed:
                 w = d.create_resource_object('window', identifier)
                 enabled = identifier in windows
-                w.change_attributes(event_mask=mask if enabled else 0)
+                # Never introduce a key selection that would stop propagation to a parent.
+                if identifier in keys:
+                    try:
+                        if w.get_attributes().all_event_masks & key_mask != key_mask:
+                            keys.remove(identifier)
+                    except error.BadWindow:
+                        self.destroyed.add(identifier)
+                        continue
+                selected = mask | key_mask if identifier in keys else mask
+                w.change_attributes(event_mask=selected if enabled else 0)
                 w.xinput_select_events([(xi.AllMasterDevices, xi.EnterMask | xi.LeaveMask if enabled else 0)])
             self.windows = windows
+            self.key_windows = keys - self.destroyed
             self.destroyed.intersection_update(windows)
             self.sync()
         elif d and active.keys() - self.readers.keys():
@@ -327,7 +363,7 @@ class InputMonitor(QObject):
                 del self.contacts[device, name]
                 self.down[device].discard(name)
 
-    def record(self, device, name, value, source=None, *, repeat=False):
+    def record(self, device, name, value, source=None, *, repeat=False, timestamp=None):
         if isinstance(value, bool):
             repeat = repeat or value and source in self.contacts.get((device, name), ())
             self.contact(device, name, value, source)
@@ -340,10 +376,16 @@ class InputMonitor(QObject):
             if t.window:
                 if reader.grabbed or repeat or name == 'motion' and self.down['mouse']:
                     continue
+                if value is False and reader.contacts.pop(source, None) != name:
+                    continue
+                if device == 'keyboard':
+                    # A grab predating subscription is invisible to focus checks. Require
+                    # both physical provenance and server delivery to the approved window.
+                    if t.window in self.key_windows:
+                        reader.pending_key = timestamp, source, name, value
+                    continue
                 if value is True:
                     reader.contacts[source] = name
-                elif value is False and reader.contacts.pop(source, None) != name:
-                    continue
             reader.events.append((name, value))
 
     def yielding(self, device, submitted):
@@ -354,6 +396,8 @@ class InputMonitor(QObject):
         t = g.terms
         device = t.kind.split('_')[0]
         reader = self.readers[g.id]
+        if t.window and device == 'keyboard' and t.window not in self.key_windows:
+            g.deny('cannot verify keyboard delivery to approved window')
         epoch = reader.epoch
         held = set(reader.contacts.values()) if t.window else self.down[device]
         result = dict(pressed=sorted(k for k in held if self.allowed(t, k)),
