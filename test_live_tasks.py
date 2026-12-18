@@ -367,6 +367,42 @@ def on_frame(ctx):
         self.assertIsNone(second.asset)
         self.assertEqual(store.health(AGENT)['shared_remaining'], {'capture': 0})
 
+    def test_shutdown_charges_acquired_frame_once_without_publishing(self):
+        from tempfile import TemporaryDirectory
+        from PySide6.QtCore import QSettings
+        from permissions import Permissions
+        path = self.enterContext(TemporaryDirectory()) + '/permissions.ini'
+        store = self.manager.permissions
+        store.load_rules(QSettings(path, QSettings.Format.IniFormat))
+        store.configure('custom', [Terms('task'), Terms('overlay'), Terms('capture', total=1)])
+        task = self.manager.start(self.spec)
+        engine = self.manager.live
+        engine.advance()
+        engine.pending[0].result(timeout=2)
+        engine.close()
+        engine.collect()
+        self.assertIsNone(task.asset)
+        self.assertEqual(store.budgets['capture'].reserved, 0)
+        store.settings.sync()
+        fresh = Permissions(store.profile, store.python_mode)
+        fresh.load_rules(QSettings(path, QSettings.Format.IniFormat))
+        self.assertEqual(fresh.health(AGENT)['shared_remaining'], {'capture': 0})
+        self.assertIsNone(fresh.get(AGENT, 'capture'))
+
+    def test_shutdown_releases_queued_capture_without_charging(self):
+        store = self.manager.permissions
+        store.configure('custom', [Terms('task'), Terms('overlay'), Terms('capture', total=1)])
+        self.manager.start(self.spec)
+        engine = self.manager.live
+        gate = Event()
+        engine.pool.submit(gate.wait, 4)
+        engine.advance()
+        engine.pending[0].add_done_callback(lambda _: gate.set())
+        engine.close()
+        self.backend.grab.assert_not_called()
+        self.assertEqual(store.budgets['capture'].reserved, 0)
+        store.charge(store.require(AGENT, 'capture'))
+
     def test_late_acquisition_does_not_charge_replacement_grant(self):
         task = self.manager.start(self.spec)
         engine, store = self.manager.live, self.manager.permissions

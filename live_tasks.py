@@ -300,14 +300,21 @@ class LiveEngine(QObject):
             self.capture = None
 
     def close(self):
+        if self.closed:
+            return
         self.closed = True
         self.timer.stop()
+        if self.pending is not None:
+            self.pending[0].cancel()
         for stream in self.streams.values():
+            stream.cancelled = True
             if stream.worker:
                 stream.worker.close(wait=True)
         self.streams.clear()
         self.pool.submit(self._release)
         self.pool.shutdown(wait=True)
+        # A grab already running at cancellation can still acquire pixels.
+        self.collect()
         if self.surface is not None:
             self.surface.destroy()
 
@@ -480,7 +487,7 @@ class LiveEngine(QObject):
 
     @Slot()
     def collect(self):
-        if self.closed or self.pending is None:
+        if self.pending is None:
             return
         future, batch, captures, token, start = self.pending
         if not future.done():
@@ -491,6 +498,8 @@ class LiveEngine(QObject):
         store = self.manager.permissions
         for stream, (grant, pool) in captures.items():
             store.settle_capture(grant, pool, stream in batch.acquired)
+        if self.closed:
+            return
         try:
             self._layout()
             results = future.result()
