@@ -18,13 +18,14 @@ def key_name(symbol):
     common = {XK.XK_Return: 'enter', XK.XK_Escape: 'esc', XK.XK_space: 'space',
               XK.XK_Shift_L: 'shift', XK.XK_Shift_R: 'shift_r', XK.XK_Control_L: 'ctrl',
               XK.XK_Control_R: 'ctrl_r', XK.XK_Alt_L: 'alt', XK.XK_Alt_R: 'alt_r',
-              XK.XK_Super_L: 'cmd', XK.XK_Super_R: 'cmd_r'}
+              XK.XK_Super_L: 'cmd', XK.XK_Super_R: 'cmd_r', XK.XK_Print: 'print_screen'}
     if symbol in common:
         return common[symbol]
     if 33 <= symbol < 127:
         return chr(symbol).lower()
     for name in ('Left', 'Right', 'Down', 'Up', 'BackSpace', 'Tab', 'End', 'Home', 'Delete',
-                 'Page_Up', 'Page_Down', 'Insert', 'Pause', *(f'F{i}' for i in range(1, 21))):
+                 'Page_Up', 'Page_Down', 'Insert', 'Pause', 'Caps_Lock', 'Num_Lock', 'Scroll_Lock',
+                 'Menu', *(f'F{i}' for i in range(1, 21))):
         if XK.string_to_keysym(name) == symbol:
             return name.lower()
     return f'keysym:{symbol}'
@@ -57,6 +58,7 @@ class InputMonitor(QObject):
         self.takeover, self.failed, self.clock = takeover, failed, clock
         self.display = self.reader = None
         self.down = {'keyboard': set(), 'mouse': set()}
+        self.contacts = {}
         self.until = dict(keyboard=0, mouse=0)
         self.readers = {}
         self.queues = {}
@@ -105,6 +107,7 @@ class InputMonitor(QObject):
         d, self.display = self.display, None
         self.readers.clear()
         self.queues.clear()
+        self.contacts.clear()
         for held in self.down.values():
             held.clear()
         if d:
@@ -128,6 +131,13 @@ class InputMonitor(QObject):
                 raise self.errors.get_error()
             while self.display and d.pending_events():
                 e = d.next_event()
+                if e.type == X.MappingNotify and not e.send_event:
+                    if e.request == X.MappingKeyboard:
+                        d.refresh_keyboard_mapping(e)
+                        if any(key_name(d.keycode_to_keysym(i, 0)) != name for i, name in self.names.items()):
+                            raise RuntimeError('Keyboard mapping changed')
+                    elif e.request == X.MappingPointer and tuple(d.get_pointer_mapping()[:3]) != (1, 2, 3):
+                        raise RuntimeError('Pointer mapping changed')
                 if e.type != ge.GenericEventCode or e.send_event or e.extension != self.opcode:
                     continue
                 if e.evtype == xi.HierarchyChanged:
@@ -136,7 +146,7 @@ class InputMonitor(QObject):
                 if self.sources[source]:
                     continue
                 if master == self.keyboard:
-                    self.record('keyboard', self.names[code], e.evtype == xi.RawKeyPress)
+                    self.record('keyboard', self.names[code], e.evtype == xi.RawKeyPress, (source, code))
                 elif master == self.pointer:
                     if e.evtype == xi.RawMotion:
                         self.record('mouse', 'motion', motion(e.data))
@@ -145,7 +155,7 @@ class InputMonitor(QObject):
                             self.record('mouse', 'scroll', code)
                     else:
                         button = MOUSE_BUTTONS[code-1] if 1 <= code <= 3 else f'button{code}'
-                        self.record('mouse', button, e.evtype == xi.RawButtonPress)
+                        self.record('mouse', button, e.evtype == xi.RawButtonPress, (source, code))
         except Exception:
             try:
                 self.close()
@@ -182,13 +192,21 @@ class InputMonitor(QObject):
     @staticmethod
     def allowed(t, name):
         if t.kind == 'keyboard_read':
-            return t.keys == ('*',) or any(key_identity(k) == name for k in t.keys)
+            return t.keys == ('*',) or any((key_name(k) if isinstance(k, int) else k) == name
+                                           for k in map(key_identity, t.keys))
         return (name if name in ('motion', 'scroll') else 'buttons') in t.operations
 
-    def record(self, device, name, value):
+    def record(self, device, name, value, source=None):
         if isinstance(value, bool):
-            held = self.down[device]
-            held.add(name) if value else held.discard(name)
+            contacts = self.contacts.setdefault((device, name), set())
+            if value:
+                contacts.add(source)
+                self.down[device].add(name)
+            else:
+                contacts.discard(source)
+                if not contacts:
+                    del self.contacts[device, name]
+                    self.down[device].discard(name)
         self.until[device] = self.clock() + 1
         self.takeover(device)
         for key, g in list(self.readers.items()):

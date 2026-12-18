@@ -44,6 +44,18 @@ class PhysicalInput(unittest.TestCase):
         self.assertEqual(self.m.read(mouse), dict(pressed=[], events=[('scroll', 5)]))
         self.assertEqual(self.m.read(keyboard)['events'], [])
 
+    def test_one_source_cannot_release_another_sources_hold(self):
+        for device in ('keyboard', 'mouse'):
+            self.m.record(device, 'left', True, 1)
+            self.m.record(device, 'left', True, 2)
+            self.m.record(device, 'left', False, 1)
+            self.now += 2
+            self.assertTrue(self.m.yielding(device, self.now))
+            self.m.record(device, 'left', False, 2)
+            self.assertTrue(self.m.yielding(device, self.now))
+            self.now += 1
+            self.assertFalse(self.m.yielding(device, self.now))
+
     def test_tightening_filters_already_buffered_events(self):
         p = Permissions(ToolProfile.DESKTOP)
         both = Terms.parse(dict(kind='keyboard_read', keys=['left', 'right']))
