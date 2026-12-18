@@ -24,7 +24,7 @@ MAX_REQUEST = 32768
 MAX_PYTHON_KEYS = 8
 MAX_SECONDS = 25  # The enclosing desktop request expires at 29 seconds.
 DEFAULT_SECONDS = 10
-OBSERVATION_TOOLS = {"desktop_state", "draw_overlay", "clear_overlays"} | CAPTURE_TOOLS
+OBSERVATION_TOOLS = {"desktop_state", "read_input", "draw_overlay", "clear_overlays"} | CAPTURE_TOOLS
 
 
 def validate_script(code: object, timeout: object) -> None:

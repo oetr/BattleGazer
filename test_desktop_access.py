@@ -84,3 +84,13 @@ class Access(unittest.TestCase):
         self.desktop.mouse_hold.stop.assert_not_called()
         self.assertFalse(self.call('keys', keys=['x'])['ok'])
         self.assertTrue(self.p.get(AGENT, 'mouse_write'))
+
+    def test_batch_from_before_regrant_cannot_use_replacement(self):
+        import time
+        authorize(self.b)
+        old = time.monotonic_ns()
+        self.p.revoke(AGENT, 'keyboard_write')
+        authorize(self.b, [dict(kind='keyboard_write', operations=['tap'], keys=['x'])])
+        self.assertFalse(self.call('keys', keys=['x'], turn_start=old)['ok'])
+        self.desktop.press_keys.assert_not_called()
+        self.assertTrue(self.call('keys', keys=['x'])['ok'])

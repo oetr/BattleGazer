@@ -230,7 +230,8 @@ class Permissions:
             raise ValueError('Not requested')
         try:
             for t in selected:
-                self.prepare(t)
+                if not t.continuous:
+                    self.prepare(t)
         except Exception:
             self.changed(request.owner, None, 'Unavailable')
             raise

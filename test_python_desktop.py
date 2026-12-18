@@ -971,3 +971,13 @@ print(bg.call('desktop_state', command='type', text='blocked')['gaze'])
         self.assertTrue(result["ok"], result)
         self.assertEqual(result["output"], "9\n")
         self.assertEqual(''.join(c.args[0] for c in self.desktop.type_text.call_args_list), '123456789')
+
+    @unittest.skipUnless(Path('/usr/bin/bwrap').exists(), 'needs Bubblewrap')
+    def test_broker_input_reads_require_independent_filtered_grants(self):
+        from test_desktop_access import authorize
+        code = "print(bg.call('read_input', device='keyboard')['pressed'])"
+        self.assertFalse(self.result(self.script(code))['ok'])
+        authorize(self.bridge, [dict(kind='keyboard_read', keys=['right'])])
+        self.bridge.access.monitor.record('keyboard', 'x', True)
+        self.bridge.access.monitor.record('keyboard', 'right', True)
+        self.assertEqual(self.result(self.script(code))['output'], "['right']\n")

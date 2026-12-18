@@ -2189,10 +2189,10 @@ def run_turn(messages: list[dict[str, object]],
         try:
             result = desktop(name, arguments)
             if cancelled.is_set():
-                return {**result, "ok": False, "cancelled": True}
+                return {"ok": False, "cancelled": True}
             duration = input_delay(name, arguments)
             if result.get("ok") and duration and cancelled.wait(duration):
-                return {**result, "ok": False, "cancelled": True}
+                return {"ok": False, "cancelled": True}
             return result
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
@@ -2527,6 +2527,7 @@ def main() -> None:
             parser.error(str(exc))
     history: list[dict[str, object]] = []
     profile: ToolProfile | None = None
+    gui_session = None
     python_mode = None
     tools: list[dict[str, object]] = []
     send = control.send
@@ -2602,7 +2603,7 @@ def main() -> None:
             return call_desktop(name, arguments, send)
         action = short_action(name, arguments)
         show_status(agent="working", action=action)
-        result = call_desktop(name, arguments, send)
+        result = call_desktop(name, arguments, lambda r: send({**r, 'turn_start': turn_start}))
         if not result.get("ok"):
             show_status(agent="tool error", action=str(result.get("error", "failed"))[:64])
         elif name != "set_status":
@@ -2646,8 +2647,9 @@ def main() -> None:
         except ValueError:
             parser.error(f"GUI reported an unsupported tool profile: {state.get('profile')!r}; restart the GUI and agent")
         selected_mode = state.get("python_sandbox") if selected_profile is ToolProfile.DESKTOP else None
-        if selected_profile is not profile or selected_mode != python_mode:
+        if selected_profile is not profile or selected_mode != python_mode or state.get('session') != gui_session:
             # A GUI restart must not carry screenshots or desktop instructions into a restricted profile.
+            gui_session = state.get('session')
             profile = selected_profile
             python_mode = selected_mode
             model_profile = select_profile(profile, python_mode)
@@ -2717,6 +2719,7 @@ def main() -> None:
             user = " ".join(event.text for event in speech)
         token_totals.update(context=0, input=0, cached=0, output=0)
         request_count = 0
+        turn_start = time.monotonic_ns()
         metrics = TurnMetrics()
         show_status(user=user, agent="thinking", action="")
         try:

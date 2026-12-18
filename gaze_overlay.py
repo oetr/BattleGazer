@@ -473,6 +473,7 @@ class DesktopControlBridge(QObject):
         self.job_done.connect(self.finish_job, Qt.ConnectionType.QueuedConnection)
         self.lock = Lock()
         self.stopped = False
+        self.session = uuid.uuid4().hex
         self.generation = uuid.uuid4().hex
         self.cancelled = Event()
         self.typing: dict[str, object] | None = None
@@ -556,7 +557,8 @@ class DesktopControlBridge(QObject):
         def send(command: dict) -> dict:
             job.check()
             generation = envelope["generation"]
-            child = {"request": {**command, "generation": generation, "mouse_turn": request.get("mouse_turn")},
+            child = {"request": {**command, "generation": generation, "mouse_turn": request.get("mouse_turn"),
+                                 "turn_start": request.get('turn_start', posted)},
                      "generation": generation, "posted": posted,
                      "cancelled": envelope["cancelled"], "expired": job.cancelled,
                      "job": job, "done": Event()}
@@ -765,8 +767,9 @@ class DesktopControlBridge(QObject):
             if turn is not None and (type(turn) is not int or not 0 < turn <= posted):
                 raise ValueError("Invalid mouse turn")
             self.buttons.drain()
+            response = None
             if command == "agent_state":
-                response = {"ok": True, "stopped": self.stopped, "generation": self.generation,
+                response = {"ok": True, "stopped": self.stopped, "generation": self.generation, "session": self.session,
                             "profile": self.profile.value}
                 if self.python_mode:
                     response["python_sandbox"] = self.python_mode
@@ -795,11 +798,13 @@ class DesktopControlBridge(QObject):
                 response = {"ok": True}
             elif not self.profile.allows_command(command):
                 response = {"ok": False, "error": f"{command} is disabled in the {self.profile.value} profile"}
-            elif command in PERMISSION_TOOLS and job is None:
+            elif command in PERMISSION_TOOLS and (job is None or command == 'read_input'):
                 response = dict(ok=True, **self.access.command(command, request.get('arguments', {})))
-            elif self.access.before(envelope):
-                raise PermissionError('Blocked operation')
-            elif command == 'screenshot_window' and job is None:
+            if response is not None:
+                self.finish(envelope, response)
+                return
+            self.access.before(envelope)
+            if command == 'screenshot_window' and job is None:
                 from live_capture import XCapture
                 terms = envelope['grant'].terms
                 with closing(XCapture()) as capture:

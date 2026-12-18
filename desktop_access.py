@@ -77,7 +77,7 @@ class DesktopAccess:
                 'Granted', 'Partially granted', 'Rejected', 'Started'):
             b.tasks.events.push(time.monotonic(), 'immediate', dict(task=owner, event='permission_decision',
                                 decision=event, at=time.time()))
-        if any(k in INPUT for _, k in p.grants):
+        if any(k in INPUT and g.enabled for (_, k), g in p.grants.items()):
             self.monitor.subscribe(p.grants.values())
         elif event != 'Replaced':
             self.monitor.close()
@@ -223,9 +223,12 @@ class DesktopAccess:
         cmd = r.get('command')
         owner = env.get('owner', AGENT)  # Only native envelopes carry recipient identity.
         submitted = env.setdefault('posted', time.monotonic_ns())
-        if cmd in KEYBOARD | MOUSE - {'mouse_up'}:
-            self.input(env, owner, cmd, r, submitted)
-            return False
+        turn_start = r.get('turn_start', submitted)
+        if type(turn_start) is not int or not 0 < turn_start <= submitted:
+            raise ValueError('Invalid turn start')
+        if cmd in (KEYBOARD | MOUSE) - {'mouse_up'}:
+            self.input(env, owner, cmd, r, turn_start)
+            return
         if cmd == 'mouse_up':
             held = self.holders.get('mouse')
             if held and held.request.owner != owner:
@@ -258,11 +261,10 @@ class DesktopAccess:
         elif cmd == 'task_list' and (r.get('arguments') or {}).get('windows'):
             g = self.store.require(owner, 'windows')
         else:
-            return False
-        self.live(g, submitted)
+            return
+        self.live(g, turn_start)
         self.store.charge(g)
         env['grant'] = g
-        return False
 
     def after(self, env, response):
         g = env.get('grant')
@@ -292,7 +294,11 @@ class DesktopAccess:
         self.store.expire()
         self.held(AGENT)
         for device, g in list(self.holders.items()):
-            if g.terms.window and not self.monitor.focused(g.terms, device == 'mouse'):
+            try:
+                focused = self.monitor.focused(g.terms, device == 'mouse')
+            except Exception:
+                focused = False
+            if not focused:
                 self.release(device)
             elif device == 'keyboard' and not self.keys and not self.bridge.typing or (
                     device == 'mouse' and not self.bridge.motion and not self.bridge.buttons.held and
