@@ -155,6 +155,25 @@ class Contracts(unittest.TestCase):
         self.assertEqual(again.mode, 'ask')
         self.assertFalse(again.rules)
 
+    def test_late_capture_notifies_only_consumers_of_the_original_pool(self):
+        self.p.current = lambda request: True
+        for replace_rule in (True, False):
+            with self.subTest(replace_rule=replace_rule):
+                self.p.configure('custom', [Terms('capture', total=1)])
+                self.p.cover([Terms('capture')], 'job', 1)
+                old = self.p.require('job', 'capture')
+                pool = self.p.reserve_capture(old)
+                self.p.invalidate('job')
+                if replace_rule:
+                    self.p.configure('custom', [Terms('capture', total=2)])
+                agent = self.p.require(AGENT, 'capture')
+                self.assertTrue(self.p.active(agent))
+                version = self.p.version
+                self.p.settle_capture(old, pool, True)
+                self.assertEqual((old.count, pool.count, pool.reserved, agent.count), (1, 1, 0, 0))
+                self.assertEqual(self.p.active(agent), replace_rule)
+                self.assertEqual(self.p.version, version if replace_rule else version + 1)
+
     def test_full_reload_honors_profile_and_defers_devices(self):
         settings = Settings()
         self.p.load_rules(settings)

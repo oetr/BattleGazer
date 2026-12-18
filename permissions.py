@@ -659,11 +659,14 @@ class Permissions:
         kind = g.terms.kind
         if pool is None and g.automatic and self.grants.get((g.request.owner, kind)) is g:
             pool = self.budgets[kind]
+        shared_exhausted = False
         if pool is not None:
             pool.add(now, amount)
             if pool is self.budgets.get(kind) and self.rules[kind].total:
+                # A detached capture can still spend the last use for other recipients.
+                shared_exhausted = pool.count >= self.rules[kind].total
                 self.save_rules()
-        if amount and self.consumed(g):
+        if amount and (shared_exhausted or self.consumed(g)):
             self.version += 1
 
     def consumed(self, g):
