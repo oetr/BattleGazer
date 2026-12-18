@@ -1,5 +1,6 @@
 import os
 import unittest
+from unittest.mock import Mock, patch
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 from PySide6.QtCore import QRect
@@ -66,7 +67,6 @@ class CanvasTests(unittest.TestCase):
             self.assertEqual(out.pixelColor(2, 2).alpha(), 0)
 
     def test_default_image_fits_the_whole_desktop_even_on_raster_fallback(self):
-        from unittest.mock import patch
         gpu = GLCanvas(None)
         gpu.enabled = True
         monitors = {0: QRect(-512, 0, 512, 512), 1: QRect(0, 0, 512, 512)}
@@ -91,8 +91,46 @@ class CanvasTests(unittest.TestCase):
             for y in (0, 49):
                 self.assertEqual(covered.pixelColor(x, y).alpha(), 255)
 
+    def mock_gl(self):
+        self.enterContext(patch('live_canvas.QOpenGLContext'))
+        device = self.enterContext(patch('PySide6.QtOpenGL.QOpenGLPaintDevice'))
+
+        def allocate(size, attachment):
+            image = QImage(size, QImage.Format.Format_ARGB32_Premultiplied)
+
+            def bind():
+                device.return_value = image
+                return True
+
+            return Mock(bind=bind, toImage=image.copy)
+
+        buffers = self.enterContext(patch('PySide6.QtOpenGL.QOpenGLFramebufferObject', side_effect=allocate))
+        gpu = GLCanvas(Mock())
+        self.addCleanup(gpu.close)
+        return gpu, buffers
+
+    def test_gl_reuses_alternating_sizes_within_one_frame_budget_and_drops_them_on_close(self):
+        gpu, buffers = self.mock_gl()
+        self.enterContext(patch('live_canvas.MAX_PIXELS', (640 + 800) * 512))
+
+        def render(width):
+            image = compose((width, 512), {'a': self.frame}, [dict(source='a', fit='stretch')], paint_annotation, gpu)
+            self.assertEqual(image.width(), width)
+            self.assertEqual(image.pixelColor(width - 1, 0), QColor('red'))
+
+        for width in (640, 800) * 3:
+            render(width)
+        self.assertEqual(buffers.call_count, 2)
+        render(600)
+        render(800)
+        self.assertEqual(buffers.call_count, 3)
+        render(640)
+        self.assertEqual(buffers.call_count, 4)
+        gpu.close()
+        render(640)
+        self.assertEqual(buffers.call_count, 5)
+
     def test_gl_failure_falls_back_to_the_same_operations(self):
-        from unittest.mock import patch
         gpu = GLCanvas(None)
         gpu.enabled = True
         with patch.object(gpu, '_bind', return_value=False):

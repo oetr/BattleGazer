@@ -1,11 +1,12 @@
 """Ordered operations on a live task's own surface, shared by raster and GL painters."""
 
+from collections import OrderedDict
 from dataclasses import dataclass
 
 from PySide6.QtCore import QRect, QRectF, QSize, Qt
 from PySide6.QtGui import QGuiApplication, QImage, QOffscreenSurface, QOpenGLContext, QPainter, QRegion, QTransform
 
-from live_spec import check_size
+from live_spec import MAX_PIXELS, check_size
 
 
 @dataclass(frozen=True)
@@ -98,7 +99,7 @@ class GLCanvas:
     def __init__(self, surface):
         self.surface = surface
         self.context = None
-        self.buffer = None
+        self.buffers = OrderedDict()
         self.backend = 'raster'
         self.enabled = surface is not None
 
@@ -109,43 +110,56 @@ class GLCanvas:
             self.context = QOpenGLContext()
             self.context.setFormat(self.surface.format())
             if not self.context.create():
-                return False
+                return None
         if not self.context.makeCurrent(self.surface):
-            return False
-        if self.buffer is None:
+            return None
+        if not self.buffers:
             renderer = str(self.context.functions().glGetString(0x1F01)).lower()  # GL_RENDERER
             if any(name in renderer for name in ('llvmpipe', 'softpipe', 'software rasterizer')):
-                return False
-        if self.buffer is None or self.buffer.size() != QSize(*size):
-            self.buffer = FBO(QSize(*size), FBO.Attachment.CombinedDepthStencil)
-        return self.buffer.isValid() and self.buffer.bind()
+                return None
+        if size in self.buffers:
+            self.buffers.move_to_end(size)
+        else:
+            # Keep one frame's worth of sizes across streams and configuration changes.
+            pixels = size[0] * size[1] + sum(w * h for w, h in self.buffers)
+            while pixels > MAX_PIXELS:
+                w, h = self.buffers.popitem(last=False)[0]
+                pixels -= w * h
+            self.buffers[size] = FBO(QSize(*size), FBO.Attachment.CombinedDepthStencil)
+        buffer = self.buffers[size]
+        return buffer if buffer.isValid() and buffer.bind() else None
 
     def close(self):
         if self.context is not None:
             self.context.makeCurrent(self.surface)
-            self.buffer = None
+            self.buffers.clear()
             self.context.doneCurrent()
             self.context = None
+
+    def _render_gl(self, size, frames, views, paint, tile):
+        from PySide6.QtOpenGL import QOpenGLPaintDevice
+
+        buffer = self._bind(tuple(size))
+        if not buffer:
+            return None
+        try:
+            paint_scene(QOpenGLPaintDevice(QSize(*size)), size, frames, views, paint, tile)
+            return buffer.toImage()
+        finally:
+            buffer.release()
+            self.context.doneCurrent()
 
     def render(self, size, frames, views, paint, tile=None):
         # Avoid upload/readback on small surfaces. The QWidget compositor consumes QImages.
         self.backend = 'raster'
         if self.enabled and size[0] * size[1] >= 512**2 and max(size) <= 8192:
             try:
-                bound = self._bind(size)
+                image = self._render_gl(size, frames, views, paint, tile)
             except (ImportError, RuntimeError):
-                bound = False
-            if bound:
-                from PySide6.QtOpenGL import QOpenGLPaintDevice
-                try:
-                    paint_scene(QOpenGLPaintDevice(QSize(*size)), size, frames, views, paint, tile)
-                    image = self.buffer.toImage()
-                    if not image.isNull():
-                        self.backend = 'OpenGL'
-                        return image
-                finally:
-                    self.buffer.release()
-                    self.context.doneCurrent()
+                image = None
+            if image is not None and not image.isNull():
+                self.backend = 'OpenGL'
+                return image
             self.close()
             self.enabled = False
         return compose(size, frames, views, paint, tile=tile)
