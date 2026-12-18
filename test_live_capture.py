@@ -51,6 +51,21 @@ class CaptureTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.capture.window(self.app.id, self.pid)
 
+    def test_resize_back_between_frames_preserves_new_covered_pixels(self):
+        client = self.app.id, self.pid
+        requests = {0: QRect(20, 10, 4, 4), client: None}
+        before = self.capture.grab(requests, {self.cover.id})
+        self.assertEqual(before[0].pixelColor(0, 0), QColor('red'))
+        self.app.configure(width=64)
+        self.app.configure(width=80)
+        gc = self.app.create_gc(foreground=0x00ff00)
+        self.app.fill_rectangle(gc, 0, 0, 80, 60)
+        gc.free()
+        self.display.sync()
+        after = self.capture.grab(requests, {self.cover.id})
+        self.assertEqual(after[0].pixelColor(0, 0), QColor('lime'))
+        self.assertEqual(after[client].pixelColor(10, 5), QColor('lime'))
+
     def test_frames_outlive_shared_buffer_reuse_growth_and_fallback(self):
         shared = self.capture.shm
         first = self.capture.desktop(QRect(20, 10, 4, 4), set())

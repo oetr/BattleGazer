@@ -144,7 +144,12 @@ class XCapture:
 
         while self.display.pending_events():
             event = self.display.next_event()
-            if event.type in (X.UnmapNotify, X.DestroyNotify, X.MapNotify):
+            if event.type == X.ConfigureNotify:
+                # Even a transient resize replaces the backing storage. Moves do not.
+                cached = self.pixmaps.get(event.window.id)
+                if cached and cached[2] != (event.width, event.height, event.border_width):
+                    self.pixmaps[event.window.id] = cached[0], cached[1], None
+            elif event.type in (X.UnmapNotify, X.DestroyNotify, X.MapNotify):
                 xid = event.window.id
                 self._release(xid)
                 if event.type == X.DestroyNotify and xid in self.clients:
@@ -158,9 +163,12 @@ class XCapture:
         current = self.pixmaps.get(window.id)
         if current and current[2] == size:
             return current[1]
-        self._release(window.id)
         trap = error.CatchError()
-        window.composite_redirect_window(composite.RedirectAutomatic, onerror=trap)
+        if current:
+            # Unredirecting here would discard the client's covered pixels.
+            current[1].free(onerror=error.CatchError())
+        else:
+            window.composite_redirect_window(composite.RedirectAutomatic, onerror=trap)
         pixmap = window.composite_name_window_pixmap(onerror=trap)
         self.pixmaps[window.id] = window, pixmap, size
         self.display.sync()
