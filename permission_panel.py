@@ -4,19 +4,20 @@ from dataclasses import replace
 from itertools import groupby
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtWidgets import (QCheckBox, QHBoxLayout, QLabel, QLineEdit, QPushButton, QScrollArea,
+from PySide6.QtWidgets import (QCheckBox, QHBoxLayout, QLabel, QLineEdit, QPushButton,
                                QSpinBox, QVBoxLayout, QWidget)
 
+from conversation_panel import ConversationPanel
 from permissions import AGENT, NAMES, WRITES, keyboard_keys
 
 
 STYLE = '''
 QWidget { background:#151b24; color:#e7edf5; }
-QScrollArea { border:0; border-bottom:1px solid #344250; }
+QScrollArea { border:0; }
 QPushButton, QSpinBox, QLineEdit { background:#263240; border:1px solid #394859; padding:5px 9px; border-radius:6px; }
 QPushButton:hover { border-color:#8adbc9; }
 QPushButton:disabled { color:#718093; }
-QPushButton[role="approve"] { background:#226859; color:white; }
+QPushButton[role="approve"], QPushButton:checked { background:#226859; color:white; }
 QPushButton[role="danger"] { background:#48242e; color:#ffb1b8; }
 QLabel[role="title"] { color:#91e2d2; font-weight:600; }
 QLabel[role="warning"] { color:#ffc579; font-weight:600; }
@@ -108,17 +109,18 @@ def limits(layout, terms, *, managing=False):
     return selected
 
 
-class PermissionPanel(QScrollArea):
-    def __init__(self, bridge, header):
-        super().__init__()
+class PermissionPanel(ConversationPanel):
+    def __init__(self, bridge, overlay):
+        super().__init__(overlay, 'Permissions')
         self.bridge, self.store = bridge, bridge.permissions
-        self.setWidgetResizable(True)
         self.setStyleSheet(STYLE)
-        self.toggle = QPushButton('Permissions', header)
-        self.toggle.setAccessibleName('Permissions')
-        self.toggle.setStyleSheet('color:#a7e8dc;background:#21383c;padding:6px;border-radius:6px')
-        header.layout().insertWidget(min(1, header.layout().count()), self.toggle)
-        self.toggle.clicked.connect(self.toggle_center)
+        self.tabs = {}
+        for page in ('Overview', 'Requests', 'History'):
+            tab = QPushButton(page)
+            tab.setCheckable(True)
+            tab.clicked.connect(lambda checked, page=page: self.show_page(page))
+            self.navigation.addWidget(tab)
+            self.tabs[page] = tab
         self.page = None
         self.group = 'Permission'
         self.deferred = set()
@@ -131,8 +133,16 @@ class PermissionPanel(QScrollArea):
         self.timer.start(200)
         self.refresh()
 
-    def toggle_center(self):
-        self.show_page(None if self.page else 'Requests' if self.store.pending else 'Overview')
+    def open(self):
+        self.show_page('Requests' if self.store.pending else 'Overview')
+
+    def deactivate(self):
+        super().deactivate()
+        self.page = self.detail = None
+        self.stats.clear()
+        # Closing or switching panels defers current prompts, not future requests.
+        self.deferred.update(r.id for r in self.store.pending.values())
+        self.deferred.update(g.id for g in self.store.grants.values() if not g.enabled)
 
     def show_page(self, page, detail=None):
         self.page, self.detail = page, detail
@@ -144,10 +154,10 @@ class PermissionPanel(QScrollArea):
         button.setAutoDefault(False)
         row.addWidget(button)
         version = self.store.version
-        body = self.widget()
+        body = self.scroll.widget()
 
         def click():
-            if body is not self.widget() or version != self.store.version:
+            if self.overlay.active is not self or body is not self.scroll.widget() or version != self.store.version:
                 self.refresh()
                 return
             try:
@@ -170,14 +180,14 @@ class PermissionPanel(QScrollArea):
         self.stats = []
         count = len(p.pending)
         self.toggle.setText('Permissions' + (f'  ● {count}' if count else ''))
-        old = self.takeWidget()
+        old = self.scroll.takeWidget()
         if old:
             old.setEnabled(False)
             old.hide()
             old.deleteLater()
         body = QWidget()
-        self.setWidget(body)
         layout = QVBoxLayout(body)
+        self.scroll.setWidget(body)
         layout.setContentsMargins(16, 10, 16, 10)
         self.error = label(layout, '', 'warning')
         self.error.hide()
@@ -187,7 +197,8 @@ class PermissionPanel(QScrollArea):
             ready = next((g for g in p.grants.values() if not g.enabled and g.terms.continuous
                           and g.id not in self.deferred), None)
             if self.bridge.stopped or not (req or ready):
-                self.hide()
+                if self.overlay.active is self:
+                    self.overlay.dismiss()
                 return
             if req:
                 self.request(layout, req)
@@ -199,12 +210,10 @@ class PermissionPanel(QScrollArea):
                 self.button(row, 'Later', lambda: self.defer(ready))
                 self.button(row, 'Manage', lambda: self.show_page('Overview', ready))
         else:
-            nav = line(layout)
-            for page in ('Overview', 'Requests', 'History'):
-                self.button(nav, page, lambda page=page: self.show_page(page), 'approve' if self.page == page else '')
-            nav.addStretch()
-            self.button(nav, 'Revoke all', self.store.invalidate, 'danger')
-            self.button(nav, 'Close', lambda: self.show_page(None))
+            heading = line(layout)
+            label(heading, 'Permissions', 'title')
+            heading.addStretch()
+            self.button(heading, 'Revoke all', self.store.invalidate, 'danger')
             if self.page == 'Requests':
                 if not count:
                     label(layout, 'No pending requests.', 'muted')
@@ -221,8 +230,10 @@ class PermissionPanel(QScrollArea):
             else:
                 self.overview(layout)
         layout.addStretch()
-        self.setFixedHeight(min(338 if self.page else 238, body.sizeHint().height()+4))
-        self.show()
+        for page, tab in self.tabs.items():
+            tab.setChecked(page == self.page)
+        self.scroll.updateGeometry()
+        self.overlay.present(self)
 
     def defer(self, obj):
         self.deferred.add(obj.id)
@@ -258,13 +269,16 @@ class PermissionPanel(QScrollArea):
                 approve.setText('Select a permission')
             elif len(names) == 1 and chosen[0].kind == 'capture' and chosen[0].total == 1:
                 approve.setText('Allow one screenshot')
+            elif len(names) == 1:
+                approve.setText('Allow ' + names[0])
             else:
-                extra = f' + {len(names)-2} more' if len(names) > 2 else ''
-                approve.setText('Allow ' + ' + '.join(names[:2]) + extra)
+                approve.setText(f'Allow {len(names)} selected permissions')
             approve.setToolTip(' · '.join(names))
         for check, _, _ in options:
             check.toggled.connect(title)
         title()
+        row = line(layout)
+        row.addStretch()
         if not expanded:
             self.button(row, 'Edit limits', lambda: self.show_page('Requests'))
         self.button(row, 'Later', lambda: self.defer(req))

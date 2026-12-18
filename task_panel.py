@@ -3,26 +3,23 @@
 from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (QCheckBox, QHBoxLayout, QLabel, QListWidget, QPushButton,
-                               QToolButton, QVBoxLayout, QWidget)
+                               QVBoxLayout, QWidget)
 
+from conversation_panel import ConversationPanel
 from task_layers import PICTURES
 
 
-class TaskPanel(QWidget):
-    def __init__(self, tasks, header):
-        super().__init__()
+class TaskPanel(ConversationPanel):
+    def __init__(self, tasks, overlay):
+        super().__init__(overlay, 'Background tasks')
         self.tasks = tasks
-        self.toggle = QToolButton(header)
-        self.toggle.setCheckable(True)
-        self.toggle.setAccessibleName("Background tasks")
-        self.toggle.setStyleSheet("color:#d7e0eb; padding:4px")
-        header.layout().insertWidget(1, self.toggle)
-        self.toggle.toggled.connect(self.setVisible)
-        self.hide()
+        self.navigation.addWidget(QLabel('Background tasks'))
         self.setStyleSheet("QWidget {color:#edf1f6; background:#171b23} QListWidget {border:0} "
                            "QPushButton {background:#294740; border-radius:4px; padding:5px 9px} "
                            "QPushButton:disabled {background:#272e38; color:#8995a2}")
-        layout = QVBoxLayout(self)
+        body = QWidget()
+        layout = QVBoxLayout(body)
+        self.scroll.setWidget(body)
         self.rows = QListWidget()
         self.rows.setFixedHeight(72)
         layout.addWidget(self.rows)
@@ -49,12 +46,19 @@ class TaskPanel(QWidget):
         self.pictures.setToolTip("Put PNG files in the local task pictures folder")
         self.pictures.clicked.connect(self.open_pictures)
         self.rows.currentRowChanged.connect(self.refresh)
-        self.toggle.toggled.connect(self.refresh)
         self.timer = QTimer(self)
         self.toggle.destroyed.connect(self.timer.stop)
         self.timer.timeout.connect(self.refresh)
         self.timer.start(500)
         self.refresh()
+
+    def open(self):
+        self.overlay.present(self)
+        self.refresh()
+
+    def deactivate(self):
+        super().deactivate()
+        self.set_offer(None)
 
     def set_offer(self, offer, text=""):
         if offer == self.offer:
@@ -69,7 +73,7 @@ class TaskPanel(QWidget):
         if offer is not None:
             self.approve = QPushButton(text)
             self.approve.clicked.connect(lambda: self.allow_once(offer))
-            self.layout().addWidget(self.approve)
+            self.scroll.widget().layout().addWidget(self.approve)
             self.approve.show()
 
     def allow_once(self, offer):

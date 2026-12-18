@@ -7,6 +7,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QCheckBox, QHBoxLayout, QLineEdit, QPushButton, QSpinBox, QVBoxLayout, QWidget
 
+from conversation_panel import PanelOverlay
 from desktop_control import ToolProfile
 from permissions import AGENT, Permissions, Terms
 from permission_panel import PermissionPanel
@@ -23,20 +24,21 @@ class NativeConsent(unittest.TestCase):
         QHBoxLayout(header)
         layout.addWidget(header)
         self.p = Permissions(ToolProfile.DESKTOP)
-        self.panel = PermissionPanel(SimpleNamespace(stopped=False, permissions=self.p), header)
-        layout.addWidget(self.panel)
+        overlay = PanelOverlay(header)
+        layout.addWidget(overlay, 1)
+        self.panel = PermissionPanel(SimpleNamespace(stopped=False, permissions=self.p), overlay)
         self.window.show()
         self.tap = Terms.parse(dict(kind='keyboard_write', operations=['tap'], keys=['x'], total=100, rate=4,
                                     simultaneous=True))
 
     def button(self, text):
-        return next(b for b in self.panel.widget().findChildren(QPushButton) if b.text() == text)
+        return next(b for b in self.panel.findChildren(QPushButton) if b.text() == text)
 
     def test_partial_grant_tightening_start_and_revoke(self):
         self.p.propose([self.tap, Terms('overlay')])
         self.panel.refresh()
         self.button('Edit limits').click()
-        body = self.panel.widget()
+        body = self.panel.scroll.widget()
         next(c for c in body.findChildren(QCheckBox) if c.accessibleName() == 'Draw overlays').click()
         next(c for c in body.findChildren(QSpinBox) if c.accessibleName() == 'rate').setValue(2)
         self.button('Allow Press keys').click()
@@ -60,7 +62,7 @@ class NativeConsent(unittest.TestCase):
                                          keys=['x', 'y'], hold_ms=500, total=10))])
         self.panel.refresh()
         self.button('Edit limits').click()
-        body = self.panel.widget()
+        body = self.panel.scroll.widget()
         next(c for c in body.findChildren(QCheckBox) if c.text() == 'hold').click()
         keys = next(k for k in body.findChildren(QLineEdit) if k.accessibleName() == 'Allowed keys')
         keys.setText('z')

@@ -246,6 +246,58 @@ class ConversationWindowTests(unittest.TestCase):
         app.processEvents()
         self.assertFalse(app.quitOnLastWindowClosed())
 
+    def test_native_panels_switch_without_deciding_pending_requests(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        os.environ.setdefault("QTWEBENGINE_DISABLE_SANDBOX", "1")
+        from types import SimpleNamespace
+        from PySide6.QtCore import QSettings, Qt
+        from PySide6.QtTest import QTest
+        from PySide6.QtWidgets import QApplication, QPushButton
+        from desktop_control import ToolProfile
+        from permissions import AGENT, Permissions, Terms
+
+        app = QApplication.instance() or QApplication([])
+        window = create_conversation_window(
+            ConversationHistory(), QSettings("BattleGazerTests", "Panels"),
+            lambda: {}, lambda *args: None, lambda text: None, screenshots_enabled=True,
+        )
+        self.addCleanup(window.close)
+        store = Permissions(ToolProfile.DESKTOP)
+        window.install_tasks(SimpleNamespace(tasks={}, restore_errors=[]))
+        window.install_permissions(SimpleNamespace(permissions=store, stopped=False))
+        tasks, permissions = window.task_panel, window.permission_panel
+        window.resize(480, 400)
+        window.show()
+        window.activateWindow()
+        app.processEvents()
+        tasks.toggle.click()
+        self.assertTrue(tasks.isVisible())
+        request = store.propose([Terms('gaze')])
+        permissions.refresh()
+        self.assertTrue(permissions.isVisible())
+        self.assertFalse(tasks.isVisible())
+        self.assertFalse(tasks.toggle.isChecked())
+        self.assertEqual(window.width(), 480)
+        approve = next(b for b in permissions.findChildren(QPushButton) if b.text().startswith('Allow '))
+        QTest.mousePress(approve, Qt.MouseButton.LeftButton)
+        tasks.toggle.click()
+        QTest.mouseRelease(approve, Qt.MouseButton.LeftButton)
+        permissions.refresh(force=True)
+        self.assertTrue(tasks.isVisible())
+        self.assertFalse(permissions.isVisible())
+        permissions.toggle.click()
+        self.assertFalse(tasks.isVisible())
+        self.assertTrue(permissions.isVisible())
+        QTest.keyClick(permissions.close_button, Qt.Key.Key_Escape)
+        self.assertFalse(window.panels.isVisible())
+        self.assertIs(store.pending[AGENT], request)
+        self.assertFalse(store.grants)
+        tasks.toggle.click()
+        window.agent_toggle_button.click()
+        tasks.toggle.click()
+        self.assertFalse(window.panels.isVisible())
+        self.assertFalse(window.message_input.isEnabled())
+
     def test_conversation_metadata_is_validated_and_forwarded(self) -> None:
         from gaze_overlay import OverlayApplication
 

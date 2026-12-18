@@ -86,6 +86,52 @@ class ConversationLinkTests(unittest.TestCase):
         self.wait_for(lambda: bool(self.page._hovered_link))
         return point
 
+    def test_permission_overlay_keeps_the_web_view_and_reading_position_in_place(self):
+        from types import SimpleNamespace
+        from desktop_control import ToolProfile
+        from permissions import Permissions, Terms
+
+        window = self.window
+        store = Permissions(ToolProfile.DESKTOP)
+        window.install_permissions(SimpleNamespace(permissions=store, stopped=False))
+        panel = window.permission_panel
+        window.resize(920, 760)
+        window.message_input.setPlainText('unfinished draft')
+        for i in range(30):
+            window.publish(self.history.apply(dict(type='message', id=str(i), role='user', text='Reading')))
+        self.wait_for(lambda: self.javascript("document.getElementById('stream').children.length >= 31"))
+        feed = "document.getElementById('feed')"
+        self.javascript(f'{feed}.scrollTop = 320')
+        self.wait_for(lambda: self.javascript(f'{feed}.scrollTop') == 320)
+        view = window.view.geometry()
+        composer = window.message_input.parentWidget().geometry()
+        panel.toggle.click()
+        self.wait_for(lambda: 0 < panel.height() < view.height())
+        self.assertEqual(panel.scroll.verticalScrollBar().maximum(), 0)
+        self.assertFalse(window.message_input.isEnabled())
+        for _ in range(16):
+            store.decide(store.propose([Terms('gaze')]), [])
+        panel.tabs['History'].click()
+        bar = panel.scroll.verticalScrollBar()
+        self.wait_for(lambda: bar.maximum() > 0)
+        self.assertEqual(window.view.geometry(), view)
+        self.assertEqual(window.message_input.parentWidget().geometry(), composer)
+        self.assertEqual(panel.width(), window.width())
+        self.assertEqual(panel.height(), window.height() - view.top())
+        bar.setValue(bar.maximum())
+        self.assertEqual(self.javascript(f'{feed}.scrollTop'), 320)
+        panel.close_button.click()
+        self.assertEqual(self.javascript(f'{feed}.scrollTop'), 320)
+        self.assertEqual(window.message_input.toPlainText(), 'unfinished draft')
+        self.assertTrue(window.message_input.isEnabled())
+        panel.toggle.click()
+        panel.tabs['History'].click()
+        window.resize(480, 400)
+        self.wait_for(lambda: panel.height() == window.height() - view.top())
+        self.assertEqual(panel.width(), 480)
+        for button in (window.agent_toggle_button, panel.tabs['Overview'], panel.close_button):
+            self.assertIs(window.childAt(button.mapTo(window, button.rect().center())), button)
+
     def test_only_real_click_opens_once_and_webview_stays_put(self):
         original = self.page.url()
         point = self.hover()

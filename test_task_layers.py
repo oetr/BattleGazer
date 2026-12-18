@@ -11,6 +11,7 @@ from PySide6.QtGui import QColor
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QHBoxLayout, QWidget
 
+from conversation_panel import PanelOverlay
 from desktop_control import LAYER_PRESETS, ToolProfile, monitor_layout
 from gaze_overlay import DesktopControlBridge, paint_annotation, screenshot_image
 from task_layers import canvas
@@ -147,8 +148,9 @@ class LayerTests(unittest.TestCase):
         self.manager.start(dict(kind="clock"))
         header = QWidget()
         QHBoxLayout(header).addStretch()
-        panel = TaskPanel(self.manager, header)
-        panel.setParent(header)
+        overlay = PanelOverlay(header)
+        overlay.setParent(header)
+        panel = TaskPanel(self.manager, overlay)
         panel.toggle.click()
         self.assertEqual(panel.rows.count(), 2)
         self.now = 2
@@ -178,8 +180,10 @@ class LayerTests(unittest.TestCase):
         self.manager.react(watcher, None, dict(captured_at=self.now))
         header = QWidget()
         QHBoxLayout(header).addStretch()
-        panel = TaskPanel(self.manager, header)
-        self.addCleanup(panel.close)
+        overlay = PanelOverlay(header)
+        overlay.setParent(header)
+        panel = TaskPanel(self.manager, overlay)
+        self.addCleanup(header.close)
         panel.toggle.click()
         left = Qt.MouseButton.LeftButton
         self.assertIn("Player", panel.approve.text())

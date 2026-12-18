@@ -136,9 +136,10 @@ def create_conversation_window(history: ConversationHistory, settings: object,
     )
     from PySide6.QtWebEngineWidgets import QWebEngineView
     from PySide6.QtWidgets import (
-        QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
+        QApplication, QMainWindow, QWidget, QGridLayout, QVBoxLayout, QHBoxLayout, QLabel,
         QPushButton, QToolButton, QTextEdit, QSizePolicy,
     )
+    from conversation_panel import PanelOverlay
 
     def header_icon(size: int, artwork: str) -> QIcon:
         svg = f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">{artwork}</svg>'
@@ -400,7 +401,7 @@ def create_conversation_window(history: ConversationHistory, settings: object,
 
             root = QWidget(self)
             root.setObjectName("conversationRoot")
-            layout = QVBoxLayout(root)
+            layout = QGridLayout(root)
             layout.setContentsMargins(0, 0, 0, 0)
             layout.setSpacing(0)
             header = QWidget(root)
@@ -423,6 +424,8 @@ def create_conversation_window(history: ConversationHistory, settings: object,
             )
             self.context_tokens = QLabel("Context unavailable", header)
             self.context_tokens.setObjectName("contextTokens")
+            self.provider_model.setMinimumWidth(1)
+            self.context_tokens.setMinimumWidth(1)
             self.agent_status = QLabel("● Ready", header)
             self.agent_status.setObjectName("agentStatus")
             self.agent_status.setTextFormat(Qt.TextFormat.PlainText)
@@ -458,8 +461,9 @@ def create_conversation_window(history: ConversationHistory, settings: object,
                 button.setFixedSize(34, 34)
                 button.setAutoRaise(True)
                 header_layout.addWidget(button)
-            layout.addWidget(header)
-            layout.addWidget(self.view, 1)
+            layout.addWidget(header, 0, 0)
+            layout.addWidget(self.view, 1, 0)
+            layout.setRowStretch(1, 1)
 
             composer = QWidget(root)
             composer.setObjectName("nativeComposer")
@@ -483,7 +487,11 @@ def create_conversation_window(history: ConversationHistory, settings: object,
             self.send_button.clicked.connect(self._submit_message)
             composer_layout.addWidget(self.message_input, 1)
             composer_layout.addWidget(self.send_button)
-            layout.addWidget(composer)
+            layout.addWidget(composer, 2, 0)
+            self.panels = PanelOverlay(header)
+            self.panels.covered.connect(self.view.setDisabled)
+            self.panels.covered.connect(composer.setDisabled)
+            layout.addWidget(self.panels, 1, 0, 2, 1)
             self.setCentralWidget(root)
             self.setStyleSheet("""
                 QMainWindow { background: #101319; color: #edf1f6; }
@@ -539,18 +547,14 @@ def create_conversation_window(history: ConversationHistory, settings: object,
 
         def install_permissions(self, bridge):
             from permission_panel import PermissionPanel
-            header = self.agent_toggle_button.parentWidget()
-            self.permission_panel = PermissionPanel(bridge, header)
+            self.permission_panel = PermissionPanel(bridge, self.panels)
             self.permission_panel.toggle.setIcon(header_icon(18,
                 '<path d="M12 2 3.5 5.2v6C3.5 16 7 20 12 22c5-2 8.5-6 8.5-10.8v-6Z M8 12l3 3 5-6" '
                 'fill="none" stroke="#a7e8dc" stroke-width="1.8" stroke-linejoin="round"/>'))
-            self.centralWidget().layout().insertWidget(1, self.permission_panel)
 
         def install_tasks(self, tasks):
             from task_panel import TaskPanel
-            header = self.agent_toggle_button.parentWidget()
-            self.task_panel = TaskPanel(tasks, header)
-            self.centralWidget().layout().insertWidget(1, self.task_panel)
+            self.task_panel = TaskPanel(tasks, self.panels)
 
         def _show_link_preview(self, destination: str) -> None:
             url = QUrl(destination)
