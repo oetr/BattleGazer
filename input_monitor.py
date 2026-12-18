@@ -209,7 +209,8 @@ class InputMonitor(QObject):
         if not self.focused(t, device == 'mouse'):
             queue.clear()
             g.deny('outside approved focus')
-        result = dict(pressed=sorted(k for k in self.down[device] if self.allowed(t, k)), events=list(queue))
+        result = dict(pressed=sorted(k for k in self.down[device] if self.allowed(t, k)),
+                      events=[event for event in queue if self.allowed(t, event[0])])
         queue.clear()
         if 'position' in t.operations:
             p = self.display.screen().root.query_pointer()

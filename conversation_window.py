@@ -541,6 +541,9 @@ def create_conversation_window(history: ConversationHistory, settings: object,
             from permission_panel import PermissionPanel
             header = self.agent_toggle_button.parentWidget()
             self.permission_panel = PermissionPanel(bridge, header)
+            self.permission_panel.toggle.setIcon(header_icon(18,
+                '<path d="M12 2 3.5 5.2v6C3.5 16 7 20 12 22c5-2 8.5-6 8.5-10.8v-6Z M8 12l3 3 5-6" '
+                'fill="none" stroke="#a7e8dc" stroke-width="1.8" stroke-linejoin="round"/>'))
             self.centralWidget().layout().insertWidget(1, self.permission_panel)
 
         def install_tasks(self, tasks):

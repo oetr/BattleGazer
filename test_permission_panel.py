@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QCheckBox, QHBoxLayout, QPushButton, QSpinBox, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QApplication, QCheckBox, QHBoxLayout, QLineEdit, QPushButton, QSpinBox, QVBoxLayout, QWidget
 
 from desktop_control import ToolProfile
 from permissions import AGENT, Permissions, Terms
@@ -54,6 +54,23 @@ class NativeConsent(unittest.TestCase):
         self.assertFalse(self.p.grants)
         self.button('History').click()
         self.assertEqual(self.p.history[-1]['event'], 'Revoked')
+
+    def test_select_keys_and_actions_without_widening_the_offer(self):
+        self.p.propose([Terms.parse(dict(kind='keyboard_write', operations=['hold', 'tap'],
+                                         keys=['x', 'y'], hold_ms=500, total=10))])
+        self.panel.refresh()
+        self.button('Edit limits').click()
+        body = self.panel.widget()
+        next(c for c in body.findChildren(QCheckBox) if c.text() == 'hold').click()
+        keys = next(k for k in body.findChildren(QLineEdit) if k.accessibleName() == 'Allowed keys')
+        keys.setText('z')
+        self.button('Allow Press keys').click()
+        self.assertFalse(self.p.grants)
+        keys.setText('y')
+        self.button('Allow Press keys').click()
+        grant, = self.p.grants.values()
+        self.assertEqual((grant.terms.keys, grant.terms.operations, grant.terms.hold_ms), (('y',), ('tap',), 0))
+        self.assertFalse(grant.enabled)
 
     def test_press_and_release_cannot_retarget(self):
         self.p.propose([self.tap])

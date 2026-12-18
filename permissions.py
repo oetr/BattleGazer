@@ -35,6 +35,13 @@ def choices(values, name, allowed=None):
     return tuple(sorted(set(values)))
 
 
+def keyboard_keys(values):
+    keys = choices(values, 'keys')
+    if keys != ('*',) and any(k == '*' or k.strip() != k or key_identity(k) is None for k in keys):
+        raise ValueError('Use named keys, characters or ["*"] for all keys')
+    return keys
+
+
 @dataclass(frozen=True)
 class Terms:
     kind: str
@@ -72,10 +79,7 @@ class Terms:
                 values['region'] = tuple(number(v, 'coordinate', int(i >= 2)) for i, v in enumerate(rect))
         if kind.startswith('keyboard'):
             fields.add('keys')
-            keys = choices(raw.get('keys'), 'keys')
-            if keys != ('*',) and any(k == '*' or k.strip() != k or key_identity(k) is None for k in keys):
-                raise ValueError('Use named keys, characters or ["*"] for all keys')
-            values['keys'] = keys
+            values['keys'] = keyboard_keys(raw.get('keys'))
         if kind in OPERATIONS:
             fields.add('operations')
             values['operations'] = choices(raw.get('operations'), 'operations', OPERATIONS[kind])
@@ -102,15 +106,28 @@ class Terms:
         return self.kind in WRITES and (self.total != 1 or 'hold' in self.operations)
 
     def permits(self, selected):
-        if not isinstance(selected, Terms):
+        if not isinstance(selected, Terms) or self.kind != selected.kind:
+            return False
+        if self.keys != selected.keys:
+            if not self.keys or keyboard_keys(list(selected.keys)) != selected.keys:
+                return False
+            if self.keys != ('*',) and not set(selected.keys) <= set(self.keys):
+                return False
+        if self.operations != selected.operations:
+            if not selected.operations or not set(selected.operations) <= set(self.operations):
+                return False
+        if 'type' in selected.operations and selected.keys != ('*',):
             return False
         for field in ('rate', 'total', 'seconds', 'hold_ms'):
+            if field == 'hold_ms' and 'hold' not in selected.operations and not selected.hold_ms:
+                continue
             ceiling, value = getattr(self, field), getattr(selected, field)
             if value != ceiling:
                 number(value, field, 1, ceiling or (86400 if field == 'seconds' else 0))
         if selected.simultaneous and not self.simultaneous:
             return False
-        return replace(selected, rate=self.rate, total=self.total, seconds=self.seconds,
+        return replace(selected, keys=self.keys, operations=self.operations,
+                       rate=self.rate, total=self.total, seconds=self.seconds,
                        hold_ms=self.hold_ms, simultaneous=self.simultaneous) == self
 
     def describe(self):

@@ -4,16 +4,16 @@ from dataclasses import replace
 from itertools import groupby
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtWidgets import (QCheckBox, QHBoxLayout, QLabel, QPushButton, QScrollArea,
+from PySide6.QtWidgets import (QCheckBox, QHBoxLayout, QLabel, QLineEdit, QPushButton, QScrollArea,
                                QSpinBox, QVBoxLayout, QWidget)
 
-from permissions import AGENT, NAMES, WRITES
+from permissions import AGENT, NAMES, WRITES, keyboard_keys
 
 
 STYLE = '''
 QWidget { background:#151b24; color:#e7edf5; }
 QScrollArea { border:0; border-bottom:1px solid #344250; }
-QPushButton, QSpinBox { background:#263240; border:1px solid #394859; padding:5px 9px; border-radius:6px; }
+QPushButton, QSpinBox, QLineEdit { background:#263240; border:1px solid #394859; padding:5px 9px; border-radius:6px; }
 QPushButton:hover { border-color:#8adbc9; }
 QPushButton:disabled { color:#718093; }
 QPushButton[role="approve"] { background:#226859; color:white; }
@@ -54,7 +54,22 @@ def usage(info):
             (f' · {remaining}s left' if remaining is not None else ''))
 
 
-def limits(layout, terms):
+def limits(layout, terms, *, managing=False):
+    if terms.keys:
+        row = line(layout)
+        label(row, 'Allowed keys · space-separated', 'muted')
+        keys = QLineEdit(' '.join(terms.keys))
+        keys.setAccessibleName('Allowed keys')
+        row.addWidget(keys, 1)
+    operations = {}
+    if len(terms.operations) > 1:
+        row = line(layout)
+        for op in terms.operations:
+            check = QCheckBox(op)
+            check.setChecked(True)
+            operations[op] = check
+            row.addWidget(check)
+        row.addStretch()
     fields = {}
     row = line(layout)
     for field, title in [('rate', '/s'), ('total', ' total'), ('seconds', ' s'), ('hold_ms', ' ms hold')]:
@@ -72,13 +87,24 @@ def limits(layout, terms):
     row.addStretch()
     priority = QCheckBox('Give me priority while active and for 1 second after')
     if terms.kind in WRITES:
-        priority.setChecked(True)
+        priority.setChecked(not managing or not terms.simultaneous)
         priority.setEnabled(terms.simultaneous)
         layout.addWidget(priority)
 
     def selected():
-        return replace(terms, **{k: w.value() for k, w in fields.items()},
-                       simultaneous=terms.simultaneous and not priority.isChecked())
+        values = {k: w.value() for k, w in fields.items()}
+        if terms.keys:
+            values['keys'] = keyboard_keys(keys.text().split())
+        if operations:
+            chosen = tuple(op for op, check in operations.items() if check.isChecked())
+            if not chosen or chosen == ('chord',):
+                raise ValueError('Select an action or deselect this permission')
+            if 'type' in chosen and values['keys'] != ('*',):
+                raise ValueError('Deselect type to restrict the allowed keys')
+            values['operations'] = chosen
+            if 'hold' not in chosen:
+                values['hold_ms'] = 0
+        return replace(terms, **values, simultaneous=terms.simultaneous and not priority.isChecked())
     return selected
 
 
@@ -91,7 +117,7 @@ class PermissionPanel(QScrollArea):
         self.toggle = QPushButton('Permissions', header)
         self.toggle.setAccessibleName('Permissions')
         self.toggle.setStyleSheet('color:#a7e8dc;background:#21383c;padding:6px;border-radius:6px')
-        header.layout().insertWidget(1, self.toggle)
+        header.layout().insertWidget(min(1, header.layout().count()), self.toggle)
         self.toggle.clicked.connect(self.toggle_center)
         self.page = None
         self.group = 'Permission'
@@ -212,12 +238,12 @@ class PermissionPanel(QScrollArea):
             check.setChecked(True)
             row.addWidget(check)
             label(row, t.describe(), 'warning' if t.kind in WRITES else '')
-            options.append((check, limits(layout, t) if expanded else lambda t=t: replace(t, simultaneous=False)))
+            options.append((check, t, limits(layout, t) if expanded else lambda t=t: replace(t, simultaneous=False)))
             if t.simultaneous and not expanded:
                 label(layout, 'User priority retained. Open Edit limits to opt into simultaneous control.', 'muted')
         row = line(layout)
         def selected():
-            return [get() for check, get in options if check.isChecked()]
+            return [get() for check, _, get in options if check.isChecked()]
         def decide(terms):
             if self.bridge.stopped:
                 raise ValueError('Agent stopped')
@@ -225,11 +251,18 @@ class PermissionPanel(QScrollArea):
             self.show_page(None)
         approve = self.button(row, '', lambda: decide(selected()), 'approve')
         def title():
-            chosen = selected()
+            chosen = [t for check, t, _ in options if check.isChecked()]
             approve.setEnabled(bool(chosen) and not self.bridge.stopped)
-            approve.setText('Allow ' + ' + '.join(NAMES[t.kind] for t in chosen) if len(chosen) < 3
-                            else f'Allow {len(chosen)} selected permissions')
-        for check, _ in options:
+            names = [NAMES[t.kind] for t in chosen]
+            if not names:
+                approve.setText('Select a permission')
+            elif len(names) == 1 and chosen[0].kind == 'capture' and chosen[0].total == 1:
+                approve.setText('Allow one screenshot')
+            else:
+                extra = f' + {len(names)-2} more' if len(names) > 2 else ''
+                approve.setText('Allow ' + ' + '.join(names[:2]) + extra)
+            approve.setToolTip(' · '.join(names))
+        for check, _, _ in options:
             check.toggled.connect(title)
         title()
         if not expanded:
@@ -251,7 +284,7 @@ class PermissionPanel(QScrollArea):
             label(layout, recipient(g.request), 'title')
             label(layout, g.terms.describe())
             self.stats.append((label(layout, usage(g.info(p.clock()))), g))
-            get = limits(layout, g.terms)
+            get = limits(layout, g.terms, managing=True)
             row = line(layout)
             self.button(row, 'Tighten limits', lambda: p.manage(g, terms=get()), 'approve')
             if g.enabled:

@@ -44,6 +44,19 @@ class PhysicalInput(unittest.TestCase):
         self.assertEqual(self.m.read(mouse), dict(pressed=[], events=[('scroll', 5)]))
         self.assertEqual(self.m.read(keyboard)['events'], [])
 
+    def test_tightening_filters_already_buffered_events(self):
+        p = Permissions(ToolProfile.DESKTOP)
+        both = Terms.parse(dict(kind='keyboard_read', keys=['left', 'right']))
+        p.decide(p.propose([both]), [both])
+        self.m.subscribe(p.grants.values())
+        g, = p.grants.values()
+        self.m.record('keyboard', 'left', True)
+        self.m.record('keyboard', 'right', True)
+        p.manage(g, terms=Terms.parse(dict(kind='keyboard_read', keys=['right'])))
+        self.assertEqual(self.m.read(g), dict(pressed=['right'], events=[('right', True)]))
+        with self.assertRaises(ValueError):
+            p.manage(g, terms=both)
+
     def test_raw_motion_and_synthetic_sources(self):
         data = struct.pack('=12xH8xIiIiI', 1, 3, 10, 0, -4, 2**31)
         self.assertEqual(motion(data), (10, -3.5))
