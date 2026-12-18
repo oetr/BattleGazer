@@ -3,7 +3,7 @@
 from dataclasses import replace
 from itertools import groupby
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QCheckBox, QLineEdit, QPushButton, QSpinBox, QVBoxLayout, QWidget
 
 from conversation_panel import ConversationPanel, card, label, line
@@ -39,6 +39,16 @@ def usage(info, quota=None):
     parts.append(f"{info['last_second']} last second")
     parts.append(f"{sum(info['blocked'].values())} blocked" + (f' ({blocked})' if blocked else ''))
     return ' · '.join(parts)
+
+
+class LimitSpinBox(QSpinBox):
+    def __init__(self):
+        super().__init__()
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def wheelEvent(self, event):
+        # Scrolling the panel must never change consent, even over the focused limit.
+        event.ignore()
 
 
 class LimitDraft:
@@ -115,7 +125,7 @@ def limits(layout, terms, draft, *, managing=False):
         if value or field == 'seconds':
             if len(fields) % 2 == 0:
                 row = line(layout)
-            edit = QSpinBox()
+            edit = LimitSpinBox()
             edit.setAccessibleName(field)
             edit.setRange(int(bool(value)), value or 86400)
             edit.setValue(value)

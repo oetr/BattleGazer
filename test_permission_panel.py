@@ -3,7 +3,7 @@ os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 import unittest
 from types import SimpleNamespace
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QPoint, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (QApplication, QCheckBox, QHBoxLayout, QLabel, QLineEdit,
                                QPushButton, QSpinBox, QVBoxLayout, QWidget)
@@ -113,6 +113,27 @@ class NativeConsent(unittest.TestCase):
         QTest.keyClick(self.app.focusWidget(), Qt.Key.Key_1)
         self.button('Allow Capture screen').click()
         self.assertEqual(self.p.require(AGENT, 'capture').terms.total, 1)
+
+    def test_wheel_scrolls_past_limits_without_changing_consent_or_focus(self):
+        self.window.resize(480, 400)
+        self.p.propose([self.tap, Terms('overlay')])
+        self.panel.refresh()
+        self.window.activateWindow()
+        QTest.qWait(30)
+        seconds = self.editor(QSpinBox, 'seconds')
+        seconds.setValue(1)
+        bar = self.panel.scroll.verticalScrollBar()
+        for focus in (self.panel.close_button, seconds):
+            focus.setFocus()
+            bar.setValue(0)
+            point = seconds.mapTo(self.window, seconds.rect().center())
+            self.assertIn(self.window.childAt(point), (seconds, seconds.lineEdit()))
+            QTest.wheelEvent(self.window.windowHandle(), point, QPoint(0, -120))
+            self.assertEqual(seconds.value(), 1)
+            self.assertGreater(bar.value(), 0)
+            self.assertTrue(focus.hasFocus())
+        QTest.keyClick(seconds, Qt.Key.Key_Up)
+        self.assertEqual(seconds.value(), 2)
 
     def test_partial_grant_tightening_start_and_revoke(self):
         self.p.propose([self.tap, Terms('overlay')])
