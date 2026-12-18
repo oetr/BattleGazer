@@ -34,7 +34,7 @@ import tempfile
 from typing import Sequence
 
 from desktop_control import (CANVAS_Z, CAPTURE_TOOLS, JOB_TOOLS, LAYER_PRESETS, PERMISSION_TOOLS, SCREEN_TOOLS, TASK_TOOLS,
-                             DesktopJob, ToolProfile, capture_options, key_identity, monitor_layout,
+                             CONVERSATION_COMMANDS, DesktopJob, ToolProfile, capture_options, key_identity, monitor_layout,
                              overlay_element_with_defaults, validate_z_index)
 from mouse_buttons import MouseHolds, button_number, check_released
 from python_sandbox import DEFAULT_SECONDS, MAX_PYTHON_KEYS, SandboxJob
@@ -475,6 +475,7 @@ class DesktopControlBridge(QObject):
         self.job_done.connect(self.finish_job, Qt.ConnectionType.QueuedConnection)
         self.lock = Lock()
         self.stopped = False
+        self.permission_cutoff = 0
         self.session = uuid.uuid4().hex
         self.generation = uuid.uuid4().hex
         self.cancelled = Event()
@@ -506,6 +507,40 @@ class DesktopControlBridge(QObject):
             self.finish_job(self.active_job, {"ok": False, "cancelled": True})
         self.stop_inputs()
         return released
+
+    def pause_permissions(self, paused):
+        """Native only. Invalidate in-flight turns without stopping chat or microphone input."""
+        p = self.permissions
+        if self.stopped or paused == p.paused:
+            return
+        with self.lock:
+            self.generation = uuid.uuid4().hex
+            self.permission_cutoff = time.monotonic_ns()
+            p.paused = paused
+            p.version += 1
+            if paused:
+                self.cancelled.set()
+            else:
+                self.cancelled = Event()
+        if paused:
+            self.stop_tools()
+            self.controller.desktop.clear_overlays()
+            self.controller.desktop.clear_overlays(temporary=True)
+        p.expire()
+        for key, grant in list(p.grants.items()):
+            if grant.terms.kind == 'microphone':
+                continue
+            p.cutoff[key] = self.permission_cutoff
+            if not paused and grant.enabled:
+                try:
+                    p.prepare(grant.terms)
+                except Exception:
+                    p.revoke(*key, 'Unavailable')
+        event = 'Permissions paused' if paused else 'Permissions resumed'
+        p.changed(AGENT, None, event)
+        if self.tasks:
+            for owner in list(self.tasks.tasks):
+                p.changed(owner, None, event)
 
     def interrupt_drag(self) -> None:
         # Both local processes use the same monotonic clock. Even a model reply
@@ -670,9 +705,9 @@ class DesktopControlBridge(QObject):
         with self.lock:
             self.stopped = not enabled
             self.generation = uuid.uuid4().hex
-            if enabled:
+            if enabled and not self.permissions.paused:
                 self.cancelled = Event()
-            elif not self.stop_tools():
+            elif not enabled and not self.stop_tools():
                 # Shutdown may not run the Qt retry timer again.
                 self.buttons.stop()
 
@@ -795,9 +830,13 @@ class DesktopControlBridge(QObject):
             response = None
             if command == "agent_state":
                 response = {"ok": True, "stopped": self.stopped, "generation": self.generation, "session": self.session,
-                            "profile": self.profile.value}
+                            "profile": self.profile.value, "permissions_paused": self.permissions.paused}
                 if self.python_mode:
                     response["python_sandbox"] = self.python_mode
+            elif self.permissions.paused and (job is not None or command not in CONVERSATION_COMMANDS):
+                response = dict(ok=False, error='Permissions paused: conversation only')
+            elif command not in CONVERSATION_COMMANDS and request.get('turn_start', posted) < self.permission_cutoff:
+                response = dict(ok=False, cancelled=True)
             elif command == 'permission_status' and job is None:
                 response = dict(ok=True, **self.access.command(command, request.get('arguments', {})))
             elif (command == "conversation_event" and request.get("event", {}).get("type") == "tool"

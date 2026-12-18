@@ -99,11 +99,11 @@ class DesktopAccess:
                 self.desktop.clear_overlays(temporary=True)
         if owner != AGENT and b.tasks:
             b.tasks.permissions_changed(owner, kind, event)
-        if b.tasks and not b.stopped and not b.cancelled.is_set() and event in (
+        if b.tasks and not p.paused and not b.stopped and not b.cancelled.is_set() and event in (
                 'Granted', 'Partially granted', 'Rejected', 'Started'):
             b.tasks.events.push(time.monotonic(), 'immediate', dict(task=owner, event='permission_decision',
                                 decision=event, at=time.time()))
-        if any(k in INPUT and g.enabled for (_, k), g in p.grants.items()):
+        if not p.paused and any(k in INPUT and g.enabled for (_, k), g in p.grants.items()):
             self.monitor.subscribe(p.grants.values())
         elif event != 'Replaced':
             self.monitor.close()
@@ -173,7 +173,7 @@ class DesktopAccess:
                 return g, epoch
 
     def voice_snapshot(self):
-        if not self.store.get(AGENT, 'microphone'):
+        if self.store.paused or not self.store.get(AGENT, 'microphone'):
             return dict(gaze=None, mouse=None)
         sampled = time.monotonic_ns()
         position = self.position(sampled)

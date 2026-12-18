@@ -208,6 +208,7 @@ class Permissions:
         self.profile, self.python_mode, self.clock = profile, python_mode, clock
         self.pending = {}
         self.grants = {}
+        self.paused = False
         self.history = deque(maxlen=512)
         self.version = 0
         self.changed = lambda owner, kind, event: None
@@ -225,6 +226,8 @@ class Permissions:
                                  usage=grant.info(self.clock()) if grant else None))
 
     def propose(self, terms, owner=AGENT, revision=0, label='Main agent', *, native_watcher=False):
+        if self.paused:
+            raise PermissionError('Permissions paused')
         self.expire()
         terms = tuple(terms)
         if not terms or len(terms) > len(NAMES) or len({t.kind for t in terms}) != len(terms):
@@ -251,6 +254,8 @@ class Permissions:
         return request
 
     def decide(self, request, selected):
+        if self.paused and selected:
+            raise PermissionError('Permissions paused')
         if self.pending.get(request.owner) is not request or not self.current(request):
             raise ValueError('Request is no longer current')
         offered = {t.kind: t for t in request.terms}
@@ -323,6 +328,8 @@ class Permissions:
     def manage(self, grant, *, enabled=None, rate=None, total=None, priority=False, terms=None):
         self.expire()
         owner, t = grant.request.owner, grant.terms
+        if self.paused and enabled and t.kind != 'microphone':
+            raise PermissionError('Permissions paused')
         if self.grants.get((owner, t.kind)) is not grant:
             raise ValueError('Stale grant')
         if terms is not None:
@@ -350,6 +357,8 @@ class Permissions:
             self.changed(owner, t.kind, event)
 
     def get(self, owner, kind):
+        if self.paused and (owner, kind) != (AGENT, 'microphone'):
+            return None
         g = self.grants.get((owner, kind))
         if g and g.enabled and (not g.terms.seconds or self.clock() < g.since + g.terms.seconds):
             return g

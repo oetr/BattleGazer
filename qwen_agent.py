@@ -1754,7 +1754,11 @@ PYTHON_STRATEGIES = {
 }
 
 
-def select_profile(profile: ToolProfile, python_mode: str | None) -> ModelProfile:
+def select_profile(profile: ToolProfile, python_mode: str | None, *, paused=False) -> ModelProfile:
+    if paused:
+        return ModelProfile('Permissions are paused. Answer conversationally only. Do not request access, '
+                            'take actions or claim to see the desktop.\n\n' + VOICE_INSTRUCTIONS,
+                            MODEL_PROFILES[ToolProfile.CHAT].reconsideration, [LISTEN_TOOL])
     base = MODEL_PROFILES[profile]
     if profile is not ToolProfile.DESKTOP or python_mode not in PYTHON_STRATEGIES:
         return base
@@ -1929,10 +1933,12 @@ def run_turn(messages: list[dict[str, object]],
              take_typed_messages: Callable[[], list[dict[str, str]]] | None = None,
              check_running: Callable[[], None] = lambda: None,
              profile: ToolProfile = ToolProfile.DESKTOP, python_mode: str | None = None,
-             metrics: TurnMetrics | None = None) -> str | None:
+             metrics: TurnMetrics | None = None, permissions_paused: bool = False) -> str | None:
     if metrics is None:
         metrics = TurnMetrics()
-    model_profile = select_profile(profile, python_mode)
+    model_profile = select_profile(profile, python_mode, paused=permissions_paused)
+    if permissions_paused:
+        profile = ToolProfile.CHAT
     mouse_turn = time.monotonic_ns()
     mouse_cleanup = False
 
@@ -2369,6 +2375,7 @@ def run_turn(messages: list[dict[str, object]],
                 pending_calls.pop(0)
                 calls += 1
                 if (name == "finish_mouse_turn" or not profile.allows_action(name)
+                        or permissions_paused and name != 'listen'
                         or batch is None and (name in JOB_TOOLS or name in TASK_TOOLS and profile is ToolProfile.DESKTOP)):
                     error = (f"{name} requires an enabled run_tools batch" if name in JOB_TOOLS or name in TASK_TOOLS
                              else f"{name} is disabled in the {profile.value} profile")
@@ -2590,6 +2597,7 @@ def main() -> None:
     history: list[dict[str, object]] = []
     profile: ToolProfile | None = None
     gui_session = None
+    paused = False
     python_mode = None
     tools: list[dict[str, object]] = []
     send = control.send
@@ -2709,14 +2717,18 @@ def main() -> None:
         except ValueError:
             parser.error(f"GUI reported an unsupported tool profile: {state.get('profile')!r}; restart the GUI and agent")
         selected_mode = state.get("python_sandbox") if selected_profile is ToolProfile.DESKTOP else None
-        if selected_profile is not profile or selected_mode != python_mode or state.get('session') != gui_session:
-            # A GUI restart must not carry screenshots or desktop instructions into a restricted profile.
+        new_session = selected_profile is not profile or selected_mode != python_mode or state.get('session') != gui_session
+        if new_session or paused != state.get('permissions_paused', False):
+            paused = state.get('permissions_paused', False)
             gui_session = state.get('session')
             profile = selected_profile
             python_mode = selected_mode
-            model_profile = select_profile(profile, python_mode)
+            model_profile = select_profile(profile, python_mode, paused=paused)
             tools = model_profile.tools
-            history = [{"role": "system", "content": model_profile.prompt}]
+            # Keep the conversation across Pause, but not across GUI sessions or launch profiles.
+            if new_session:
+                history.clear()
+            history[:1] = [{"role": "system", "content": model_profile.prompt}]
             _screenshot_captures.clear()
             session_id = str(uuid.uuid4())
             context_tokens = 0
@@ -2749,7 +2761,7 @@ def main() -> None:
                     typed_item = typed_messages.pop(0)
                     user = typed_item["text"]
                     break
-                if profile is not ToolProfile.CHAT:
+                if not paused and profile is not ToolProfile.CHAT:
                     # Leave events on the host while a turn is active, where Stop and edits can invalidate them.
                     try:
                         packet = send({"command": "take_task_events"})
@@ -2807,6 +2819,7 @@ def main() -> None:
                 take_typed_messages=take_typed_messages,
                 check_running=control.check,
                 profile=profile,
+                permissions_paused=paused,
                 python_mode=python_mode,
                 metrics=metrics,
             )

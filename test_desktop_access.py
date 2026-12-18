@@ -58,6 +58,27 @@ class Access(unittest.TestCase):
         self.assertEqual(self.call('permission_status')['grants'], [])
         self.assertTrue(self.b.stopped)
 
+    def test_conversation_pause_blocks_commands_and_keeps_voice_and_typed_chat(self):
+        import time
+        authorize(self.b, [dict(kind='microphone'), dict(kind='gaze'), dict(kind='mouse_read', operations=['position']),
+                           dict(kind='mouse_write', operations=['click'], total=20)])
+        self.desktop.take_typed_messages.return_value = [dict(text='Hello')]
+        self.desktop.click.return_value = {}
+        self.b.pause_permissions(True)
+        paused_turn = time.monotonic_ns()
+        self.assertTrue(self.call('agent_state')['permissions_paused'])
+        self.assertFalse(self.b.stopped)
+        self.assertTrue(self.p.get(AGENT, 'microphone'))
+        self.assertIsNone(self.p.get(AGENT, 'gaze'))
+        self.assertEqual(self.b.access.voice_snapshot(), dict(gaze=None, mouse=None))
+        self.assertTrue(self.call('take_typed_messages')['ok'])
+        for cmd in ('click', 'request_permissions', 'resume_tools', 'task_start', 'state', 'run_python'):
+            self.assertIn('paused', self.call(cmd)['error'])
+        self.b.pause_permissions(False)
+        self.assertFalse(self.call('click', button='left', turn_start=paused_turn)['ok'])
+        self.assertTrue(self.call('click', button='left')['ok'])
+        self.desktop.click.assert_called_once()
+
     def test_only_requested_key_and_no_charge_for_failed_send(self):
         authorize(self.b, [dict(kind='keyboard_write', keys=['x'], operations=['tap'])])
         self.assertFalse(self.call('keys', keys=['y'])['ok'])

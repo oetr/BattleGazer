@@ -81,6 +81,18 @@ class QwenAgentTests(unittest.TestCase):
                 for result in (msg for msg in requests[-1] if msg["role"] == "tool"):
                     self.assertEqual(json.loads(result["content"])["ok"], result["name"] in dispatched)
 
+    def test_paused_turn_can_listen_and_answer_but_never_dispatch_tools(self):
+        offered = []
+        def ask(messages, tools):
+            offered.append([t['function']['name'] for t in tools])
+            if len(offered) == 1:
+                return {'tool_calls': [dict(id=name, function=dict(name=name, arguments='{}'))
+                                       for name in ('click', 'request_permissions', 'stop_all_tools')]}
+            return {'content': 'Just chatting.'}
+        answer = run_turn([], ask, lambda *args: self.fail(args), permissions_paused=True, python_mode='control')
+        self.assertEqual(answer, 'Just chatting.')
+        self.assertEqual(offered, [['listen'], ['listen']])
+
     def test_tasks_use_desktop_batch_or_limited_companion_tools(self):
         for profile in qwen_agent.ToolProfile:
             calls = []

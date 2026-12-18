@@ -29,7 +29,7 @@ def checked_screens(desktop):
     return screens
 
 
-_CONVERSATION_COMMANDS = frozenset({
+CONVERSATION_COMMANDS = frozenset({
     "status", "conversation_event", "conversation_metadata", "take_typed_messages",
     "microphone_state", "speech_events", "acknowledge_speech",
 })
@@ -270,7 +270,7 @@ class ToolProfile(str, Enum):
 
     def allows_command(self, name: str) -> bool:
         # Chat transport and agent status are needed even when the model has no action tools.
-        return (self is ToolProfile.DESKTOP or name in _CONVERSATION_COMMANDS or name in PERMISSION_TOOLS - {'read_input'}
+        return (self is ToolProfile.DESKTOP or name in CONVERSATION_COMMANDS or name in PERMISSION_TOOLS - {'read_input'}
                 or self is ToolProfile.COMPANION and name in _COMPANION_GUI_ACTIONS | {"take_task_events"})
 
 
