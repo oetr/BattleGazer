@@ -76,6 +76,17 @@ def _rectangles(window, bounds):
     return region
 
 
+def _tile_spans(start, length, period):
+    """Return (root start, length, tile offset) spans. None repeats the full tile axis."""
+    offset = start % period
+    available = period - offset
+    if length <= available:
+        return [(start, length, offset)]
+    if length >= period:
+        return [(start, length, None)]
+    return [(start, available, offset), (start + available, length - available, 0)]
+
+
 class XCapture:
     def __init__(self, name=None):
         from Xlib import X
@@ -233,6 +244,21 @@ class XCapture:
             raise ValueError('Live source crop no longer fits')
         return self._read(self._pixmap(window, g), crop.translated(g.border_width, g.border_width))
 
+    def _paint_wallpaper(self, painter, rect, wallpaper):
+        tile = wallpaper.get_geometry()
+        columns = _tile_spans(rect.x(), rect.width(), tile.width)
+        rows = _tile_spans(rect.y(), rect.height(), tile.height)
+        for x, w, sx in columns:
+            for y, h, sy in rows:
+                crop = QRect(sx or 0, sy or 0, min(w, tile.width), min(h, tile.height))
+                image = self._read(wallpaper, crop)
+                if sx is None or sy is None:
+                    # Repeated axes align to the root; cropped axes start at this piece.
+                    painter.setBrushOrigin(0 if sx is None else x, 0 if sy is None else y)
+                    painter.fillRect(x, y, w, h, QBrush(image))
+                else:
+                    painter.drawImage(x, y, image)
+
     def desktop(self, rect, excluded, *, used=None):
         """Recompose the stack without the overlay. Never sample our own presented pixels."""
         from Xlib import X, Xatom, error
@@ -282,16 +308,10 @@ class XCapture:
                 if prop and len(prop.value):
                     wallpaper = self.display.create_resource_object("pixmap", int(prop.value[0]))
                     try:
-                        g = wallpaper.get_geometry()
-                        tile = QRect(0, 0, g.width, g.height)
-                        crop = QRect(rect.x() % g.width, rect.y() % g.height, rect.width(), rect.height())
-                        if tile.contains(crop):
-                            painter.drawImage(rect.topLeft(), self._read(wallpaper, crop))
-                        else:
-                            # The brush repeats in root coordinates, even for an offset monitor crop.
-                            painter.fillRect(rect, QBrush(self._read(wallpaper, tile)))
+                        self._paint_wallpaper(painter, rect, wallpaper)
                     except error.XError:
-                        pass  # The wallpaper was replaced during capture.
+                        # Discard partial tiles if the wallpaper disappeared between reads.
+                        painter.fillRect(rect, Qt.GlobalColor.black)
             for area, opacity, image in reversed(stack):
                 painter.setClipRegion(area)
                 painter.setOpacity(opacity)
@@ -301,7 +321,7 @@ class XCapture:
         return result
 
     def grab(self, requests, excluded):
-        """One read per distinct surface. Isolate disappeared windows from other feeds."""
+        """Capture each requested surface once. Isolate disappeared windows from other feeds."""
         from Xlib import error
 
         result = {}

@@ -117,18 +117,38 @@ class CaptureTests(unittest.TestCase):
         self.assertIsInstance(trap.get_error(), error.BadMatch)
         self.assertEqual(self.capture.grab(monitor, set())[0].pixelColor(0, 0), QColor('blue'))
 
-    def test_tiled_wallpaper_keeps_root_alignment_and_capture_transport(self):
+    def wallpaper(self, width, height, pixels):
         from Xlib import Xatom
 
         root = self.display.screen().root
-        tile = root.create_pixmap(2, 1, self.display.screen().root_depth)
-        gc = tile.create_gc(foreground=0x00ff00)
-        tile.fill_rectangle(gc, 0, 0, 1, 1)
-        gc.change(foreground=0x0000ff)
-        tile.fill_rectangle(gc, 1, 0, 1, 1)
+        tile = root.create_pixmap(width, height, self.display.screen().root_depth)
+        gc = tile.create_gc()
+        for x, y, color in pixels:
+            gc.change(foreground=color)
+            tile.fill_rectangle(gc, x, y, 1, 1)
         gc.free()
         root.change_property(self.display.intern_atom('_XROOTPMAP_ID'), Xatom.PIXMAP, 32, [tile.id])
         self.display.sync()
+
+    def test_wallpaper_corner_reads_only_requested_pixels(self):
+        self.wallpaper(160, 120, [(159, 119, 0xff0000), (0, 119, 0x00ff00),
+                                  (159, 0, 0x0000ff), (0, 0, 0xffffff)])
+        self.capture.read_budget = 4
+        image = self.capture.desktop(QRect(159, 119, 2, 2), set())
+        self.assertEqual([image.pixelColor(x, y).name() for y in range(2) for x in range(2)],
+                         ['#ff0000', '#00ff00', '#0000ff', '#ffffff'])
+
+    def test_wallpaper_repeats_only_the_requested_band(self):
+        self.wallpaper(2, 5, [(0, 1, 0xff0000), (1, 1, 0x00ff00),
+                              (0, 2, 0x0000ff), (1, 2, 0xffffff)])
+        self.capture.read_budget = 4
+        image = self.capture.desktop(QRect(151, 101, 5, 2), set())
+        self.assertEqual([image.pixelColor(x, 0).name() for x in range(5)],
+                         ['#00ff00', '#ff0000', '#00ff00', '#ff0000', '#00ff00'])
+        self.assertEqual(image.pixelColor(4, 1), QColor('white'))
+
+    def test_tiled_wallpaper_keeps_root_alignment_and_capture_transport(self):
+        self.wallpaper(2, 1, [(0, 0, 0x00ff00), (1, 0, 0x0000ff)])
         shared = self.capture.shm
         image = self.capture.desktop(QRect(151, 100, 5, 3), set())
         self.assertEqual([image.pixelColor(x, 2).name() for x in range(5)],
