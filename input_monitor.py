@@ -224,6 +224,7 @@ class InputMonitor(QObject):
         self.contacts = {}
         self.until = dict(keyboard=0, mouse=0)
         self.readers = {}
+        self._pending_subscriptions = None
         self.windows = set()
         self.delivery = None
         self.destroyed = set()
@@ -278,6 +279,7 @@ class InputMonitor(QObject):
             self.reader.deleteLater()
             self.reader = None
         d, self.display = self.display, None
+        self._pending_subscriptions = None
         self.readers.clear()
         self.windows.clear()
         if self.delivery:
@@ -419,14 +421,35 @@ class InputMonitor(QObject):
 
     def subscribe(self, grants, *, frozen=()):
         active = {g.id: g for g in grants if g.enabled and g.terms.kind in ('keyboard_read', 'mouse_read')}
-        # Retain only undelivered events under the original grant. Keep watching
-        # focus boundaries, but drain queued native input before a retry can read.
-        resuming = any(r.frozen and key in active for key, r in self.readers.items())
         for key in frozen:
             if reader := self.readers.get(key):
                 reader.frozen = True
                 reader.contacts.clear()
                 active[key] = reader.grant
+        for key in self.readers.keys() - active.keys():
+            del self.readers[key]
+
+        # A physical takeover can finish a grant and call subscribe again inside
+        # sync(). Withdraw immediately, but never start or thaw a reader mid-drain.
+        nested = self._pending_subscriptions is not None
+        self._pending_subscriptions = active, frozen
+        if nested:
+            return
+        try:
+            while self._pending_subscriptions is not None:
+                active, frozen = self._pending_subscriptions
+                self._sync_subscriptions(active, frozen)
+                if self._pending_subscriptions == (active, frozen):
+                    for key, g in active.items():
+                        if key not in self.readers:
+                            self.readers[key] = Subscription(g)
+                        self.readers[key].frozen = key in frozen
+                    return
+        finally:
+            self._pending_subscriptions = None
+
+    def _sync_subscriptions(self, active, frozen):
+        resuming = any(r.frozen and key not in frozen for key, r in self.readers.items())
         windows = {g.terms.window for g in active.values() if g.terms.window}
         keys = {g.terms.window: g.terms.pid for g in active.values()
                 if g.terms.window and g.terms.window not in self.destroyed and g.terms.kind == 'keyboard_read'}
@@ -455,9 +478,6 @@ class InputMonitor(QObject):
                 pass  # Only scoped keyboard reads require this verification.
         if d and (changed or resuming or active.keys() - self.readers.keys()):
             self.sync()
-        self.readers = {key: self.readers.get(key) or Subscription(g) for key, g in active.items()}
-        for key, reader in self.readers.items():
-            reader.frozen = key in frozen
 
     @staticmethod
     def allowed(t, name):

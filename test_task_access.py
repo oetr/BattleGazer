@@ -4,6 +4,7 @@ import unittest
 import time
 from concurrent.futures import Future
 from dataclasses import replace
+from threading import Event
 from unittest.mock import Mock, patch
 
 from PySide6.QtWidgets import QApplication
@@ -451,6 +452,36 @@ class TaskContracts(unittest.TestCase):
         self.assertEqual(self.p.require(owner, 'python').count, 1)
         self.assertEqual(self.p.require(owner, 'keyboard_read').count, 1)
         self.assertFalse(access.read(owner, 'keyboard')['events'])
+
+    def test_takeover_during_resume_cannot_thaw_the_reader_mid_drain(self):
+        stream = self.stream(True, dict(kind='keyboard_read', keys=['right', 'left']))
+        bridge = self.desktop.control_bridge
+        monitor = bridge.access.monitor
+        task = stream.task
+        with patch.object(monitor, 'clock', return_value=time.monotonic() - 2):
+            monitor.record('keyboard', 'right', True)
+            monitor.record('keyboard', 'right', False)
+        self.tasks.live._failed(stream, RuntimeError('closed'))
+        terms = [Terms('keyboard_read', keys=('left',)),
+                 Terms.parse(dict(kind='keyboard_write', operations=['type'], keys=['*']))]
+        self.p.decide(self.p.propose(terms), terms)
+        self.desktop.type_text.return_value = {}
+        typing = dict(done=Event(), expired=Event(), cancelled=bridge.cancelled, generation=bridge.generation,
+                      request=dict(command='type', text='ab'))
+        bridge.execute(typing)
+        self.assertIs(bridge.typing, typing)
+        pending = [True, False]
+
+        def drain():
+            while pending:
+                monitor.record('keyboard', 'left', pending.pop(0))
+
+        with patch.object(monitor, 'display', Mock()), patch.object(monitor, 'sync', side_effect=drain):
+            self.tasks.update(task.id, task.revision, dict(action='resume'))
+        self.assertTrue(typing['response']['cancelled'])
+        self.assertNotIn(('agent', 'keyboard_write'), self.p.grants)
+        self.assertEqual(bridge.access.read('agent', 'keyboard')['events'], [('left', True), ('left', False)])
+        self.assertEqual(bridge.access.read(task.id, 'keyboard')['events'], [('right', True), ('right', False)])
 
     def test_stop_discards_undelivered_input_even_for_failed_tasks(self):
         stream = self.stream(True, dict(kind='keyboard_read', keys=['right']))
