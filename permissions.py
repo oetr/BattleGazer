@@ -336,7 +336,7 @@ class Permissions:
                 self.version += 1
         self.refresh_tasks()
 
-    def cover(self, terms, owner=AGENT, revision=0, label='Main agent'):
+    def cover(self, terms, owner=AGENT, revision=0, label='Main agent', *, native_watcher=False):
         """Issue new revision-bound grants only for the parts covered by native rules."""
         req = Request(uuid.uuid4().hex, owner, revision, label, tuple(terms))
         if self.paused or not self.rules or not self.current(req):
@@ -349,7 +349,7 @@ class Permissions:
             existing = self.grants.get(key)
             if (not rule or not rule.covers(t) or key in self.excluded
                     or owner == AGENT and t.kind == 'task'
-                    or owner != AGENT and t.kind in WRITES and self.python_mode != 'control'
+                    or owner != AGENT and t.kind in WRITES and self.python_mode != 'control' and not native_watcher
                     or rule.total and self.budgets[t.kind].count >= rule.total):
                 missing.append(t)
                 continue
@@ -372,7 +372,7 @@ class Permissions:
             self._grant(req, selected, automatic=True)
             granted = True
         if granted:
-            self.changed(owner, None, 'Automatic')
+            self.changed(owner, 'keyboard_write' if native_watcher else None, 'Automatic')
         return tuple(missing)
 
     @staticmethod

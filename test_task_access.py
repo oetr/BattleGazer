@@ -141,6 +141,30 @@ class TaskContracts(unittest.TestCase):
         self.assertNotIn((s.task.id, 'keyboard_write'), self.p.grants)
         self.desktop.press_keys.assert_not_called()
 
+    def test_watcher_uses_saved_tap_only_for_verified_target_and_shared_quota(self):
+        d = self.desktop
+        monitor = d.control_bridge.access.monitor
+        monitor.open = monitor.sync = Mock()
+        monitor.focused = Mock(return_value=True)
+        target = d.task_target.return_value = (123, 456, 'Player')
+        terms = [Terms('task'), Terms('capture')]
+        tap = Terms.parse(dict(kind='keyboard_write', keys=['x'], operations=['tap']))
+        self.p.configure('custom', [*terms, replace(tap, keys=('y',))])
+        task = self.tasks.start(dict(kind='color_watcher', monitor=0, region=[2, 4, 20, 10], color='red', press='x'))
+        self.tasks.arm_saved_tap(task)
+        self.assertIsNone(task.approved_at)
+        self.p.configure('custom', [*terms, tap])
+        self.tasks.arm_saved_tap(task)
+        grant = self.p.require(task.id, 'keyboard_write')
+        self.assertEqual((grant.terms.window, grant.terms.pid), target[:2])
+        stamp = task.approved_at
+        self.assertEqual(self.tasks.react(task, 'matched', dict(captured_at=stamp, tap_grant=(target, stamp))),
+                         {'tap': 'sent'})
+        d.task_tap.assert_called_once()
+        self.tasks.arm_saved_tap(task)
+        self.assertIsNone(task.approved_at)
+        self.assertEqual(self.p.health('agent')['shared_remaining'], {'keyboard_write': 0})
+
     def test_task_click_does_not_use_main_agent_position_permission(self):
         from test_desktop_access import authorize
         authorize(self.desktop.control_bridge, [dict(kind='mouse_read', operations=['position'])])

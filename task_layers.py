@@ -422,6 +422,8 @@ class LayerTasks(TaskAccess, TaskManager):
 
         if cancelled() or not self.reserve(task, 'capture'):
             return None
+        if 'press' in task.spec:
+            self.arm_saved_tap(task)
         checked_screens(desktop)
         if key not in self.captures:
             request = dict(generation=bridge.generation, x=x, y=y, width=w, height=h,

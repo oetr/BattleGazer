@@ -30,6 +30,8 @@ def contracts(task):
         description += f" · consumes events from {s['source_id']} · source contract {task.source_revision}"
     if s.get('simulate'):
         description += ' · simulated input only'
+    if 'press' in s:
+        description += f" · on match: tap {s['press']} in the focused target if permitted"
     yield Terms('task', detail=description)
     follows = s.get('anchor') == 'pointer' or task.kind == 'pointer_trail'
     if 'monitors' in s:
@@ -269,19 +271,37 @@ class TaskAccess:
                     consumer.usage = {}
                     self.refresh_authority(consumer, 'Source changed')
             elif old.approved_at is not None:
-                self.permissions.revoke(old.id, 'keyboard_write')
+                self.permissions.revoke(old.id, 'keyboard_write', 'Invalidated')
         if new:
             if not old:
                 new.contract_revision = new.revision
             new.waiting = not self.permitted(new)
+
+    @staticmethod
+    def watcher_tap(task, target):
+        return Terms.parse(dict(kind='keyboard_write', window=target[0], pid=target[1], keys=[task.spec['press']],
+                                operations=['tap'], seconds=30))
+
+    def arm_saved_tap(self, task):
+        p = self.permissions
+        rule = p.rules.get('keyboard_write')
+        if (not rule or task.approved_at is not None or (task.id, 'keyboard_write') in p.grants
+                or task.status != 'running' or not self.permitted(task)):
+            return
+        target = self.eligible_target(task)
+        if not target:
+            return
+        # Pin the target before capture, just as for one-off consent in Tasks.
+        tap = replace(self.watcher_tap(task, target), simultaneous=rule.simultaneous)
+        if not p.cover([tap], task.id, task.contract_revision, task.spec.get('name', task.kind), native_watcher=True):
+            task.target, task.approved_at = target, self.clock()
 
     def approve(self, identifier, revision, target):
         task = self.tasks.get(identifier)
         if (not task or not self.permitted(task) or task.revision != revision or task.target != target or not target
                 or task.status != 'running' or self.desktop.control_bridge.cancelled.is_set()):
             return
-        t = Terms.parse(dict(kind='keyboard_write', window=target[0], pid=target[1], keys=[task.spec['press']],
-                             operations=['tap'], seconds=30))
+        t = self.watcher_tap(task, target)
         try:
             r = self.permissions.propose([t], identifier, task.contract_revision, task.spec.get('name', task.kind),
                                          native_watcher=True)
