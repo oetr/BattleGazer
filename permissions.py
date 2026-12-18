@@ -337,13 +337,12 @@ class Permissions:
                 self.version += 1
         self.refresh_tasks()
 
-    def cover(self, terms, owner=AGENT, revision=0, label='Main agent', *, native_watcher=False):
-        """Issue new revision-bound grants only for the parts covered by native rules."""
-        req = Request(uuid.uuid4().hex, owner, revision, label, tuple(terms))
+    def _coverage(self, req, native_watcher):
         if self.paused or not self.rules or not self.current(req):
-            return req.terms
+            return req.terms, {}
+        owner = req.owner
         missing = []
-        granted = False
+        selected = {}
         for t in req.terms:
             key = owner, t.kind
             rule = self.rules.get(t.kind)
@@ -360,21 +359,39 @@ class Permissions:
                     missing.append(t)
                 continue
             if owner == AGENT:
-                selected = rule
+                selected[t.kind] = rule
             else:
-                selected = replace(t, rate=self._cap(t.rate, rule.rate), total=self._cap(t.total, rule.total))
+                selected[t.kind] = replace(t, rate=self._cap(t.rate, rule.rate), total=self._cap(t.total, rule.total))
+        return tuple(missing), selected
+
+    @staticmethod
+    def _check_pending(previous, revision, missing):
+        if previous and missing and (previous.revision != revision or previous.terms != missing):
+            raise ValueError('A request is already pending for this recipient')
+
+    def cover(self, terms, owner=AGENT, revision=0, label='Main agent', *, native_watcher=False, pending=None):
+        """Issue new revision-bound grants only for the parts covered by native rules."""
+        req = Request(uuid.uuid4().hex, owner, revision, label, tuple(terms))
+        missing, selected = self._coverage(req, native_watcher)
+        self._check_pending(pending, revision, missing)
+        # A backend failure can change which terms need consent. Resolve that
+        # conflict before publishing any grants, history or operation cutoffs.
+        unavailable = []
+        for t in selected.values():
             try:
-                self.prepare(selected)
+                self.prepare(t)
             except Exception:
-                # Device backends also raise native errors, e.g. a missing X11 display on launch.
-                self._record(replace(req, terms=(selected,)), 'Unavailable')
-                missing.append(t)
-                continue
-            self._grant(req, selected, automatic=True)
-            granted = True
-        if granted:
+                unavailable.append(t.kind)
+        if unavailable:
+            missing = tuple(t for t in req.terms if t in missing or t.kind in unavailable)
+            self._check_pending(pending, revision, missing)
+            for kind in unavailable:
+                self._record(replace(req, terms=(selected.pop(kind),)), 'Unavailable')
+        for t in selected.values():
+            self._grant(req, t, automatic=True)
+        if selected:
             self.changed(owner, 'keyboard_write' if native_watcher else None, 'Automatic')
-        return tuple(missing)
+        return missing
 
     @staticmethod
     def _cap(value, ceiling):
@@ -403,15 +420,15 @@ class Permissions:
                 raise ValueError('Permission unavailable; tasks require a defined recipient')
             if owner != AGENT and t.kind in WRITES and self.python_mode != 'control' and not native_watcher:
                 raise ValueError('Task control requires the control sandbox')
-        if not native_watcher:
-            terms = self.cover(terms, owner, revision, label)
+        previous = self.pending.get(owner)
+        if native_watcher:
+            self._check_pending(previous, revision, terms)
+        else:
+            terms = self.cover(terms, owner, revision, label, pending=previous)
             if not terms:
                 return None
-        previous = self.pending.get(owner)
         if previous:
-            if previous.revision == revision and previous.terms == terms:
-                return previous
-            raise ValueError('A request is already pending for this recipient')
+            return previous
         request = Request(uuid.uuid4().hex, owner, revision, label, terms)
         if not self.current(request):
             raise ValueError('Stale permission request')

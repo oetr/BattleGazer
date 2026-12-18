@@ -83,6 +83,30 @@ class Contracts(unittest.TestCase):
         with self.assertRaises(ValueError):
             Permissions(ToolProfile.COMPANION).propose([self.tap])
 
+    def test_conflicting_request_cannot_silently_activate_saved_gaze(self):
+        gaze, mic, overlay = Terms('gaze'), Terms('microphone'), Terms('overlay')
+        self.p.configure('custom', [gaze, mic])
+        pending = self.p.propose([overlay])
+        prepared = []
+
+        def prepare(t):
+            prepared.append(t)
+            if t == mic:
+                raise ConnectionError('unavailable')
+
+        self.p.prepare = prepare
+        before = self.p.version, list(self.p.history), self.p.cutoff.copy()
+        for extra, expected in [(Terms('windows'), []), (mic, [gaze, mic])]:
+            with self.assertRaisesRegex(ValueError, 'already pending'):
+                self.p.propose([gaze, extra])
+            self.assertEqual(prepared, expected)
+            self.assertIs(self.p.pending[AGENT], pending)
+            self.assertFalse(self.p.grants)
+            self.assertEqual((self.p.version, list(self.p.history), self.p.cutoff), before)
+        self.assertIsNone(self.p.propose([gaze]))
+        self.assertTrue(self.p.require(AGENT, 'gaze').automatic)
+        self.assertIs(self.p.propose([gaze, overlay]), pending)
+
     def test_partial_coverage_invalidates_old_decision_and_preserves_manual_fallback(self):
         overlay = Terms('overlay')
         pending = self.p.propose([self.tap, overlay])
