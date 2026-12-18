@@ -111,6 +111,8 @@ class Contracts(unittest.TestCase):
         self.assertEqual(first.terms.window, 12)
         with self.assertRaisesRegex(PermissionError, 'rate limit'):
             self.p.charge(first)
+        self.assertTrue(self.p.active(first))
+        self.assertIsNone(self.p.propose([click], 'task', 1))
         self.p.invalidate('task')
         self.now += 1
         self.assertIsNone(self.p.propose([click], 'task', 2))

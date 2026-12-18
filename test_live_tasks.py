@@ -361,11 +361,13 @@ def on_frame(ctx):
         engine.advance()
         with self.assertRaisesRegex(PermissionError, 'total limit'):
             store.charge(store.require(AGENT, 'capture'))
+        self.assertIsNone(self.manager.request_access(second.id, []))
         engine.pending[0].result(timeout=2)
         engine.collect()
         self.assertIsNotNone(first.asset)
         self.assertIsNone(second.asset)
         self.assertEqual(store.health(AGENT)['shared_remaining'], {'capture': 0})
+        self.assertEqual([t.kind for t in self.manager.request_access(second.id, []).terms], ['capture'])
 
     def test_shutdown_charges_acquired_frame_once_without_publishing(self):
         from tempfile import TemporaryDirectory

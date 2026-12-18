@@ -86,7 +86,9 @@ class TaskAccess:
             raise ValueError('Callback source was removed')
         needed = {t.kind: t for t in task.requirements}
         if not terms:
-            terms = [t for k, t in needed.items() if (owner, k) not in self.permissions.grants]
+            self.permissions.expire()
+            terms = [t for k, t in needed.items()
+                     if (g := self.permissions.grants.get((owner, k))) is None or self.permissions.consumed(g)]
             if not terms:
                 return None
         requested = []

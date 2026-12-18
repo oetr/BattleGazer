@@ -144,7 +144,7 @@ class DesktopAccess:
                 req = self.bridge.tasks.request_access(owner, terms)
             return dict(pending=req.id if req else None, recipient=owner,
                         contracts=[t.describe() for t in req.terms] if req else [],
-                        active=[g.terms.describe() for (who, _), g in p.grants.items() if who == owner and g.enabled])
+                        active=[g.terms.describe() for (who, _), g in p.grants.items() if who == owner and p.active(g)])
         if name == 'restrict_permission':
             if set(args) - {'recipient', 'id', 'rate', 'total', 'priority'}:
                 raise ValueError('May only lower limits or restore user priority')

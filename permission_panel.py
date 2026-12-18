@@ -533,7 +533,7 @@ class PermissionPanel(ConversationPanel):
             requests = [r for r in requests if r.id not in self.deferred]
             if not requests:
                 ready = next((g for g in p.grants.values() if not g.enabled and g.terms.continuous
-                              and g.id not in self.deferred), None)
+                              and not p.consumed(g) and g.id not in self.deferred), None)
             if p.paused or self.bridge.stopped or not (requests or ready):
                 if self.overlay.active is self:
                     self.overlay.dismiss()
@@ -716,7 +716,9 @@ class PermissionPanel(ConversationPanel):
         heading = line(box)
         title = permission_name(g.terms.kind) if managing or self.group == 'Recipient' else recipient(g.request)
         label(heading, title, 'heading')
-        state = label(heading, '●  Active' if g.enabled else 'Ⅱ  Paused', 'active' if g.enabled else 'warning')
+        exhausted = self.store.consumed(g)
+        status = 'Exhausted' if exhausted else '●  Active' if g.enabled else 'Ⅱ  Paused'
+        state = label(heading, status, 'active' if self.store.active(g) else 'warning')
         state.setWordWrap(False)
         heading.setStretch(0, 1)
         if managing:
@@ -725,6 +727,9 @@ class PermissionPanel(ConversationPanel):
         label(box, limit_text(g.terms), 'accent')
         stats = label(box, grant_usage(self.store, g), 'muted')
         self.stats.append((stats, g))
+        if exhausted:
+            self.button(box, 'Revoke', lambda: self.store.revoke(g.request.owner, g.terms.kind), 'danger')
+            return
         if managing:
             draft = self.drafts.setdefault((g.id, g.terms), LimitDraft())
             get = limits(box, g.terms, draft, managing=True)
@@ -838,7 +843,8 @@ class PermissionPanel(ConversationPanel):
             if self.edit_mode:
                 return
             if p.rules or len(p.grants) > 3:
-                self.button(layout, f'Active permissions · {len(p.grants)}', lambda: self.show_page('Active'))
+                count = sum(p.active(g) for g in p.grants.values())
+                self.button(layout, f'Active permissions · {count}', lambda: self.show_page('Active'))
                 return
         if not p.grants:
             label(layout, 'No active grants. Typed chat is available.', 'muted')

@@ -187,8 +187,8 @@ class LayerTasks(TaskAccess, TaskManager):
         result = super().execute(name, args)
         for item in result.get('tasks', [result]):
             if not item.get('removed'):
-                item['permissions'] = [kind for who, kind in self.permissions.grants
-                                       if who == item['id'] and self.permissions.get(who, kind)]
+                item['permissions'] = [kind for (who, kind), g in self.permissions.grants.items()
+                                       if who == item['id'] and self.permissions.active(g)]
         retarget = (name == 'task_update' and result.get('kind') == 'live'
                     and {'monitor', 'monitors'}.intersection(args['change']))
         if name == 'task_start' or retarget or (name == 'task_update' and self.permissions.rules

@@ -355,7 +355,7 @@ class Permissions:
                 missing.append(t)
                 continue
             if existing:
-                if (not existing.enabled or not existing.terms.covers(t)
+                if (not self.active(existing) or not existing.terms.covers(t)
                         or not existing.automatic and t.kind != 'microphone'):
                     missing.append(t)
                 continue
@@ -527,6 +527,8 @@ class Permissions:
             raise PermissionError('Permissions paused')
         if self.grants.get((owner, t.kind)) is not grant:
             raise ValueError('Stale grant')
+        if enabled and self.consumed(grant):
+            raise PermissionError('Permission exhausted; request new access')
         if terms is not None:
             if not t.permits(terms):
                 raise ValueError('Cannot expand an existing grant')
@@ -562,6 +564,7 @@ class Permissions:
                 self.decision(owner, event)
 
     def get(self, owner, kind):
+        """Current binding, including the final use until its delivery is checked."""
         if self.paused and (owner, kind) != (AGENT, 'microphone'):
             return None
         g = self.grants.get((owner, kind))
@@ -628,11 +631,16 @@ class Permissions:
             pool.add(now, amount)
             if pool is self.budgets.get(kind) and self.rules[kind].total:
                 self.save_rules()
+        if amount and self.consumed(g):
+            self.version += 1
 
     def consumed(self, g):
-        return bool(g and g.terms.total and self.grants.get((g.request.owner, g.terms.kind)) is g
-                    and (g.count >= g.terms.total or g.automatic and self.rules[g.terms.kind].total
-                         and self.budgets[g.terms.kind].count >= self.rules[g.terms.kind].total))
+        # Reservations and rate limits only block temporarily.
+        return bool(g and self.grants.get((g.request.owner, g.terms.kind)) is g
+                    and any(t.total and u.count >= t.total for t, u in self.limits(g)))
+
+    def active(self, g):
+        return self.get(g.request.owner, g.terms.kind) is g and not self.consumed(g)
 
     def finish(self, g):
         if self.consumed(g):
@@ -644,6 +652,7 @@ class Permissions:
         req = self.pending.get(owner)
         return dict(owner=owner, mode=self.mode, saved=[t.describe(saved=True) for t in self.rules.values()],
                     shared_remaining={k: t.total - self.budgets[k].count for k, t in self.rules.items() if t.total},
-                    grants=[g.info(now) for (who, _), g in self.grants.items() if who == owner],
+                    grants=[dict(g.info(now), enabled=self.active(g), exhausted=self.consumed(g))
+                            for (who, _), g in self.grants.items() if who == owner],
                     pending=[t.describe() for t in req.terms] if req else [],
                     last_decision=next((e for e in reversed(self.history) if e['owner'] == owner), None))

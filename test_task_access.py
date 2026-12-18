@@ -202,6 +202,41 @@ class TaskContracts(unittest.TestCase):
         self.assertIsNone(task.approved_at)
         self.assertEqual(self.p.health('agent')['shared_remaining'], {'keyboard_write': 0})
 
+    def test_last_shared_tap_stops_reporting_active_and_allows_renewal(self):
+        self.enterContext(patch('live_tasks.LiveWorker'))
+        access = self.desktop.control_bridge.access
+        access.monitor.open = access.monitor.sync = Mock()
+        self.desktop.press_keys.return_value = {}
+        tap = Terms.parse(dict(kind='keyboard_write', operations=['tap'], keys=['x']))
+        self.p.configure('custom', [Terms('task'), Terms('overlay'), Terms('python'), tap])
+        task = self.tasks.start(dict(kind='live', sources=[], monitor=0, code='def on_frame(ctx): pass',
+                                     inputs=[tap.rule_data()]))
+        agent = self.p.require('agent', tap.kind)
+        self.p.charge(agent)
+        self.p.finish(agent)
+        stream = self.tasks.live.streams[task.id]
+        stream.submitted = time.monotonic_ns()
+        stream.intents = [['tap', ['x']]]
+        self.tasks.deliver(stream)
+        self.desktop.press_keys.assert_not_called()
+        self.assertEqual(task.usage['last_block'], 'total limit')
+        self.assertNotIn(tap.kind, self.tasks.execute('task_list', {})['tasks'][0]['permissions'])
+        state = access.command('permission_status', dict(recipient=task.id))
+        spent = next(g for g in state['grants'] if g['kind'] == tap.kind)
+        self.assertFalse(spent['enabled'])
+        self.assertTrue(spent['exhausted'])
+        reply = access.command('request_permissions', dict(recipient=task.id, permissions=[]))
+        self.assertNotIn(tap.describe(), reply['active'])
+        request = self.p.pending[task.id]
+        self.assertEqual(reply['pending'], request.id)
+        self.assertEqual(request.terms, (tap,))
+        self.p.decide(request, request.terms)
+        stream = self.tasks.live.streams[task.id]
+        stream.submitted = time.monotonic_ns()
+        stream.intents = [['tap', ['x']]]
+        self.tasks.deliver(stream)
+        self.desktop.press_keys.assert_called_once()
+
     def test_task_click_does_not_use_main_agent_position_permission(self):
         from test_desktop_access import authorize
         authorize(self.desktop.control_bridge, [dict(kind='mouse_read', operations=['position'])])

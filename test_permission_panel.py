@@ -175,6 +175,17 @@ class NativeConsent(unittest.TestCase):
         self.button('Use ask as needed').click()
         self.assertFalse(self.p.grants or self.p.rules)
 
+    def test_last_use_updates_active_count_and_cannot_be_restarted(self):
+        self.p.configure('custom', [Terms('capture', total=1)])
+        self.panel.toggle.click()
+        self.assertTrue(self.button('Active permissions · 1').isEnabled())
+        self.p.charge(self.p.require(AGENT, 'capture'))
+        self.panel.refresh()
+        self.button('Active permissions · 0').click()
+        body = self.panel.scroll.widget()
+        self.assertIn('Exhausted', [label.text() for label in body.findChildren(QLabel)])
+        self.assertFalse(any(b.text().startswith('Start') for b in body.findChildren(QPushButton)))
+
     def test_expiry_during_approval_preserves_narrowed_contract(self):
         self.p.clock = lambda: 0
         old = Terms('gaze', seconds=1)
