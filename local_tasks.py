@@ -154,6 +154,7 @@ class Task:
     metrics: dict = field(default_factory=dict)
     detector: TaskDetector | None = None
     source_sequence: int = 0
+    source_revision: int | None = None
     target: tuple | None = None
     approved_at: float | None = None
     probe_at: float = 0
@@ -287,6 +288,7 @@ class TaskManager:
                 if source is None or source.kind == "custom_python":
                     raise ValueError("Choose a built-in task as the event source")
                 task.source_sequence = source.sequence
+                task.source_revision = source.contract_revision
         if task.kind in WATCHERS and task.detector is None:
             task.detector = TaskDetector(task.spec)
 

@@ -839,6 +839,7 @@ class DesktopControlBridge(QObject):
                 if self.tasks is None or request.get("generation") != self.generation or job is not None:
                     raise ValueError("Task commands require the current agent generation")
                 if command == "take_task_events":
+                    self.permissions.expire()
                     response = {"ok": True, **self.tasks.events.take(time.monotonic())}
                 else:
                     response = {"ok": True, **self.tasks.execute(command, request.get("arguments"))}

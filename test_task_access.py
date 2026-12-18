@@ -159,6 +159,55 @@ class TaskContracts(unittest.TestCase):
         self.p.invalidate(owner)
         self.assertFalse(self.tasks.live.streams)
 
+    def event_consumer(self, source):
+        return self.tasks.start(dict(kind='custom_python', source_id=source.id, hook='on_event',
+                                     delivery='immediate', code='def on_event(ctx): return {}'))
+
+    def test_consumer_and_pending_request_bind_to_source_contract_not_placement(self):
+        source = self.stream(True).task
+        first, second = self.event_consumer(source), self.event_consumer(source)
+        grant = self.tasks.request_access(first.id, [])
+        self.p.decide(grant, grant.terms)
+        pending = self.tasks.request_access(second.id, [])
+        self.tasks.update(source.id, 1, dict(z_index=44))
+        self.assertTrue(self.tasks.permitted(first))
+        self.assertIs(self.p.pending[second.id], pending)
+        self.tasks.update(source.id, 2, dict(action='configure', code='def on_frame(ctx): return None'))
+        with self.assertRaises(ValueError):
+            self.p.decide(pending, pending.terms)
+        req = self.tasks.request_access(source.id, [])
+        self.p.decide(req, req.terms)
+        self.assertFalse(self.tasks.permitted(first))
+        self.assertNotIn((first.id, 'python'), self.p.grants)
+        renewal = self.tasks.request_access(first.id, [])
+        self.assertNotEqual(renewal.terms, grant.terms)
+        self.tasks.update(source.id, 3, dict(action='remove'))
+        self.assertNotIn(first.id, self.p.pending)
+        with self.assertRaises(ValueError):
+            self.tasks.request_access(first.id, [])
+
+    def test_withdrawing_source_discards_pending_and_inflight_callback_output(self):
+        source = self.stream(True).task
+        consumer = self.event_consumer(source)
+        req = self.tasks.request_access(consumer.id, [])
+        self.p.decide(req, req.terms)
+        future = Future()
+        submit = self.enterContext(patch.object(self.tasks.pool, 'submit', return_value=future))
+        self.tasks.emit(consumer, 'queued')
+        self.tasks.emit(source, 'local')
+        self.tasks.schedule_callback(consumer, time.monotonic())
+        submit.assert_called_once()
+        self.p.revoke(source.id, 'python')
+        self.assertTrue(consumer.waiting)
+        req = self.tasks.request_access(source.id, [])
+        self.p.decide(req, req.terms)
+        future.set_result(dict(event='late', state=dict(private=True)))
+        self.tasks.collect_callbacks()
+        self.tasks.schedule_callback(consumer, time.monotonic())
+        submit.assert_called_once()
+        self.assertFalse(consumer.state)
+        self.assertFalse(any(e['task'] == consumer.id for e in self.tasks.events.take(time.monotonic())['events']))
+
     def test_restored_definition_has_no_active_layer(self):
         info = self.tasks.execute('task_start', dict(spec=dict(kind='clock', restore=True)))
         self.assertEqual(info['status'], 'waiting')

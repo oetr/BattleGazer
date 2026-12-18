@@ -27,7 +27,7 @@ def contracts(task):
     destination = 'local events only' if delivery == 'local' else f'events and measurements to main agent: {delivery}'
     description = f'{task.kind} · {destination}'
     if 'source_id' in s:
-        description += f" · consumes events from {s['source_id']}"
+        description += f" · consumes events from {s['source_id']} · source contract {task.source_revision}"
     if s.get('simulate'):
         description += ' · simulated input only'
     yield Terms('task', detail=description)
@@ -67,6 +67,8 @@ class TaskAccess:
 
     def request_access(self, owner, terms):
         task = self.tasks[owner]
+        if 'source_id' in task.spec and task.source_revision is None:
+            raise ValueError('Callback source was removed')
         needed = {t.kind: t for t in task.requirements}
         if not terms:
             terms = [t for k, t in needed.items() if (owner, k) not in self.permissions.grants]
@@ -85,6 +87,10 @@ class TaskAccess:
     def permitted(self, task):
         if not task.requirements:
             return False
+        if 'source_id' in task.spec:
+            source = self.tasks.get(task.spec['source_id'])
+            if not source or task.source_revision != source.contract_revision or not self.permitted(source):
+                return False
         for t in task.requirements:
             if t.kind in WRITES or task.kind == 'live' and t.kind.endswith('_read'):
                 continue  # Scripts receive empty observations and blocked intents without these.
@@ -177,6 +183,9 @@ class TaskAccess:
             elif op in ('move', 'scroll'):
                 send('move_delta' if op == 'move' else 'scroll', dx=value[0], dy=value[1], duration=0)
 
+    def consumers(self, source):
+        return (t for t in self.tasks.values() if t.spec.get('source_id') == source.id)
+
     def permissions_changed(self, owner, kind, event):
         task = self.tasks.get(owner)
         if not task or event == 'Pending' or event == 'Rejected':
@@ -190,6 +199,18 @@ class TaskAccess:
             if stream:
                 stream.requested['set_keys' if kind == 'keyboard_write' else 'set_buttons'] = []
             return
+        self.refresh_authority(task, event)
+        for consumer in self.consumers(task):
+            # Callback state, drawings and undelivered results belong to the old observation lifetime.
+            consumer.state = {}
+            consumer.asset = consumer.last_event = None
+            self.refresh_authority(consumer, 'Source changed')
+
+    def refresh_authority(self, task, event):
+        owner = task.id
+        source = self.tasks.get(task.spec.get('source_id'))
+        if source:
+            task.source_sequence = source.sequence
         self.release_task(task)
         if event != 'Consumed':
             self.events.cancel(owner)
@@ -220,6 +241,13 @@ class TaskAccess:
                     new.usage = {}
                     new.last_event = None
                 self.permissions.invalidate(old.id)
+                for consumer in self.consumers(old):
+                    self.permissions.invalidate(consumer.id)
+                    consumer.contract_revision += 1
+                    consumer.source_revision = new.contract_revision if new else None
+                    consumer.requirements = tuple(contracts(consumer)) if new else ()
+                    consumer.usage = {}
+                    self.refresh_authority(consumer, 'Source changed')
             elif old.approved_at is not None:
                 self.permissions.revoke(old.id, 'keyboard_write')
         if new:

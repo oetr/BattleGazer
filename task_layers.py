@@ -420,13 +420,14 @@ class LayerTasks(TaskAccess, TaskManager):
             source = self.tasks.get(spec["source_id"])
             if source is None:
                 raise ValueError("Callback source was removed")
-            if (source.sequence == task.source_sequence or source.last_event is None
+            if (not self.permitted(task) or source.sequence == task.source_sequence or source.last_event is None
                     or source.last_event["revision"] != source.revision):
                 return
             context["event"] = source.last_event
-            task.source_sequence = source.sequence
         if not self.reserve(task, 'python'):
             return
+        if source:
+            task.source_sequence = source.sequence
         job = TaskCallback(spec["code"], spec["hook"], context, frame)
         self.inflight[task.id] = task, job, self.pool.submit(job.invoke), token, source
 
