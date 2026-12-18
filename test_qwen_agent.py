@@ -368,6 +368,32 @@ class QwenAgentTests(unittest.TestCase):
         self.assertIn("monitor", schemas["screenshot_monitor"]["properties"])
         self.assertNotIn("move_pointer_relative", schemas)
 
+    def test_input_observations_are_transient_for_direct_and_batched_calls(self):
+        read = dict(name='read_input', arguments=dict(device='keyboard'))
+        batch = dict(name='run_tools', arguments=dict(mode='sequential', calls=[
+            read, dict(name='desktop_state', arguments={})]))
+        for step in (read, batch):
+            history, prompts, compacted = [], [], []
+            responses = iter([dict(tool_calls=[dict(id='observe', function=dict(
+                name=step['name'], arguments=json.dumps(step['arguments'])))]),
+                dict(content='Done'), dict(content='Next')])
+            def ask(messages, tools):
+                prompts.append(json.dumps(messages))
+                return next(responses)
+            def desktop(name, args):
+                if name == 'read_input':
+                    return dict(ok=True, pressed=['secret-key'], events=[['secret-key', True]])
+                return dict(ok=True, monitors=['kept'])
+            for text in ('Observe', 'Continue'):
+                history.append(dict(role='user', content=text))
+                run_turn(history, ask, desktop, before_ask=lambda m: compacted.append(json.dumps(m)))
+            self.assertIn('secret-key', prompts[1])
+            self.assertNotIn('secret-key', prompts[2])
+            self.assertNotIn('secret-key', json.dumps([history, compacted]))
+            tool = next(m for m in history if m.get('tool_call_id') == 'observe')
+            if step is batch:
+                self.assertIn('kept', tool['content'])
+
     def test_screenshot_clicks_use_recent_capture_metadata_and_validate_coordinates(self) -> None:
         capture_store = qwen_agent._screenshot_captures
         requests = []

@@ -488,7 +488,7 @@ def permission_tools(profile):
 
 
 ACTION_TOOLS.extend([
-    tool('read_input', 'Read only permitted physical state and events since the previous read.',
+    tool('read_input', 'Read permitted physical state and events since the previous read. Results are visible only in the next model request.',
          {'device': {'type': 'string', 'enum': ['keyboard', 'mouse']}}, ['device']),
     tool('screenshot_window', 'Capture only the granted X11 window and PID. No click coordinates.')])
 
@@ -1936,6 +1936,29 @@ def run_turn(messages: list[dict[str, object]],
     desktop_paused = False
     killed = False
 
+    # Compaction, cancellation and future turns must only see the retained messages.
+    observations: list[tuple[dict, str]] = []
+
+    def next_prompt():
+        if not observations:
+            return messages
+        live = {id(message): value for message, value in observations}
+        observations.clear()
+        prompt = []
+        for message in messages:
+            if id(message) in live:
+                content = live[id(message)]
+                if isinstance(message['content'], list):
+                    content = [dict(type='text', text=content), *message['content'][1:]]
+                message = dict(message, content=content)
+            prompt.append(message)
+        return prompt
+
+    def retained_results(results):
+        return [dict(item, result=dict(ok=True, observation='not retained'))
+                if item and item['name'] == 'read_input' and item['result'].get('ok') else item
+                for item in results]
+
     def event_identity(call: dict[str, object]) -> str:
         nonlocal anonymous_call_number
         call_id = call.get("id")
@@ -2054,13 +2077,13 @@ def run_turn(messages: list[dict[str, object]],
         }
         if batches:
             reconsideration["content"] += "\n\nRUNNING BATCHES (do not resubmit; stop_all_tools cancels them):\n" + json.dumps(
-                [{"call": batch.call, "results": batch.results} for batch in batches.values()], ensure_ascii=False)
+                [{"call": batch.call, "results": retained_results(batch.results)} for batch in batches.values()], ensure_ascii=False)
         attachments = [part for batch in batches.values() for parts in batch.attachments for part in parts]
         if attachments:
             reconsideration["content"] = [{"type": "text", "text": reconsideration["content"]}, *attachments]
         print("[reconsider] sending conversation + live input + candidate to LLM", flush=True)
         check_running()
-        response = metrics.request(ask, [*messages, reconsideration], model_profile.tools)
+        response = metrics.request(ask, [*next_prompt(), reconsideration], model_profile.tools)
         check_running()
         returned_calls = list(response.get("tool_calls") or [])
         before_signature = [tool_call_signature(call) for call in unexecuted]
@@ -2180,6 +2203,14 @@ def run_turn(messages: list[dict[str, object]],
                 if attachments:
                     messages[-1]["content"] = [{"type": "text", "text": messages[-1]["content"]}, *attachments]
             return
+        if name == 'read_input' and result.get('ok'):
+            observations.append((tool_message, tool_message['content']))
+            tool_message['content'] = json.dumps(dict(ok=True, observation='not retained'))
+        elif name == 'run_tools' and 'results' in result:
+            retained = retained_results(result['results'])
+            if retained != result['results']:
+                observations.append((tool_message, tool_message['content']))
+                tool_message['content'] = json.dumps(dict(result, results=retained), separators=(',', ':'))
         messages.append({"role": "assistant", "tool_calls": [call]})
         messages.append(tool_message)
 
@@ -2270,7 +2301,7 @@ def run_turn(messages: list[dict[str, object]],
                     collect_input()
                     debug_voice(f"sending LLM request with {len(messages)} conversation messages")
                     check_running()
-                    pending_response = metrics.request(ask, messages, model_profile.tools)
+                    pending_response = metrics.request(ask, next_prompt(), model_profile.tools)
                     check_running()
                     pending_calls = response_calls(pending_response)
                     continue
