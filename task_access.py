@@ -80,7 +80,7 @@ class TaskAccess:
                     contract_revision=task.contract_revision, metrics=task.metrics.copy(), failed=bool(task.error),
                     updated=task.updated, usage=task.usage.copy(), required=[t.describe() for t in task.requirements])
 
-    def request_access(self, owner, terms):
+    def request_access(self, owner, terms, *, resume=False):
         task = self.tasks[owner]
         if 'source_id' in task.spec and task.source_revision is None:
             raise ValueError('Callback source was removed')
@@ -101,7 +101,8 @@ class TaskAccess:
                     raise ValueError('Request the exact task input terms')
                 term = replace(ceiling, seconds=term.seconds, rate=term.rate, total=term.total)
             requested.append(term)
-        return self.permissions.propose(requested, owner, task.contract_revision, task.spec.get('name', task.kind))
+        return self.permissions.propose(requested, owner, task.contract_revision, task.spec.get('name', task.kind),
+                                        resume=resume)
 
     def permitted(self, task):
         if not task.requirements:

@@ -371,9 +371,8 @@ class LayerTasks(TaskAccess, TaskManager):
                     # Request only what saved access cannot cover for that revision.
                     for consumer in self.consumers(new):
                         self.request_access(consumer.id, [])
-            elif (old.status != 'running' and new.status == 'running'
-                  and new.id not in self.permissions.pending and not self.permissions.paused):
-                self.request_access(new.id, [])
+            elif old.status != 'running' and new.status == 'running' and not self.permissions.paused:
+                self.request_access(new.id, [], resume=True)
             self.refresh(new)
         else:
             self.layers.pop(old.id, None)

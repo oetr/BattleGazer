@@ -151,6 +151,49 @@ class TaskContracts(unittest.TestCase):
         self.tasks.update(task.id, 2, dict(action='resume'))
         workers.assert_called_once()
 
+    def test_resume_adds_revoked_python_to_pending_keyboard_request(self):
+        workers = self.enterContext(patch('live_tasks.LiveWorker'))
+        monitor = self.desktop.control_bridge.access.monitor
+        monitor.open = monitor.sync = Mock()
+        self.p.configure('custom', [Terms('task'), Terms('overlay'), Terms('python')])
+        read = Terms('keyboard_read', keys=('left',))
+        spec = dict(kind='live', sources=[], monitor=0, code='def on_frame(ctx): pass', inputs=[read.rule_data()])
+        owner = self.tasks.execute('task_start', dict(spec=spec))['id']
+        original = self.p.pending[owner]
+        self.assertEqual(original.terms, (read,))
+        self.tasks.update(owner, 1, dict(action='pause'))
+        self.p.revoke(owner, 'python')
+        with self.assertRaisesRegex(ValueError, 'already pending'):
+            self.tasks.request_access(owner, [])
+        resumed = self.tasks.update(owner, 2, dict(action='resume'))
+        self.assertEqual(resumed.display_status, 'waiting')
+        updated = self.p.pending[owner]
+        self.assertEqual([t.kind for t in updated.terms], ['keyboard_read', 'python'])
+        with self.assertRaises(ValueError):
+            self.p.decide(original, original.terms)
+        workers.assert_called_once()
+        self.p.decide(updated, updated.terms)
+        self.assertEqual(workers.call_count, 2)
+        self.assertIn(owner, self.tasks.live.streams)
+
+    def test_resume_preserves_narrow_offer_and_renews_only_missing_kinds(self):
+        workers = self.enterContext(patch('live_tasks.LiveWorker'))
+        self.p.configure('custom', [Terms('task'), Terms('overlay')])
+        task = self.tasks.start(dict(kind='live', sources=[], monitor=0, code='def on_frame(ctx): pass'))
+        original = self.tasks.request_access(task.id, [Terms('python', total=2)])
+        self.tasks.update(task.id, 1, dict(action='pause'))
+        self.p.revoke(task.id, 'task', 'Expired')
+        self.p.revoke(task.id, 'overlay')
+        result = self.tasks.execute('task_update', dict(id=task.id, revision=2, change=dict(action='resume')))
+        updated = self.p.pending[task.id]
+        self.assertEqual(result['pending'], updated.id)
+        self.assertEqual(updated.terms, (*original.terms, Terms('overlay', monitor=0)))
+        self.assertTrue(self.p.require(task.id, 'task').automatic)
+        workers.assert_not_called()
+        self.p.decide(updated, updated.terms)
+        self.assertEqual(self.p.require(task.id, 'python').terms.total, 2)
+        workers.assert_called_once()
+
     def test_saving_access_notifies_only_outstanding_requests_and_starts_once(self):
         workers = self.enterContext(patch('live_tasks.LiveWorker'))
         spec = dict(kind='live', sources=[], monitor=0, code='def on_frame(ctx): pass')

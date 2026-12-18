@@ -406,7 +406,7 @@ class Permissions:
                                  contracts=[grant.terms.describe()] if grant else [t.describe() for t in request.terms],
                                  usage=grant.info(self.clock()) if grant else None))
 
-    def propose(self, terms, owner=AGENT, revision=0, label='Main agent', *, native_watcher=False):
+    def propose(self, terms, owner=AGENT, revision=0, label='Main agent', *, native_watcher=False, resume=False):
         if self.paused:
             raise PermissionError('Permissions paused')
         self.expire()
@@ -421,6 +421,15 @@ class Permissions:
             if owner != AGENT and t.kind in WRITES and self.python_mode != 'control' and not native_watcher:
                 raise ValueError('Task control requires the control sandbox')
         previous = self.pending.get(owner)
+        if resume and previous:
+            if previous.revision != revision or not self.current(previous):
+                raise ValueError('Stale permission request')
+            offered = {t.kind for t in previous.terms}
+            additions = self.cover([t for t in terms if t.kind not in offered], owner, revision, label)
+            if not additions:
+                return previous
+            # Keep the native editor's drafts, but reject decisions on the old form.
+            return self._pend(replace(previous, terms=previous.terms + additions))
         if native_watcher:
             self._check_pending(previous, revision, terms)
         else:
@@ -429,12 +438,14 @@ class Permissions:
                 return None
         if previous:
             return previous
-        request = Request(uuid.uuid4().hex, owner, revision, label, terms)
+        return self._pend(Request(uuid.uuid4().hex, owner, revision, label, terms))
+
+    def _pend(self, request):
         if not self.current(request):
             raise ValueError('Stale permission request')
-        self.pending[owner] = request
+        self.pending[request.owner] = request
         self._record(request, 'Pending')
-        self.changed(owner, None, 'Pending')
+        self.changed(request.owner, None, 'Pending')
         return request
 
     def decide(self, request, selected):
