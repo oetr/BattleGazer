@@ -100,10 +100,10 @@ class TaskAccess:
                 return False
         return True
 
-    def reserve(self, task, *kinds):
+    def reserve(self, task, *kinds, check_only=()):
         if task.waiting or not self.permitted(task):
             return False
-        grants = [self.permissions.require(task.id, k) for k in kinds]
+        grants = [self.permissions.require(task.id, k) for k in kinds + check_only]
         try:
             for g in grants:
                 self.permissions.check(g)
@@ -111,7 +111,8 @@ class TaskAccess:
             self.permissions.finish(g)
             return False
         for g in grants:
-            self.permissions.sent(g)
+            if g.terms.kind in kinds:
+                self.permissions.sent(g)
         return True
 
     def release_task(self, task):
@@ -120,12 +121,12 @@ class TaskAccess:
             if g.request.owner == task.id:
                 access.release(device)
 
-    def observations(self, task):
+    def observations(self, task, on_delivery):
         result = dict(simulate=task.spec.get('simulate', False))
         for device in ('keyboard', 'mouse'):
             if self.permissions.get(task.id, device + '_read'):
                 try:
-                    result[device] = self.desktop.control_bridge.access.read(task.id, device)
+                    result[device] = self.desktop.control_bridge.access.read(task.id, device, on_delivery=on_delivery)
                 except PermissionError:
                     pass
         return result

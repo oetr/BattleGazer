@@ -233,13 +233,17 @@ def on_frame(ctx):
 
     def test_replacement_during_capture_never_reaches_script_or_layer(self):
         worker = self.enterContext(patch('live_tasks.LiveWorker')).return_value
-        task = self.manager.start(dict(self.spec, code='def on_frame(ctx): pass'))
+        task = self.manager.start(dict(self.spec, code='def on_frame(ctx): pass',
+                                       inputs=[dict(kind='keyboard_read', keys=['right'])]))
         engine = self.manager.live
         engine.advance()
         engine.pending[0].result(timeout=2)
         self.desktop.application.screens()[0].serialNumber.return_value = 'replacement'
         engine.collect()
         worker.submit.assert_not_called()
+        self.desktop.control_bridge.access.read.assert_not_called()
+        self.assertEqual(self.manager.permissions.require(task.id, 'capture').count, 1)
+        self.assertEqual(self.manager.permissions.require(task.id, 'python').count, 0)
         self.assertIsNone(task.asset)
         self.assertEqual(task.status, 'failed')
 

@@ -2,6 +2,7 @@
 
 from collections import deque
 from dataclasses import dataclass, field
+from functools import partial
 import os
 import struct
 import time
@@ -103,6 +104,14 @@ class Subscription:
         if pressed:
             self.contacts[source] = name
         self.events.append((name, pressed))
+
+    def consume_through(self, last):
+        # A later focus check may enqueue new events, including identical key edges.
+        for index, event in enumerate(self.events):
+            if event is last:
+                for _ in range(index + 1):
+                    self.events.popleft()
+                break
 
 
 class InputMonitor(QObject):
@@ -409,7 +418,7 @@ class InputMonitor(QObject):
         if reader and self.in_scope(reader, reader.epoch, True):
             return reader.epoch
 
-    def read(self, g):
+    def read(self, g, *, on_delivery=None):
         self.sync()
         t = g.terms
         device = t.kind.split('_')[0]
@@ -420,11 +429,16 @@ class InputMonitor(QObject):
         held = set(reader.contacts.values()) if t.window else self.down[device]
         result = dict(pressed=sorted(k for k in held if self.allowed(t, k)),
                       events=[event for event in reader.events if self.allowed(t, event[0])])
-        reader.events.clear()
+        last = reader.events[-1] if reader.events else None
         if 'position' in t.operations:
             p = self.display.screen().root.query_pointer()
             result['position'] = [p.root_x, p.root_y]
         if t.window and not self.in_scope(reader, epoch, device == 'mouse'):
             reader.boundary()
             g.deny('outside approved focus')
+        if last is not None:
+            if on_delivery is None:
+                reader.consume_through(last)
+            else:
+                on_delivery.append(partial(reader.consume_through, last))
         return result

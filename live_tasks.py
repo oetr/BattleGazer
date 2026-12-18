@@ -93,7 +93,6 @@ class Stream:
         self.sync_frames = None
         self.drawings = []
         self.events = []
-        self.inputs = {}
         self.intents = []
         self.requested = {'set_keys': [], 'set_buttons': []}
         self.due = 0
@@ -124,9 +123,9 @@ class Stream:
             self.events.append(event)
         return True
 
-    def submit(self, frames, elapsed, captured_at):
+    def submit(self, frames, elapsed, captured_at, inputs):
         self.pending_at = self.observed_at
-        self.pending = self.worker.submit(frames, self.size, elapsed, captured_at, self.inputs)
+        self.pending = self.worker.submit(frames, self.size, elapsed, captured_at, inputs)
         self.pending.add_done_callback(lambda _: self.callback_ready.emit())
         if self.task.spec.get('sync'):
             self.sync_frames = frames
@@ -393,18 +392,15 @@ class LiveEngine(QObject):
                 stream.skipped += skipped
                 stream.due += (skipped + 1) / rate
                 submit = stream.worker and stream.pending is None
-                kinds = ['capture'] if spec['sources'] else []
-                if submit:
-                    kinds.append('python')
-                elif stream.pending and spec['sources']:
+                kinds = ('capture',) if spec['sources'] else ()
+                if stream.pending and spec['sources']:
                     capture = self.manager.permissions.get(stream.task.id, 'capture')
                     if not capture or capture.count >= capture.terms.total:
                         stream.skipped += 1
                         continue
-                if stream.needs_frame() and self.manager.reserve(stream.task, *kinds):
+                preflight = ('python',) if submit else ()
+                if stream.needs_frame() and self.manager.reserve(stream.task, *kinds, check_only=preflight):
                     stream.observed_at = time.monotonic_ns()
-                    if submit:
-                        stream.inputs = self.manager.observations(stream.task)
                     stream.expires = min((g.since + g.terms.seconds
                                           for (owner, kind), g in self.manager.permissions.grants.items()
                                           if owner == stream.task.id and kind not in WRITES and g.terms.seconds
@@ -447,7 +443,17 @@ class LiveEngine(QObject):
             # Only the GUI thread can validate the current QScreens before disclosing pixels.
             if submission:
                 try:
-                    stream.submit(*submission)
+                    on_delivery = []
+                    inputs = self.manager.observations(task, on_delivery)
+                    if stream.cancelled or token.is_set() or time.monotonic() >= stream.expires:
+                        continue
+                    store = self.manager.permissions
+                    python = store.require(task.id, 'python')
+                    store.check(python)
+                    stream.submit(*submission, inputs)
+                    store.sent(python)
+                    for commit in on_delivery:
+                        commit()
                 except Exception as exc:
                     self._failed(stream, exc)
                     continue

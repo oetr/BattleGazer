@@ -1,5 +1,6 @@
 """One trusted policy boundary for native commands and isolated worker intents."""
 
+from functools import partial
 import time
 
 from desktop_control import CAPTURE_TOOLS, checked_screens, key_identity
@@ -138,12 +139,16 @@ class DesktopAccess:
             return p.health(owner)
         raise ValueError('Invalid permission operation')
 
-    def read(self, owner, device, submitted=None):
+    def read(self, owner, device, submitted=None, *, on_delivery=None):
         g = self.store.require(owner, device + '_read')
         if submitted is not None:
             self.live(g, submitted)
-        state = self.monitor.read(g)
-        self.store.charge(g)
+        state = self.monitor.read(g, on_delivery=on_delivery)
+        if on_delivery is None:
+            self.store.charge(g)
+        else:
+            self.store.check(g)
+            on_delivery.append(partial(self.store.sent, g))
         return state
 
     def held(self, owner):

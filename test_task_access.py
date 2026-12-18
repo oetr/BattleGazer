@@ -114,6 +114,35 @@ class TaskContracts(unittest.TestCase):
         self.tasks.deliver(s)
         self.assertEqual(keyboard.count, 2)
 
+    def test_rejected_live_submission_preserves_quota_and_queued_input(self):
+        self.desktop.application.screens()[0].refreshRate.return_value = 60
+        self.desktop.overlay.winId.return_value = 99
+        self.desktop.overlay.temporary_canvas = self.desktop.overlay.annotation_canvas = None
+        stream = self.stream(True, dict(kind='keyboard_read', keys=['right']))
+        owner = stream.task.id
+        stream.worker.submit.side_effect = RuntimeError('closed')
+        access = self.desktop.control_bridge.access
+        access.monitor.record('keyboard', 'right', True)
+        engine = self.tasks.live
+        engine.advance()
+        self.assertIsNotNone(engine.pending, stream.task.error)
+        engine.pending[0].result(timeout=2)
+        engine.collect()
+        stream.worker.submit.assert_called_once()
+        self.assertEqual(self.p.require(owner, 'python').count, 0)
+        self.assertEqual(self.p.require(owner, 'keyboard_read').count, 0)
+        self.tasks.update(owner, stream.task.revision, dict(action='resume'))
+        worker = engine.streams[owner].worker
+        worker.submit.side_effect = None
+        worker.submit.return_value = Future()
+        engine.advance()
+        engine.pending[0].result(timeout=2)
+        engine.collect()
+        self.assertEqual(worker.submit.call_args.args[-1]['keyboard']['events'], [('right', True)])
+        self.assertEqual(self.p.require(owner, 'python').count, 1)
+        self.assertEqual(self.p.require(owner, 'keyboard_read').count, 1)
+        self.assertFalse(access.read(owner, 'keyboard')['events'])
+
     def test_last_callback_delivers_without_buying_another_frame(self):
         d = self.desktop
         d.overlay.winId.return_value = 99
