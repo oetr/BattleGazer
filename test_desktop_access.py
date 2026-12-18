@@ -4,8 +4,9 @@ from threading import Event
 import unittest
 from unittest.mock import Mock
 
+from PySide6.QtCore import QRect
 from PySide6.QtWidgets import QApplication
-from desktop_control import ToolProfile
+from desktop_control import ToolProfile, monitor_layout
 from gaze_overlay import DesktopController, DesktopControlBridge
 from permissions import AGENT, Terms
 
@@ -34,6 +35,9 @@ class Access(unittest.TestCase):
     def setUp(self):
         self.app = QApplication.instance() or QApplication([])
         self.desktop = Mock()
+        screens = [Mock(geometry=lambda: QRect(0, 0, 640, 480), devicePixelRatio=lambda: 1) for _ in range(2)]
+        self.desktop.application.screens.return_value = screens
+        self.desktop.monitor_layout = monitor_layout(screens)
         self.desktop.desktop_state.return_value = dict(gaze='secret', mouse='secret', monitors=[])
         self.desktop.press_keys.return_value = {}
         self.b = DesktopControlBridge(DesktopController(self.desktop), python_mode='control')
@@ -84,6 +88,29 @@ class Access(unittest.TestCase):
         self.desktop.mouse_hold.stop.assert_not_called()
         self.assertFalse(self.call('keys', keys=['x'])['ok'])
         self.assertTrue(self.p.get(AGENT, 'mouse_write'))
+
+    def test_scoped_capture_refuses_reordered_or_replaced_screens(self):
+        screens = self.desktop.application.screens.return_value
+        term = Terms.parse(dict(kind='capture', monitor=0, region=[1, 2, 3, 4]))
+        req = self.p.propose([term])
+        screens.reverse()
+        with self.assertRaises(PermissionError):
+            self.p.decide(req, [term])
+        screens.reverse()
+        self.p.decide(req, [term])
+        def capture():
+            return self.call('screenshot_monitor', monitor=0, x=1, y=2, width=3, height=4)
+        screens.reverse()
+        self.assertFalse(capture()['ok'])
+        self.desktop.capture_monitor.assert_not_called()
+        screens.reverse()
+        def swap_during_capture(*args, **kwargs):
+            screens[0].serialNumber.return_value = 'replacement'
+            return dict(image='private')
+        self.desktop.capture_monitor.side_effect = swap_during_capture
+        response = capture()
+        self.assertFalse(response['ok'])
+        self.assertNotIn('image', response)
 
     def test_timed_click_appears_in_health_until_release(self):
         authorize(self.b)

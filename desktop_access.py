@@ -2,7 +2,7 @@
 
 import time
 
-from desktop_control import CAPTURE_TOOLS, PERMISSION_TOOLS, key_identity
+from desktop_control import CAPTURE_TOOLS, checked_screens, key_identity
 from input_monitor import InputMonitor
 from permissions import AGENT, INPUT, WRITES, Permissions, Terms, number
 
@@ -31,6 +31,9 @@ class DesktopAccess:
     def prepare(self, t):
         if t.kind in INPUT:
             self.monitor.open()
+        if t.kind == 'capture' and t.monitor is not None:
+            if t.monitor >= len(checked_screens(self.desktop)):
+                raise ValueError('Unknown monitor')
         if t.kind == 'gaze' and not getattr(self.desktop, 'gaze_enabled', False):
             raise ValueError('Gaze tracking is not configured')
 
@@ -171,6 +174,8 @@ class DesktopAccess:
         key = g.request.owner, g.terms.kind
         if self.store.get(*key) is not g or submitted < self.store.cutoff[key]:
             g.deny('stale operation')
+        if g.terms.kind == 'capture' and g.terms.monitor is not None:
+            checked_screens(self.desktop)
 
     def priority(self, g, submitted):
         device = g.terms.kind.split('_')[0]

@@ -17,6 +17,18 @@ from threading import Event
 import time
 
 
+def monitor_layout(screens):
+    # Keep the actual Qt objects too: two displays can report the same name and no serial.
+    return tuple((s, s.name(), s.serialNumber(), s.geometry().getRect(), s.devicePixelRatio()) for s in screens)
+
+
+def checked_screens(desktop):
+    screens = desktop.application.screens()
+    if monitor_layout(screens) != desktop.monitor_layout:
+        raise PermissionError('Monitor layout changed; restart BattleGazer before capturing')
+    return screens
+
+
 _CONVERSATION_COMMANDS = frozenset({
     "status", "conversation_event", "conversation_metadata", "take_typed_messages",
     "microphone_state", "speech_events", "acknowledge_speech",

@@ -33,12 +33,13 @@ from pathlib import Path
 import tempfile
 from typing import Sequence
 
-from desktop_control import (CANVAS_Z, CAPTURE_TOOLS, JOB_TOOLS, LAYER_PRESETS, TASK_TOOLS, DesktopJob,
-                             ToolProfile, capture_options, key_identity, overlay_element_with_defaults, validate_z_index)
+from desktop_control import (CANVAS_Z, CAPTURE_TOOLS, JOB_TOOLS, LAYER_PRESETS, PERMISSION_TOOLS, TASK_TOOLS,
+                             DesktopJob, ToolProfile, capture_options, key_identity, monitor_layout,
+                             overlay_element_with_defaults, validate_z_index)
 from mouse_buttons import MouseHolds, button_number, check_released
 from python_sandbox import DEFAULT_SECONDS, MAX_PYTHON_KEYS, SandboxJob
 from screen_tools import ScreenJob
-from desktop_access import DesktopAccess, PERMISSION_TOOLS
+from desktop_access import DesktopAccess
 from permissions import AGENT, Terms
 from task_layers import LayerTasks, load_picture, paint_layers
 from smooth_scroll import MouseOutput
@@ -1642,13 +1643,8 @@ class OverlayApplication:
                 raise ValueError("Checkpoint does not identify exactly two cameras")
             self.expected_screens = sorted(tuple(map(int, row)) for row in self.checkpoint["screen_geometries"])
         qt_screens = self.application.screens()
-        self.screen_geometries = [
-            (
-                screen.geometry().x(), screen.geometry().y(),
-                screen.geometry().width(), screen.geometry().height(),
-            )
-            for screen in qt_screens
-        ]
+        self.monitor_layout = monitor_layout(qt_screens)
+        self.screen_geometries = [rect for _, _, _, rect, _ in self.monitor_layout]
         print(
             "Detected Qt screens: " + "; ".join(
                 f"{screen.name()}: {geometry}"
@@ -1751,7 +1747,7 @@ class OverlayApplication:
         self.tasks = LayerTasks(self, paint_annotation)
         self.control_bridge.tasks = self.tasks
         if profile is not ToolProfile.CHAT:
-            layout = [[s.name(), s.serialNumber(), *s.geometry().getRect()] for s in qt_screens]
+            layout = [[name, serial, *rect] for _, name, serial, rect, _ in self.monitor_layout]
             self.tasks.open_store(self.conversation_settings, layout)
             self.conversation_window.install_tasks(self.tasks)
         self.conversation_window.install_permissions(self.control_bridge)
