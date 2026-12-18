@@ -149,7 +149,7 @@ class LiveTests(unittest.TestCase):
 
     def test_completed_event_precedes_failure_of_next_capture(self):
         finished = Future()
-        finished.set_result(([], 'finished'))
+        finished.set_result(([], 'finished', []))
         worker = self.enterContext(patch('live_tasks.LiveWorker')).return_value
         worker.submit.return_value = finished
         source = dict(name='work', window=42, pid=80)
@@ -164,7 +164,7 @@ class LiveTests(unittest.TestCase):
     def test_slow_scripts_only_refresh_unsynchronized_source_views(self):
         def scripted(result):
             first = Future()
-            first.set_result((result, None))
+            first.set_result((result, None, []))
             return Mock(submit=Mock(side_effect=[first, Future()]))
 
         array = [{'array': canvas(10, 10)}]

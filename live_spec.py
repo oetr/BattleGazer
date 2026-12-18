@@ -118,3 +118,28 @@ def validate_live(spec, python_enabled):
     elif not spec.get('views'):
         raise ValueError("Live tasks require views or code")
     return {'monitor', 'output', 'sources', 'views', 'code', 'fps', 'sync', 'inputs', 'simulate'}
+
+
+def validate_intents(intents):
+    if not isinstance(intents, list) or len(intents) > 16:
+        raise ValueError('Expected at most 16 input intents')
+    for pair in intents:
+        if not isinstance(pair, list) or len(pair) != 2:
+            raise ValueError('Expected an input operation and value')
+        op, value = pair
+        if op in ('set_keys', 'tap'):
+            valid = (isinstance(value, list) and (op != 'tap' or value) and len(value) <= 8 and
+                     all(isinstance(k, str) and k.isprintable() and 1 <= len(k) <= 40 for k in value))
+        elif op == 'type':
+            valid = isinstance(value, str) and 1 <= len(value) <= 32
+        elif op in ('move', 'scroll'):
+            valid = (isinstance(value, list) and len(value) == 2 and
+                     all(type(n) is int and abs(n) <= 2400 for n in value))
+        elif op in ('click', 'set_buttons'):
+            buttons = [value] if op == 'click' else value
+            valid = (isinstance(buttons, list) and len(buttons) <= 3 and
+                     all(v in ('left', 'middle', 'right') for v in buttons))
+        else:
+            valid = False
+        if not valid:
+            raise ValueError('Invalid live input intent')

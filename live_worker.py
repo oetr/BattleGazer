@@ -12,7 +12,7 @@ import time
 
 from PySide6.QtGui import QImage
 
-from live_spec import validate_views
+from live_spec import validate_views, validate_intents
 from python_sandbox import isolated_process, validate_script
 from task_callbacks import validate_result
 
@@ -40,10 +40,10 @@ class LiveWorker:
             self.pool.submit(self.resources.close)
         self.pool.shutdown(wait=wait)
 
-    def submit(self, frames, size, elapsed_ms, captured_at):
+    def submit(self, frames, size, elapsed_ms, captured_at, inputs=None):
         if self.closed.is_set() or self.pending and not self.pending.done():
             raise RuntimeError('Live worker closed or already processing a frame')
-        self.pending = self.pool.submit(self._run, frames, size, elapsed_ms, captured_at)
+        self.pending = self.pool.submit(self._run, frames, size, elapsed_ms, captured_at, inputs or {})
         return self.pending
 
     def _deadline(self):
@@ -89,7 +89,7 @@ class LiveWorker:
             n += count
         return image
 
-    def _run(self, frames, size, elapsed_ms, captured_at):
+    def _run(self, frames, size, elapsed_ms, captured_at, inputs):
         try:
             self.until = time.monotonic() + self.timeout
             if self.channel is None:
@@ -98,7 +98,7 @@ class LiveWorker:
             else:
                 os.killpg(self.process.pid, signal.SIGCONT)
             sources = {name: (frame.width(), frame.height()) for name, frame in frames.items()}
-            self._send(dict(size=size, sources=sources, elapsed_ms=elapsed_ms, captured_at=captured_at))
+            self._send(dict(size=size, sources=sources, elapsed_ms=elapsed_ms, captured_at=captured_at, inputs=inputs))
             unread = set(frames)
             while True:
                 message = self._request()
@@ -113,8 +113,9 @@ class LiveWorker:
                 rgba = frames[name].convertToFormat(QImage.Format.Format_RGBA8888)
                 self._deadline()
                 self.channel.sendall(rgba.constBits())
-            if set(message) != {'views', 'event'}:
+            if set(message) != {'views', 'event', 'intents'}:
                 raise ValueError('Unexpected live callback result')
+            validate_intents(message['intents'])
             event, views = message['event'], message['views']
             if event is not None:
                 validate_result({'event': event})
@@ -125,7 +126,7 @@ class LiveWorker:
             self._deadline()
             # Even a malicious worker cannot keep computing between callbacks.
             os.killpg(self.process.pid, signal.SIGSTOP)
-            return views, event
+            return views, event, message['intents']
         except BaseException:
             self.resources.close()
             raise

@@ -743,7 +743,7 @@ class DesktopControlBridge(QObject):
             self.permissions.check(g, len(chunk))
             result = self.controller.dispatch({"command": "type", "text": chunk})
             if result.get('ok'):
-                self.permissions.sent(g, len(chunk))
+                self.access.sent(g, len(chunk))
         except Exception as exc:
             result = dict(ok=False, error=str(exc))
         if not result.get("ok"):

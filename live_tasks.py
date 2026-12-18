@@ -91,6 +91,9 @@ class Stream:
         self.sync_frames = None
         self.drawings = []
         self.events = []
+        self.inputs = {}
+        self.intents = []
+        self.requested = {'set_keys': [], 'set_buttons': []}
         self.due = 0
         self.started = None
         self.count = self.skipped = self.callbacks = 0
@@ -107,7 +110,13 @@ class Stream:
         if self.pending is None or not self.pending.done():
             return False
         future, self.pending = self.pending, None
-        self.drawings, event = future.result()
+        self.drawings, event, actions = future.result()
+        self.intents = actions
+        self.submitted = self.pending_at
+        if self.task.spec.get('simulate') and actions:
+            preview = '  '.join(f'{op} {value}' for op, value in actions)
+            self.drawings.append(dict(type='text', x=8, y=22, size=16, color='#f7b955',
+                                      text='Simulation: ' + preview[:220]))
         self.callbacks += 1
         if event:
             self.events.append(event)
@@ -120,7 +129,8 @@ class Stream:
             if self.finish_callback() and self.sync_frames is not None:
                 display = self.sync_frames
             if self.pending is None:
-                self.pending = self.worker.submit(frames, self.size, elapsed, captured_at)
+                self.pending_at = self.observed_at
+                self.pending = self.worker.submit(frames, self.size, elapsed, captured_at, self.inputs)
                 if spec.get('sync'):
                     self.sync_frames = frames
             if spec.get('sync') and display is frames:
@@ -307,6 +317,7 @@ class LiveEngine(QObject):
 
     def _failed(self, stream, exc):
         task = stream.task
+        self.manager.release_task(task)
         # A failed acquisition can bypass render even though the previous frame finished.
         future = stream.pending
         if future and future.done() and not future.cancelled() and future.exception() is None:
@@ -349,6 +360,9 @@ class LiveEngine(QObject):
                 stream.due += (skipped + 1) / rate
                 kinds = (['capture'] if spec['sources'] else []) + (['python'] if stream.worker else [])
                 if stream.needs_frame() and self.manager.reserve(stream.task, *kinds):
+                    stream.observed_at = time.monotonic_ns()
+                    if stream.worker and (not stream.pending or stream.pending.done()):
+                        stream.inputs = self.manager.observations(stream.task)
                     stream.expires = min((g.since + g.terms.seconds for (owner, _), g in self.manager.permissions.grants.items()
                                           if owner == stream.task.id and g.terms.seconds and g.enabled), default=math.inf)
                     active.append((stream, elapsed))
@@ -386,6 +400,11 @@ class LiveEngine(QObject):
             if isinstance(result, Exception):
                 self._failed(stream, result)
                 continue
+            if stream.intents:
+                self.manager.deliver(stream)
+                stream.intents = []
+                if self.streams.get(task.id) is not stream:
+                    continue
             if result is None:
                 continue
             stream.count += 1

@@ -1,6 +1,7 @@
 import os
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 import unittest
+import time
 from unittest.mock import Mock, patch
 
 from PySide6.QtWidgets import QApplication
@@ -35,6 +36,42 @@ class TaskContracts(unittest.TestCase):
         self.tasks = LayerTasks(d, paint_annotation)
         self.addCleanup(self.tasks.close)
         self.p = self.tasks.permissions
+
+    def stream(self, simulate):
+        self.enterContext(patch('live_tasks.LiveWorker'))
+        b = self.desktop.control_bridge
+        b.access.monitor.open = b.access.monitor.sync = Mock()
+        self.desktop.press_keys.return_value = {}
+        spec = dict(kind='live', sources=[], monitor=0, code='def on_frame(ctx): pass', simulate=simulate,
+                    inputs=[dict(kind='keyboard_write', operations=['hold'], keys=['left'], hold_ms=900,
+                                 rate=4, total=100)])
+        owner = self.tasks.execute('task_start', dict(spec=spec))['id']
+        req = self.p.pending[owner]
+        self.p.decide(req, req.terms)
+        if not simulate:
+            self.p.manage(self.p.grants[owner, 'keyboard_write'], enabled=True)
+        s = self.tasks.live.streams[owner]
+        s.intents = [['set_keys', ['left']]]
+        s.submitted = time.monotonic_ns()
+        return s
+
+    def test_sixty_frames_count_one_press_and_revoke_releases(self):
+        s = self.stream(False)
+        for _ in range(60):
+            self.tasks.deliver(s)
+        self.desktop.press_keys.assert_called_once_with(['left'], .9, 'hold', sandbox=False)
+        self.assertEqual(self.tasks.health(s.task.id)['usage']['keyboard_write'], 1)
+        self.p.invalidate(s.task.id)
+        self.desktop.key_hold.stop.assert_called_once()
+        self.tasks.deliver(s)
+        self.desktop.press_keys.assert_called_once()
+
+    def test_simulation_never_grants_write_or_uses_backend(self):
+        s = self.stream(True)
+        self.tasks.deliver(s)
+        self.assertEqual(s.task.usage, {'simulated': 1})
+        self.assertNotIn((s.task.id, 'keyboard_write'), self.p.grants)
+        self.desktop.press_keys.assert_not_called()
 
     def test_restored_definition_has_no_active_layer(self):
         info = self.tasks.execute('task_start', dict(spec=dict(kind='clock', restore=True)))

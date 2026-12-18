@@ -4,6 +4,7 @@ from dataclasses import replace
 import hashlib
 import math
 import time
+from threading import Event
 
 from desktop_control import capture_options
 from permissions import AGENT, WRITES, Terms
@@ -107,6 +108,65 @@ class TaskAccess:
         for device, g in list(access.holders.items()):
             if g.request.owner == task.id:
                 access.release(device)
+
+    def observations(self, task):
+        result = dict(simulate=task.spec.get('simulate', False))
+        for device in ('keyboard', 'mouse'):
+            if self.permissions.get(task.id, device + '_read'):
+                try:
+                    result[device] = self.desktop.control_bridge.access.read(task.id, device)
+                except PermissionError:
+                    pass
+        return result
+
+    def deliver(self, stream):
+        b, task = self.desktop.control_bridge, stream.task
+        usage = task.usage
+        def send(command, amount=1, **fields):
+            if task.spec.get('simulate'):
+                usage['simulated'] = usage.get('simulated', 0) + amount
+                return True
+            if (stream.cancelled or b.stopped or b.cancelled.is_set() or not self.permitted(task)
+                    or time.monotonic_ns() - stream.submitted > 250_000_000):
+                reason = 'stale frame'
+            else:
+                env = dict(owner=task.id, posted=stream.submitted, done=Event(), expired=Event(),
+                           request=dict(command=command, **fields), generation=b.generation, cancelled=b.cancelled)
+                b.execute(env)
+                result = env.get('response', {})
+                if result.get('ok') or b.typing is env:
+                    return True
+                reason = result.get('error', 'cancelled')
+            usage['blocked'] = usage.get('blocked', 0) + 1
+            usage['last_block'] = reason[:128]
+            return False
+
+        for op, value in stream.intents:
+            if op in ('set_keys', 'set_buttons'):
+                previous = stream.requested[op]
+                added = [v for v in dict.fromkeys(value) if v not in previous]
+                removed = [v for v in previous if v not in value]
+                stream.requested[op] = value
+                if op == 'set_keys':
+                    if removed:
+                        send('keys', 0, keys=removed, action='release')
+                    if added:
+                        g = self.permissions.get(task.id, 'keyboard_write')
+                        duration = (g.terms.hold_ms if g else 1000) / 1000
+                        send('keys', len(added), keys=added, action='hold', duration=duration)
+                else:
+                    for button in removed:
+                        send('mouse_up', 0, button=button)
+                    for button in added:
+                        send('mouse_down', button=button)
+            elif op == 'tap':
+                send('keys', len(value), keys=value)
+            elif op == 'click':
+                send('click', button=value)
+            elif op == 'type':
+                send('type', len(value), text=value)
+            elif op in ('move', 'scroll'):
+                send('move_delta' if op == 'move' else 'scroll', dx=value[0], dy=value[1], duration=0)
 
     def permissions_changed(self, owner, kind, event):
         task = self.tasks.get(owner)

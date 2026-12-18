@@ -117,12 +117,53 @@ class _Canvas:
         self.draw(type='text', x=x, y=y, text=text, **style)
 
 
+class _Device:
+    def __init__(self, state, intents):
+        self.pressed = frozenset(state.get('pressed', ()))
+        self.events = tuple(tuple(e) for e in state.get('events', ()))
+        self.position = state.get('position')
+        self._intents = intents
+
+    def is_pressed(self, name):
+        return name in self.pressed
+
+
+class _Keyboard(_Device):
+    def set_keys(self, keys):
+        self._intents.append(['set_keys', list(keys)])
+
+    def tap(self, *keys):
+        self._intents.append(['tap', list(keys)])
+
+    def type(self, text):
+        self._intents.append(['type', text])
+
+
+class _Mouse(_Device):
+    def set_buttons(self, buttons):
+        self._intents.append(['set_buttons', list(buttons)])
+
+    def click(self, button='left'):
+        self._intents.append(['click', button])
+
+    def move(self, dx, dy):
+        self._intents.append(['move', [dx, dy]])
+
+    def scroll(self, dx, dy):
+        self._intents.append(['scroll', [dx, dy]])
+
+
 class _Context:
     def __init__(self, packet):
         self.sources = {name: _Source(name, size) for name, size in packet['sources'].items()}
         self.canvas = _Canvas(packet['size'])
         self.elapsed_ms = packet['elapsed_ms']
         self.captured_at = packet['captured_at']
+        self._intents = []
+        inputs = packet['inputs']
+        self.keyboard = _Keyboard(inputs.get('keyboard', {}), self._intents)
+        self.mouse = _Mouse(inputs.get('mouse', {}), self._intents)
+        self.simulating = inputs.get('simulate', False)
 
 
 def _write(packet):
@@ -138,7 +179,7 @@ def _live():
         while line := _channel.readline():
             ctx = _Context(json.loads(line))
             event = callback(ctx)
-            _write({'views': ctx.canvas.views, 'event': event})
+            _write({'views': ctx.canvas.views, 'event': event, 'intents': ctx._intents})
             for array in ctx.canvas.arrays:
                 _channel.write(memoryview(array).cast('B'))
             _channel.flush()

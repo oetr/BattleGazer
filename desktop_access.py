@@ -262,7 +262,7 @@ class DesktopAccess:
             if g:
                 self.live(g, env['posted'])
                 if 'amount' in env:
-                    self.store.sent(g, env['amount'])
+                    self.sent(g, env['amount'])
                     for k in env.get('held_keys', ()):
                         self.keys[k] = time.monotonic() + env['request']['duration']
                 if env['request']['command'] == 'mouse_down':
@@ -271,6 +271,12 @@ class DesktopAccess:
                      or env['request'].get('duration'))) and not env.get('job'):
             self.store.finish(g)
         return self.filter(response)
+
+    def sent(self, g, amount):
+        self.store.sent(g, amount)
+        if g.request.owner != AGENT:
+            usage = self.bridge.tasks.tasks[g.request.owner].usage
+            usage[g.terms.kind] = usage.get(g.terms.kind, 0) + amount
 
     def tick(self):
         self.store.expire()

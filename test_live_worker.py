@@ -32,7 +32,8 @@ def on_frame(ctx):
         frame = QImage(800, 600, QImage.Format.Format_RGB32)
         frame.fill(QColor('red'))
         for number in (1, 2):
-            views, event = worker.submit({'video': frame}, (800, 600), 0, 0).result(4)
+            views, event, intents = worker.submit({'video': frame}, (800, 600), 0, 0).result(4)
+            self.assertFalse(intents)
             self.assertEqual(views[0], {'source': 'video', 'rect': [0, 0, 800, 600]})
             self.assertEqual(views[1]['array'].pixelColor(799, 599), QColor('blue'))
             self.assertEqual(views[2]['text'], str(number))
@@ -43,6 +44,21 @@ def on_frame(ctx):
             worker = self.launch(code)
             with self.assertRaises(ValueError):
                 worker.submit({}, (1, 1), 0, 0).result(3)
+
+    def test_isolated_input_state_and_validated_actions(self):
+        worker = self.launch('''
+def on_frame(ctx):
+    if ctx.keyboard.is_pressed('right') and ctx.mouse.position is None:
+        ctx.keyboard.set_keys(['right'])
+        ctx.keyboard.tap('x')
+        ctx.mouse.move(2, 1)
+''')
+        _, _, actions = worker.submit({}, (1, 1), 0, 0, {'keyboard': {'pressed': ['right']}}).result(3)
+        self.assertEqual(actions, [['set_keys', ['right']], ['tap', ['x']], ['move', [2, 1]]])
+        for forged in ("[['approve', 'task']]", "[['tap',['x']]] * 17", "[['move', [1, True]]]"):
+            w = self.launch('def on_frame(ctx): ctx._intents = ' + forged)
+            with self.assertRaises(ValueError):
+                w.submit({}, (1, 1), 0, 0).result(3)
 
     def test_busy_script_is_bounded_and_stop_interrupts_a_read(self):
         worker = self.launch('while True: pass', timeout=0.25)
