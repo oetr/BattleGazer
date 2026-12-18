@@ -309,6 +309,36 @@ class TaskContracts(unittest.TestCase):
             self.assertNotIn('private', str(report))
         self.assertNotIn('private', str(self.tasks.events.take(time.monotonic())))
 
+    def test_start_retries_report_existing_approval_without_requesting_again(self):
+        args = dict(key='timer', spec=dict(kind='clock'))
+        original = self.tasks.execute('task_start', args)
+        owner = original['id']
+        request = self.p.pending[owner]
+        self.assertEqual(self.tasks.execute('task_start', args)['pending'], request.id)
+        self.p.decide(request, request.terms)
+        self.tasks.update(owner, 1, dict(action='pause'))
+        self.p.manage(self.p.grants[owner, 'overlay'], enabled=False)
+        for state in ('disabled', 'revoked'):
+            if state == 'revoked':
+                self.p.revoke(owner, 'overlay')
+            retry = self.tasks.execute('task_start', args)
+            self.assertEqual((retry['id'], retry['revision'], retry['status']), (owner, 2, 'paused'))
+            self.assertNotIn('pending', retry)
+            self.assertNotIn(owner, self.p.pending)
+
+    def test_paused_live_retarget_still_requests_approval_without_starting(self):
+        spec = dict(kind='live', monitor=0, sources=[dict(name='pic', monitor=0)], views=[dict(source='pic')])
+        owner = self.tasks.execute('task_start', dict(spec=spec))['id']
+        original = self.p.pending[owner]
+        self.p.decide(original, original.terms)
+        self.tasks.update(owner, 1, dict(action='pause'))
+        result = self.tasks.execute('task_update', dict(id=owner, revision=2,
+                                    change=dict(action='configure', monitors=[0, 2])))
+        self.assertEqual(result['status'], 'paused')
+        self.assertEqual(result['pending'], self.p.pending[owner].id)
+        self.assertNotEqual(result['pending'], original.id)
+        self.assertNotIn(owner, self.tasks.live.streams)
+
     def test_retargeting_replaces_the_whole_drawing_scope_and_requires_fresh_approval(self):
         worker = self.enterContext(patch('live_tasks.LiveWorker'))
         spec = dict(kind='live', sources=[], monitor=0, output=[1, 2, 30, 40], code='def on_frame(ctx): pass')

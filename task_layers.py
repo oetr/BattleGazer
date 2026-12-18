@@ -177,6 +177,7 @@ class LayerTasks(TaskAccess, TaskManager):
         return compact
 
     def execute(self, name, args):
+        existing = set(self.tasks) if name == 'task_start' else ()
         result = super().execute(name, args)
         for item in result.get('tasks', [result]):
             if not item.get('removed'):
@@ -186,8 +187,10 @@ class LayerTasks(TaskAccess, TaskManager):
                     and {'monitor', 'monitors'}.intersection(args['change']))
         if name == 'task_start' or retarget:
             task = self.tasks[result['id']]
-            if task.waiting and (name == 'task_start' or task.contract_revision == task.revision):
-                result['pending'] = self.request_access(task.id, []).id
+            if task.id not in existing and task.waiting and task.contract_revision == task.revision:
+                self.request_access(task.id, [])
+            if request := self.permissions.pending.get(task.id):
+                result['pending'] = request.id
         if name == "task_list":
             result["restore_errors"] = self.restore_errors
             if args.get("windows"):
