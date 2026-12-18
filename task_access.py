@@ -177,8 +177,11 @@ class TaskAccess:
         if task.detector and kind == 'keyboard_write':
             task.approved_at = None
             return
+        if event == 'Consumed' and kind in WRITES:
+            return  # The bridge has released this device; other grants are still usable.
         self.release_task(task)
-        self.events.cancel(owner)
+        if event != 'Consumed':
+            self.events.cancel(owner)
         if owner in self.inflight:
             self.inflight[owner][1].cancelled.set()
         was_waiting = task.waiting

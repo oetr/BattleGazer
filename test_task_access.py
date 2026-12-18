@@ -2,6 +2,8 @@ import os
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 import unittest
 import time
+from concurrent.futures import Future
+from dataclasses import replace
 from unittest.mock import Mock, patch
 
 from PySide6.QtWidgets import QApplication
@@ -74,6 +76,31 @@ class TaskContracts(unittest.TestCase):
         self.assertEqual(s.task.usage, {'simulated': 1})
         self.assertNotIn((s.task.id, 'keyboard_write'), self.p.grants)
         self.desktop.press_keys.assert_not_called()
+
+    def test_last_callback_delivers_without_buying_another_frame(self):
+        d = self.desktop
+        d.overlay.winId.return_value = 99
+        d.overlay.canvas_z = CANVAS_Z.copy()
+        d.overlay.temporary_canvas = d.overlay.annotation_canvas = None
+        d.application.screens.return_value = [Mock(geometry=lambda: QRect(*d.geometry), devicePixelRatio=lambda: 1)]
+        worker = self.enterContext(patch('live_tasks.LiveWorker')).return_value
+        callback = worker.submit.return_value = Future()
+        spec = dict(kind='live', sources=[], monitor=0, output=[0, 0, 80, 60], fps=1, simulate=True,
+                    delivery='immediate', code='def on_frame(ctx): pass')
+        owner = self.tasks.execute('task_start', dict(spec=spec))['id']
+        req = self.p.pending[owner]
+        self.p.decide(req, [replace(t, total=1) if t.kind == 'python' else t for t in req.terms])
+        engine = self.tasks.live
+        engine.advance()
+        engine.pending[0].result(timeout=2)
+        engine.collect()
+        callback.set_result(([], 'finished', [['tap', ['x']]]))
+        self.app.processEvents()
+        self.assertEqual(self.tasks.tasks[owner].usage, {'simulated': 1})
+        self.assertNotIn((owner, 'python'), self.p.grants)
+        self.assertEqual([e['event'] for e in self.tasks.events.take(time.monotonic())['events']],
+                         ['permission_decision', 'finished'])
+        worker.submit.assert_called_once()
 
     @unittest.skipUnless(os.path.exists('/usr/bin/bwrap'), 'needs Bubblewrap')
     def test_isolated_worker_observes_only_approved_keys_and_taps_after_start(self):

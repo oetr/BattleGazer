@@ -179,6 +179,7 @@ class LiveTests(unittest.TestCase):
         self.assertEqual(synced.metrics['frames'], 1)
         self.assertEqual(processed.metrics['frames'], 1)
         self.assertEqual(native.metrics['callbacks'], 1)
+        self.assertEqual(self.manager.permissions.grants[native.id, 'python'].count, 2)
 
     @unittest.skipUnless(Path('/usr/bin/bwrap').exists(), 'requires Bubblewrap')
     def test_processed_and_original_share_a_synchronized_capture_and_wake_agent(self):

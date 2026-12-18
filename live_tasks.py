@@ -81,8 +81,9 @@ class Scene:
 
 
 class Stream:
-    def __init__(self, task, screens):
+    def __init__(self, task, screens, callback_ready):
         self.task = task
+        self.callback_ready = callback_ready
         self.cancelled = False
         self.expires = math.inf
         self.size = _bounds(task.spec, screens)
@@ -99,7 +100,7 @@ class Stream:
         self.count = self.skipped = self.callbacks = 0
 
     def needs_frame(self):
-        if self.pending is None or self.pending.done():
+        if self.pending is None:
             return True
         # A pending callback can only be bypassed by a view of current source pixels.
         spec = self.task.spec
@@ -126,11 +127,12 @@ class Stream:
         spec = self.task.spec
         display = frames
         if self.worker:
-            if self.finish_callback() and self.sync_frames is not None:
+            if self.sync_frames is not None:
                 display = self.sync_frames
             if self.pending is None:
                 self.pending_at = self.observed_at
                 self.pending = self.worker.submit(frames, self.size, elapsed, captured_at, self.inputs)
+                self.pending.add_done_callback(lambda _: self.callback_ready.emit())
                 if spec.get('sync'):
                     self.sync_frames = frames
             if spec.get('sync') and display is frames:
@@ -208,6 +210,7 @@ class FrameBatch:
 
 class LiveEngine(QObject):
     ready = Signal()
+    callback_ready = Signal()
 
     def __init__(self, manager):
         super().__init__()
@@ -225,6 +228,7 @@ class LiveEngine(QObject):
         self.timer.setSingleShot(True)
         self.timer.timeout.connect(self.advance)
         self.ready.connect(self.collect, Qt.ConnectionType.QueuedConnection)
+        self.callback_ready.connect(self.callbacks, Qt.ConnectionType.QueuedConnection)
 
     def changed(self, old, new):
         if self.closed:
@@ -235,7 +239,7 @@ class LiveEngine(QObject):
             if previous.worker:
                 previous.worker.close()
         if new and not new.waiting and new.visible and new.status == 'running':
-            self.streams[new.id] = Stream(new, self.manager.screens)
+            self.streams[new.id] = Stream(new, self.manager.screens, self.callback_ready)
         if not self.streams:
             self.timer.stop()
             self.pool.submit(self._release)
@@ -336,10 +340,37 @@ class LiveEngine(QObject):
         return screens
 
     @Slot()
+    def callbacks(self):
+        # Render owns the stream until collect. Actions must not wait for, or cost, another frame.
+        bridge = self.desktop.control_bridge
+        if self.closed or self.pending is not None or bridge.stopped or bridge.cancelled.is_set():
+            return
+        for stream in list(self.streams.values()):
+            task = stream.task
+            if (stream.cancelled or not stream.pending or not stream.pending.done()
+                    or time.monotonic() >= stream.expires or not self.manager.permitted(task)):
+                continue
+            try:
+                stream.finish_callback()
+                if stream.intents:
+                    self.manager.deliver(stream)
+                    stream.intents = []
+                if stream.cancelled:
+                    continue
+                for kind in ('python', 'capture'):
+                    g = self.manager.permissions.get(task.id, kind)
+                    if g and g.count >= g.terms.total:
+                        self._deliver_events(stream)
+                        self.manager.permissions.finish(g)
+            except Exception as exc:
+                self._failed(stream, exc)
+
+    @Slot()
     def advance(self):
         bridge = self.desktop.control_bridge
         if self.closed or self.pending is not None or bridge.stopped or bridge.cancelled.is_set():
             return
+        self.callbacks()
         now = self.manager.clock()
         due = [(s, round(s.task.seconds(now)*1000)) for s in self.streams.values() if s.due <= now]
         if not due:
@@ -358,10 +389,18 @@ class LiveEngine(QObject):
                 skipped = int((now - stream.due) * rate)
                 stream.skipped += skipped
                 stream.due += (skipped + 1) / rate
-                kinds = (['capture'] if spec['sources'] else []) + (['python'] if stream.worker else [])
+                submit = stream.worker and stream.pending is None
+                kinds = ['capture'] if spec['sources'] else []
+                if submit:
+                    kinds.append('python')
+                elif stream.pending and spec['sources']:
+                    capture = self.manager.permissions.get(stream.task.id, 'capture')
+                    if not capture or capture.count >= capture.terms.total:
+                        stream.skipped += 1
+                        continue
                 if stream.needs_frame() and self.manager.reserve(stream.task, *kinds):
                     stream.observed_at = time.monotonic_ns()
-                    if stream.worker and (not stream.pending or stream.pending.done()):
+                    if submit:
                         stream.inputs = self.manager.observations(stream.task)
                     stream.expires = min((g.since + g.terms.seconds for (owner, _), g in self.manager.permissions.grants.items()
                                           if owner == stream.task.id and g.terms.seconds and g.enabled), default=math.inf)
@@ -400,11 +439,6 @@ class LiveEngine(QObject):
             if isinstance(result, Exception):
                 self._failed(stream, result)
                 continue
-            if stream.intents:
-                self.manager.deliver(stream)
-                stream.intents = []
-                if self.streams.get(task.id) is not stream:
-                    continue
             if result is None:
                 continue
             stream.count += 1
@@ -416,4 +450,5 @@ class LiveEngine(QObject):
             task.updated = self.manager.wall()
             self.manager.refresh(task)
             self._deliver_events(stream)
+        self.callbacks()
         self._schedule()
