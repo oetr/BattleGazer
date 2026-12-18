@@ -130,6 +130,17 @@ class CanvasTests(unittest.TestCase):
         render(640)
         self.assertEqual(buffers.call_count, 5)
 
+    def test_renderer_summary_covers_the_current_frame_in_either_tile_order(self):
+        gpu, _ = self.mock_gl()
+        large, small = QRect(-640, 0, 640, 512), QRect(0, 0, 320, 240)
+        for first, last in ((large, small), (small, large)):
+            compose_monitors({0: first, 1: last}, large.united(small), {'a': self.frame},
+                             [dict(source='a')], paint_annotation, gpu)
+            self.assertEqual(gpu.backend, 'OpenGL+raster')
+        for screen, expected in ((large, 'OpenGL'), (small, 'raster')):
+            compose_monitors({0: screen}, screen, {'a': self.frame}, [dict(source='a')], paint_annotation, gpu)
+            self.assertEqual(gpu.backend, expected)
+
     def test_gl_failure_falls_back_to_the_same_operations(self):
         gpu = GLCanvas(None)
         gpu.enabled = True

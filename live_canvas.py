@@ -184,6 +184,7 @@ def compose_monitors(monitors, desktop, frames, views, paint, gpu=None):
     # Shared desktop pixels belong to one surface, but receive commands from every covering screen.
     covered = QRegion()
     images = {}
+    backends = set()
     for i, screen in sorted(monitors.items()):
         region = QRegion(screen).subtracted(covered)
         if region.isEmpty():
@@ -191,4 +192,8 @@ def compose_monitors(monitors, desktop, frames, views, paint, gpu=None):
         covered = covered.united(screen)
         tile = _Tile(screen, region, desktop, monitors)
         images[i] = compose((screen.width(), screen.height()), frames, views, paint, gpu, tile=tile)
+        if gpu is not None:
+            backends.add(gpu.backend)
+    if backends:
+        gpu.backend = '+'.join(sorted(backends))
     return images
