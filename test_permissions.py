@@ -1,7 +1,13 @@
+import json
 import unittest
 
 from desktop_control import ToolProfile
 from permissions import AGENT, Permissions, Terms
+
+
+class Settings(dict):
+    value = dict.get
+    setValue = dict.__setitem__
 
 
 class Contracts(unittest.TestCase):
@@ -71,3 +77,75 @@ class Contracts(unittest.TestCase):
                 Terms.parse(spec)
         with self.assertRaises(ValueError):
             Permissions(ToolProfile.COMPANION).propose([self.tap])
+
+    def test_partial_coverage_invalidates_old_decision_and_preserves_manual_fallback(self):
+        overlay = Terms('overlay')
+        pending = self.p.propose([self.tap, overlay])
+        self.p.configure('custom', [overlay])
+        self.assertEqual(self.p.pending[AGENT].terms, (self.tap,))
+        self.assertIsNone(self.p.propose([overlay]))
+        with self.assertRaises(ValueError):
+            self.p.decide(pending, [self.tap])
+        self.p.decide(self.p.pending[AGENT], [self.tap])
+        self.assertFalse(self.p.get(AGENT, 'keyboard_write'))
+        self.p.revoke(AGENT, 'overlay')
+        self.p.apply_rules()
+        self.assertIsNone(self.p.get(AGENT, 'overlay'))
+        self.assertEqual(self.p.propose([overlay]).terms, (overlay,))
+
+    def test_shared_rate_and_finite_total_survive_task_revisions_and_reload(self):
+        settings = Settings()
+        self.p.load_rules(settings)
+        self.p.current = lambda r: True
+        rule = Terms.parse(dict(kind='mouse_write', operations=['click'], rate=1, total=2))
+        self.p.configure('custom', [rule])
+        self.p.charge(self.p.require(AGENT, 'mouse_write'))
+        click = Terms.parse(dict(kind='mouse_write', operations=['click'], window=12, pid=42, rate=0, total=0))
+        self.assertIsNone(self.p.propose([click], 'task', 1))
+        first = self.p.require('task', 'mouse_write')
+        self.assertEqual(first.terms.window, 12)
+        with self.assertRaisesRegex(PermissionError, 'rate limit'):
+            self.p.charge(first)
+        self.p.invalidate('task')
+        self.now += 1
+        self.assertIsNone(self.p.propose([click], 'task', 2))
+        with self.assertRaises(PermissionError):
+            self.p.charge(first)
+        self.p.charge(self.p.require('task', 'mouse_write'))
+        self.assertEqual(self.p.health(AGENT)['shared_remaining'], {'mouse_write': 0})
+        fresh = Permissions(ToolProfile.DESKTOP, 'control')
+        fresh.load_rules(settings)
+        self.assertEqual(fresh.rules, {'mouse_write': rule})
+        self.assertFalse(fresh.grants)
+        self.assertEqual(fresh.propose([click]).terms, (click,))
+        fresh.invalidate()
+        again = Permissions(ToolProfile.DESKTOP, 'control')
+        again.load_rules(settings)
+        self.assertEqual(again.mode, 'ask')
+        self.assertFalse(again.rules)
+
+    def test_full_reload_honors_profile_and_defers_devices(self):
+        settings = Settings()
+        self.p.load_rules(settings)
+        self.p.configure('full', [Terms.unrestricted(k) for k in self.p.available])
+        fresh = Permissions(ToolProfile.DESKTOP, 'control')
+        fresh.load_rules(settings)
+        self.assertEqual(fresh.mode, 'full')
+        self.assertTrue(fresh.require(AGENT, 'keyboard_write').terms.simultaneous)
+        self.assertFalse(fresh.get(AGENT, 'microphone'))
+        self.assertFalse(fresh.get(AGENT, 'gaze'))
+        restricted = Permissions(ToolProfile.COMPANION)
+        restricted.load_rules(settings)
+        self.assertFalse(restricted.grants)
+        with self.assertRaises(ValueError):
+            restricted.configure('custom', [Terms.unrestricted('keyboard_read')])
+        with self.assertRaises(ValueError):
+            Permissions(ToolProfile.DESKTOP).configure('custom', [Terms('python')])
+
+    def test_bad_persisted_rules_do_not_enable_access(self):
+        for raw in ('not JSON', json.dumps(dict(mode='full', rules=[], used={})),
+                    json.dumps(dict(mode='custom', rules=[dict(kind='capture', total=3)], used={}))):
+            with self.assertRaises(ValueError):
+                self.p.load_rules(Settings({self.p.settings_key: raw}))
+            self.assertFalse(self.p.rules)
+            self.assertFalse(self.p.grants)

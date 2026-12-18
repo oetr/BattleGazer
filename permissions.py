@@ -1,7 +1,8 @@
-"""Session-only, desktop-thread authority. Only the native UI decides requests."""
+"""Desktop-thread authority. Only the native UI can approve or save access."""
 
 from collections import Counter, deque
 from dataclasses import dataclass, field, replace
+import json
 import time
 import uuid
 
@@ -108,6 +109,32 @@ class Terms:
     def continuous(self):
         return self.kind in WRITES and (self.total != 1 or 'hold' in self.operations)
 
+    @classmethod
+    def unrestricted(cls, kind):
+        return cls(kind, keys=('*',) if kind.startswith('keyboard') else (),
+                   operations=tuple(sorted(OPERATIONS.get(kind, ()))),
+                   hold_ms=1000 if kind in WRITES else 0, simultaneous=kind in WRITES)
+
+    def rule_data(self):
+        # A saved choice is by capability, never by a recycled PID, task ID or script digest.
+        data = dict(kind=self.kind)
+        if self.keys:
+            data['keys'] = list(self.keys)
+        if self.operations:
+            data['operations'] = list(self.operations)
+        if self.kind in METERED:
+            data.update(rate=self.rate, total=self.total)
+        if self.hold_ms:
+            data['hold_ms'] = self.hold_ms
+        if self.simultaneous:
+            data['simultaneous'] = True
+        return data
+
+    def covers(self, t):
+        return (self.kind == t.kind and (not t.simultaneous or self.simultaneous)
+                and t.hold_ms <= self.hold_ms and set(t.operations) <= set(self.operations)
+                and (self.keys == ('*',) or set(t.keys) <= set(self.keys)))
+
     def permits(self, selected):
         if not isinstance(selected, Terms) or self.kind != selected.kind:
             return False
@@ -152,7 +179,7 @@ class Terms:
             parts.append(self.detail)
         return parts
 
-    def describe(self):
+    def describe(self, *, saved=False):
         parts = [NAMES[self.kind], *self.scope()]
         if self.hold_ms:
             parts.append(f'holds up to {self.hold_ms} ms')
@@ -162,7 +189,7 @@ class Terms:
             parts.append('once' if self.total == 1 else f'{rate}, {total}')
         if self.kind in WRITES:
             parts.append('alongside you' if self.simultaneous else 'yields to you + 1s')
-        parts.append(f'{self.seconds}s or exit' if self.seconds else 'until exit')
+        parts.append('until revoked' if saved else f'{self.seconds}s or exit' if self.seconds else 'until exit')
         return ' · '.join(parts)
 
 
@@ -175,26 +202,36 @@ class Request:
     terms: tuple[Terms, ...]
 
 
-@dataclass
-class Grant:
-    id: str
-    request: Request
-    terms: Terms
-    since: float
-    enabled: bool
+@dataclass(kw_only=True)
+class Usage:
     count: int = 0
     recent: deque = field(default_factory=deque)
-    blocked: Counter = field(default_factory=Counter)
 
     def rate(self, now):
         while self.recent and self.recent[0] <= now - 1:
             self.recent.popleft()
         return len(self.recent)
 
+    def add(self, now, amount):
+        self.rate(now)
+        self.count += amount
+        self.recent.extend([now] * amount)
+
+
+@dataclass
+class Grant(Usage):
+    id: str
+    request: Request
+    terms: Terms
+    since: float
+    enabled: bool
+    automatic: bool = False
+    blocked: Counter = field(default_factory=Counter)
+
     def info(self, now):
         t = self.terms
         return dict(id=self.id, owner=self.request.owner, kind=t.kind, terms=t.describe(),
-                    enabled=self.enabled, total=self.count, last_second=self.rate(now),
+                    enabled=self.enabled, automatic=self.automatic, total=self.count, last_second=self.rate(now),
                     remaining_s=max(0, round(self.since+t.seconds-now, 1)) if t.seconds else None,
                     blocked=dict(self.blocked))
 
@@ -209,12 +246,128 @@ class Permissions:
         self.pending = {}
         self.grants = {}
         self.paused = False
+        self.settings = None
+        self.mode = 'ask'
+        self.rules = {}
+        self.budgets = {}
+        self.refresh_tasks = lambda: None
+        self.excluded = set()
         self.history = deque(maxlen=512)
         self.version = 0
         self.changed = lambda owner, kind, event: None
         self.current = lambda request: request.owner == AGENT
         self.prepare = lambda terms: None
         self.cutoff = {}
+
+    @property
+    def available(self):
+        if self.profile is ToolProfile.CHAT:
+            return {'microphone'}
+        if self.profile is ToolProfile.COMPANION:
+            return {'microphone', 'task', 'overlay'}
+        return set(NAMES) - (set() if self.python_mode else {'python'})
+
+    @property
+    def settings_key(self):
+        return f'permissions/v1/{self.profile.value}/{self.python_mode or "off"}'
+
+    def save_rules(self):
+        if self.settings is not None:
+            data = dict(mode=self.mode, rules=[t.rule_data() for t in self.rules.values()],
+                        used={k: self.budgets[k].count for k, t in self.rules.items() if t.total})
+            self.settings.setValue(self.settings_key, json.dumps(data))
+
+    def load_rules(self, settings):
+        self.settings = settings
+        raw = settings.value(self.settings_key)
+        if not raw:
+            return
+        try:
+            data = json.loads(raw)
+            rules = [Terms.parse(t) for t in data['rules']]
+            used = {k: number(v, 'used', 0) for k, v in data['used'].items()}
+            if used.keys() != {t.kind for t in rules if t.total} or any(
+                    t.total and used[t.kind] > t.total for t in rules):
+                raise ValueError('Invalid quota usage')
+            self.configure(data['mode'], rules, used=used)
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise ValueError(f'Cannot load saved permissions: {exc}') from exc
+
+    def configure(self, mode, terms, *, used=None):
+        """Apply native choices to the main agent, outstanding requests and current tasks."""
+        rules = {t.kind: t for t in terms}
+        if (mode not in ('ask', 'custom', 'full') or mode == 'ask' and rules
+                or not rules.keys() <= self.available or len(rules) != len(terms)
+                or any(Terms.parse(t.rule_data()) != t for t in terms)):
+            raise ValueError('Invalid saved permissions')
+        if mode == 'full' and rules != {k: Terms.unrestricted(k) for k in self.available}:
+            raise ValueError('Full access requires all available capabilities')
+        changed = {k for k in rules.keys() | self.rules.keys() if rules.get(k) != self.rules.get(k)}
+        for owner, kind in list(self.grants):
+            if kind in changed:
+                self.revoke(owner, kind, 'Policy changed')
+        self.excluded = {key for key in self.excluded if key[1] not in changed}
+        self.budgets = {k: Usage(count=(used or {}).get(k, 0)) if k in changed else self.budgets[k]
+                        for k in rules}
+        self.mode, self.rules = mode, rules
+        self.version += 1
+        self.save_rules()
+        self.apply_rules()
+
+    def apply_rules(self):
+        if self.paused or not self.rules:
+            return
+        # Devices that record people stay off until requested, even after a restart.
+        self.cover([t for k, t in self.rules.items() if k not in ('microphone', 'gaze', 'task')])
+        for owner, req in list(self.pending.items()):
+            remaining = self.cover(req.terms, owner, req.revision, req.label)
+            if remaining != req.terms:
+                if remaining:
+                    self.pending[owner] = replace(req, terms=remaining)
+                else:
+                    del self.pending[owner]
+                self.version += 1
+        self.refresh_tasks()
+
+    def cover(self, terms, owner=AGENT, revision=0, label='Main agent'):
+        """Issue new revision-bound grants only for the parts covered by native rules."""
+        req = Request(uuid.uuid4().hex, owner, revision, label, tuple(terms))
+        if self.paused or not self.rules or not self.current(req):
+            return req.terms
+        missing = []
+        granted = False
+        for t in req.terms:
+            key = owner, t.kind
+            rule = self.rules.get(t.kind)
+            existing = self.grants.get(key)
+            if (not rule or not rule.covers(t) or key in self.excluded
+                    or owner == AGENT and t.kind == 'task'
+                    or owner != AGENT and t.kind in WRITES and self.python_mode != 'control'
+                    or rule.total and self.budgets[t.kind].count >= rule.total):
+                missing.append(t)
+                continue
+            if existing:
+                if not existing.enabled or not existing.terms.covers(t) or not existing.automatic:
+                    missing.append(t)
+                continue
+            if owner == AGENT:
+                selected = rule
+            else:
+                selected = replace(t, rate=self._cap(t.rate, rule.rate), total=self._cap(t.total, rule.total))
+            try:
+                self.prepare(selected)
+            except (ValueError, RuntimeError, OSError):
+                missing.append(t)
+                continue
+            self._grant(req, selected, automatic=True)
+            granted = True
+        if granted:
+            self.changed(owner, None, 'Automatic')
+        return tuple(missing)
+
+    @staticmethod
+    def _cap(value, ceiling):
+        return min(value, ceiling) if value and ceiling else value or ceiling
 
     def _record(self, request, event, grant=None):
         self.version += 1
@@ -233,13 +386,16 @@ class Permissions:
         if not terms or len(terms) > len(NAMES) or len({t.kind for t in terms}) != len(terms):
             raise ValueError('Request each permission once')
         for t in terms:
-            if self.profile is not ToolProfile.DESKTOP and t.kind not in (
-                    {'microphone', 'task', 'overlay'} if self.profile is ToolProfile.COMPANION else {'microphone'}):
+            if t.kind not in self.available:
                 raise ValueError('Permission unavailable in this profile')
-            if t.kind == 'python' and not self.python_mode or owner == AGENT and t.kind == 'task':
+            if owner == AGENT and t.kind == 'task':
                 raise ValueError('Permission unavailable; tasks require a defined recipient')
             if owner != AGENT and t.kind in WRITES and self.python_mode != 'control' and not native_watcher:
                 raise ValueError('Task control requires the control sandbox')
+        if not native_watcher:
+            terms = self.cover(terms, owner, revision, label)
+            if not terms:
+                return None
         previous = self.pending.get(owner)
         if previous:
             if previous.revision == revision and previous.terms == terms:
@@ -276,12 +432,12 @@ class Permissions:
             self._grant(request, t)
         self.changed(request.owner, None, status)
 
-    def _grant(self, request, terms):
+    def _grant(self, request, terms, *, automatic=False):
         key = request.owner, terms.kind
         self.revoke(*key, 'Replaced')
-        grant = Grant(uuid.uuid4().hex, request, terms, self.clock(), not terms.continuous)
+        grant = Grant(uuid.uuid4().hex, request, terms, self.clock(), automatic or not terms.continuous, automatic)
         self.grants[key] = grant
-        self._record(request, 'Allowed' if grant.enabled else 'Ready', grant)
+        self._record(request, 'Automatic' if automatic else 'Allowed' if grant.enabled else 'Ready', grant)
 
     def enable_microphone(self):
         """The native Unmute button consents to audio, never to the rest of a request."""
@@ -305,17 +461,30 @@ class Permissions:
             self.changed(AGENT, 'microphone', 'Allowed')
 
     def invalidate(self, owner=None):
+        if owner is None:
+            self.mode = 'ask'
+            self.rules.clear()
+            self.budgets.clear()
+            self.excluded.clear()
+            self.version += 1
+            self.save_rules()
         for key, req in list(self.pending.items()):
             if owner is None or key == owner:
                 del self.pending[key]
                 self._record(req, 'Invalidated')
         for key in list(self.grants):
             if owner is None or key[0] == owner:
-                self.revoke(*key)
+                self.revoke(*key, 'Invalidated')
+
+    def revoke_group(self, owner):
+        self.excluded.update((owner, k) for k in self.rules)
+        self.invalidate(owner)
 
     def revoke(self, owner, kind, reason='Revoked'):
         grant = self.grants.pop((owner, kind), None)
         if grant:
+            if reason == 'Revoked' and kind in self.rules:
+                self.excluded.add((owner, kind))
             self._record(grant.request, reason, grant)
             self.changed(owner, kind, reason)
 
@@ -345,6 +514,10 @@ class Permissions:
             t = replace(t, simultaneous=False)
         if enabled:
             self.prepare(t)
+        if grant.automatic and (enabled is False or t != grant.terms):
+            self.excluded.add((owner, t.kind))
+        elif grant.automatic and enabled and t == self.rules[t.kind]:
+            self.excluded.discard((owner, t.kind))
         grant.terms = t
         if enabled is not None:
             grant.enabled = enabled
@@ -372,14 +545,23 @@ class Permissions:
             raise PermissionError(f'{kind} permission required or paused for {owner}')
         return grant
 
+    def capacity(self, g, field, now):
+        """Remaining uses under both the recipient and shared limits, or None if unlimited."""
+        limits = [(g.terms, g)]
+        if g.automatic:
+            kind = g.terms.kind
+            limits.append((self.rules[kind], self.budgets[kind]))
+        return min((getattr(t, field) - (u.rate(now) if field == 'rate' else u.count)
+                    for t, u in limits if getattr(t, field)), default=None)
+
     def check(self, g, amount=1):
-        t, now = g.terms, self.clock()
-        if self.require(g.request.owner, t.kind) is not g:
+        if self.require(g.request.owner, g.terms.kind) is not g:
             raise PermissionError('Stale grant')
-        if t.total and g.count + amount > t.total:
-            g.deny('total limit')
-        if t.rate and g.rate(now) + amount > t.rate:
-            g.deny('rate limit')
+        now = self.clock()
+        for field in ('total', 'rate'):
+            available = self.capacity(g, field, now)
+            if available is not None and amount > available:
+                g.deny(field + ' limit')
 
     def charge(self, g, amount=1):
         self.check(g, amount)
@@ -387,20 +569,24 @@ class Permissions:
 
     def sent(self, g, amount=1):
         now = self.clock()
-        g.rate(now)  # Keep the telemetry window bounded even without a rate limit or open panel.
-        g.count += amount
-        g.recent.extend([now] * amount)
+        g.add(now, amount)
+        if g.automatic and self.grants.get((g.request.owner, g.terms.kind)) is g:
+            self.budgets[g.terms.kind].add(now, amount)
+            if self.rules[g.terms.kind].total:
+                self.save_rules()
 
     def finish(self, g):
-        if g and g.terms.total and g.count >= g.terms.total:
+        if g and g.terms.total:
             key = g.request.owner, g.terms.kind
-            if self.grants.get(key) is g:
+            if self.grants.get(key) is g and self.capacity(g, 'total', self.clock()) == 0:
                 self.revoke(*key, 'Consumed')
 
     def health(self, owner):
         self.expire()
         now = self.clock()
         req = self.pending.get(owner)
-        return dict(owner=owner, grants=[g.info(now) for (who, _), g in self.grants.items() if who == owner],
+        return dict(owner=owner, mode=self.mode, saved=[t.describe(saved=True) for t in self.rules.values()],
+                    shared_remaining={k: t.total - self.budgets[k].count for k, t in self.rules.items() if t.total},
+                    grants=[g.info(now) for (who, _), g in self.grants.items() if who == owner],
                     pending=[t.describe() for t in req.terms] if req else [],
                     last_decision=next((e for e in reversed(self.history) if e['owner'] == owner), None))
