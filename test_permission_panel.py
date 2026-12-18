@@ -57,6 +57,43 @@ class NativeConsent(unittest.TestCase):
         self.button('History').click()
         self.assertEqual(self.p.history[-1]['event'], 'Revoked')
 
+    def test_overview_starts_and_pauses_with_live_quota_and_expiry(self):
+        now = 0
+        self.p.clock = lambda: now
+        mouse = Terms.parse(dict(kind='mouse_write', operations=['move', 'click'], total=50, seconds=90))
+        self.p.decide(self.p.propose([mouse]), [mouse])
+        self.panel.toggle.click()
+        self.assertIsNone(self.p.get(AGENT, 'mouse_write'))
+        self.button('Start mouse control').click()
+        grant = self.p.require(AGENT, 'mouse_write')
+        stats, = self.panel.stats
+        self.p.charge(grant)
+        now = 7
+        self.panel.refresh()
+        self.assertIn('49 remaining', stats[0].text())
+        self.assertIn('83s left', stats[0].text())
+        self.button('Pause').click()
+        self.assertFalse(grant.enabled)
+        self.panel.toggle.click()
+        self.panel.refresh(force=True)
+        self.assertFalse(self.panel.isVisible())
+        self.panel.toggle.click()
+        self.assertFalse(grant.enabled)
+        self.panel.bridge.stopped = True
+        self.button('Start mouse control').click()
+        self.assertFalse(grant.enabled)
+        self.assertFalse(self.button('Start mouse control').isEnabled())
+
+    def test_overview_press_cannot_start_a_replacement_grant(self):
+        self.p.decide(self.p.propose([self.tap]), [self.tap])
+        self.panel.toggle.click()
+        start = self.button('Start keyboard control')
+        QTest.mousePress(start, Qt.MouseButton.LeftButton)
+        self.p.decide(self.p.propose([self.tap]), [self.tap])
+        QTest.mouseRelease(start, Qt.MouseButton.LeftButton)
+        replacement, = self.p.grants.values()
+        self.assertFalse(replacement.enabled)
+
     def test_select_keys_and_actions_without_widening_the_offer(self):
         self.p.propose([Terms.parse(dict(kind='keyboard_write', operations=['hold', 'tap'],
                                          keys=['x', 'y'], hold_ms=500, total=10))])

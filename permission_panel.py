@@ -4,7 +4,7 @@ from dataclasses import replace
 from itertools import groupby
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtWidgets import (QCheckBox, QHBoxLayout, QLabel, QLineEdit, QPushButton,
+from PySide6.QtWidgets import (QCheckBox, QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton,
                                QSpinBox, QVBoxLayout, QWidget)
 
 from conversation_panel import ConversationPanel
@@ -13,13 +13,18 @@ from permissions import AGENT, NAMES, WRITES, keyboard_keys
 
 STYLE = '''
 QWidget { background:#151b24; color:#e7edf5; }
+QFrame[role="card"] { background:#1c2531; border:1px solid #344250; border-radius:9px; }
+QLabel, QCheckBox { background:transparent; }
 QScrollArea { border:0; }
 QPushButton, QSpinBox, QLineEdit { background:#263240; border:1px solid #394859; padding:5px 9px; border-radius:6px; }
-QPushButton:hover { border-color:#8adbc9; }
-QPushButton:disabled { color:#718093; }
 QPushButton[role="approve"], QPushButton:checked { background:#226859; color:white; }
+QPushButton[role="pause"] { background:#4a3925; color:#ffd089; }
 QPushButton[role="danger"] { background:#48242e; color:#ffb1b8; }
+QPushButton:hover, QPushButton:focus, QLineEdit:focus, QSpinBox:focus { border-color:#8adbc9; }
+QPushButton:disabled { background:#272e38; color:#8995a2; }
 QLabel[role="title"] { color:#91e2d2; font-weight:600; }
+QLabel[role="heading"] { font-weight:600; }
+QLabel[role="active"] { color:#85e6af; font-weight:600; }
 QLabel[role="warning"] { color:#ffc579; font-weight:600; }
 QLabel[role="muted"] { color:#aab8ca; }
 '''
@@ -37,6 +42,16 @@ def line(layout):
     return row
 
 
+def card(layout):
+    frame = QFrame()
+    frame.setProperty('role', 'card')
+    layout.addWidget(frame)
+    box = QVBoxLayout(frame)
+    box.setContentsMargins(12, 10, 12, 10)
+    box.setSpacing(8)
+    return box
+
+
 def label(layout, text, role=''):
     widget = QLabel()
     widget.setTextFormat(Qt.TextFormat.PlainText)
@@ -47,12 +62,19 @@ def label(layout, text, role=''):
     return widget
 
 
-def usage(info):
+def usage(info, quota=None):
     blocked = ', '.join(f'{reason}: {n}' for reason, n in info['blocked'].items())
     remaining = info['remaining_s']
-    return (f"{info['total']} used · {info['last_second']} last second · "
-            f"{sum(info['blocked'].values())} blocked" + (f' ({blocked})' if blocked else '') +
-            (f' · {remaining}s left' if remaining is not None else ''))
+    parts = [f"{info['total']} used"]
+    if quota:
+        parts.append(f"{max(0, quota - info['total'])} remaining")
+    if remaining is not None:
+        parts.append(f'{remaining:g}s left')
+    elif quota is not None:
+        parts.append('Until exit')
+    parts.append(f"{info['last_second']} last second")
+    parts.append(f"{sum(info['blocked'].values())} blocked" + (f' ({blocked})' if blocked else ''))
+    return ' · '.join(parts)
 
 
 def limits(layout, terms, *, managing=False):
@@ -72,10 +94,11 @@ def limits(layout, terms, *, managing=False):
             row.addWidget(check)
         row.addStretch()
     fields = {}
-    row = line(layout)
     for field, title in [('rate', '/s'), ('total', ' total'), ('seconds', ' s'), ('hold_ms', ' ms hold')]:
         value = getattr(terms, field)
         if value or field == 'seconds':
+            if len(fields) % 2 == 0:
+                row = line(layout)
             edit = QSpinBox()
             edit.setAccessibleName(field)
             edit.setRange(int(bool(value)), value or 86400)
@@ -85,8 +108,7 @@ def limits(layout, terms, *, managing=False):
                 edit.setSpecialValueText('Until exit')
             fields[field] = edit
             row.addWidget(edit)
-    row.addStretch()
-    priority = QCheckBox('Give me priority while active and for 1 second after')
+    priority = QCheckBox('My input takes priority during use and for 1s after')
     if terms.kind in WRITES:
         priority.setChecked(not managing or not terms.simultaneous)
         priority.setEnabled(terms.simultaneous)
@@ -122,7 +144,7 @@ class PermissionPanel(ConversationPanel):
             self.navigation.addWidget(tab)
             self.tabs[page] = tab
         self.page = None
-        self.group = 'Permission'
+        self.group = 'Recipient'
         self.deferred = set()
         self.detail = None
         self.version = None
@@ -154,10 +176,9 @@ class PermissionPanel(ConversationPanel):
         button.setAutoDefault(False)
         row.addWidget(button)
         version = self.store.version
-        body = self.scroll.widget()
 
         def click():
-            if self.overlay.active is not self or body is not self.scroll.widget() or version != self.store.version:
+            if self.overlay.active is not self or not self.scroll.isAncestorOf(button) or version != self.store.version:
                 self.refresh()
                 return
             try:
@@ -174,12 +195,14 @@ class PermissionPanel(ConversationPanel):
         version = (p.version, self.bridge.stopped)
         if not force and version == self.version:
             for widget, grant in self.stats:
-                widget.setText(usage(grant.info(p.clock())))
+                widget.setText(usage(grant.info(p.clock()), grant.terms.total))
             return
         self.version = version
         self.stats = []
         count = len(p.pending)
         self.toggle.setText('Permissions' + (f'  ● {count}' if count else ''))
+        bar = self.scroll.verticalScrollBar()
+        position = bar.value() if self.page and not force else 0
         old = self.scroll.takeWidget()
         if old:
             old.setEnabled(False)
@@ -187,7 +210,6 @@ class PermissionPanel(ConversationPanel):
             old.deleteLater()
         body = QWidget()
         layout = QVBoxLayout(body)
-        self.scroll.setWidget(body)
         layout.setContentsMargins(16, 10, 16, 10)
         self.error = label(layout, '', 'warning')
         self.error.hide()
@@ -232,8 +254,10 @@ class PermissionPanel(ConversationPanel):
         layout.addStretch()
         for page, tab in self.tabs.items():
             tab.setChecked(page == self.page)
+        self.scroll.setWidget(body)
         self.scroll.updateGeometry()
         self.overlay.present(self)
+        bar.setValue(position)
 
     def defer(self, obj):
         self.deferred.add(obj.id)
@@ -285,27 +309,42 @@ class PermissionPanel(ConversationPanel):
         self.button(row, 'Reject', lambda: decide([]), 'danger')
 
     def start(self, row, g):
-        text = 'Start ' + (g.terms.kind.split('_')[0] + ' control' if g.terms.kind in WRITES else NAMES[g.terms.kind])
+        text = 'Start ' + g.terms.kind.split('_')[0] + ' control' if g.terms.kind in WRITES else 'Start'
         def start():
             if not self.bridge.stopped:
                 self.store.manage(g, enabled=True)
         self.button(row, text, start, 'approve').setEnabled(not self.bridge.stopped)
 
+    def grant_card(self, layout, g, *, managing=False):
+        box = card(layout)
+        heading = line(box)
+        name = NAMES[g.terms.kind]
+        title = recipient(g.request) if managing or self.group == 'Permission' else name
+        label(heading, title, 'heading')
+        heading.addStretch()
+        state = label(heading, '●  Active' if g.enabled else 'Ⅱ  Paused', 'active' if g.enabled else 'warning')
+        state.setWordWrap(False)
+        description = g.terms.describe()
+        label(box, description if managing else description.removeprefix(name + ' · '))
+        stats = label(box, usage(g.info(self.store.clock()), g.terms.total), 'muted')
+        self.stats.append((stats, g))
+        if managing:
+            get = limits(box, g.terms, managing=True)
+            self.button(box, 'Tighten limits', lambda: self.store.manage(g, terms=get()), 'approve')
+        row = line(box)
+        if g.enabled:
+            self.button(row, 'Pause', lambda: self.store.manage(g, enabled=False), 'pause')
+        else:
+            self.start(row, g)
+        row.addStretch()
+        if not managing:
+            self.button(row, 'Manage', lambda: self.show_page('Overview', g))
+        self.button(row, 'Revoke', lambda: self.store.revoke(g.request.owner, g.terms.kind), 'danger')
+
     def overview(self, layout):
         p = self.store
         if self.detail and p.grants.get((self.detail.request.owner, self.detail.terms.kind)) is self.detail:
-            g = self.detail
-            label(layout, recipient(g.request), 'title')
-            label(layout, g.terms.describe())
-            self.stats.append((label(layout, usage(g.info(p.clock()))), g))
-            get = limits(layout, g.terms, managing=True)
-            row = line(layout)
-            self.button(row, 'Tighten limits', lambda: p.manage(g, terms=get()), 'approve')
-            if g.enabled:
-                self.button(row, 'Pause', lambda: p.manage(g, enabled=False))
-            else:
-                self.start(row, g)
-            self.button(row, 'Revoke', lambda: p.revoke(g.request.owner, g.terms.kind), 'danger')
+            self.grant_card(layout, self.detail, managing=True)
             return
         row = line(layout)
         label(row, f'{len(p.grants)} grants  ·  Group by', 'muted')
@@ -327,8 +366,4 @@ class PermissionPanel(ConversationPanel):
             if by_owner:
                 self.button(row, 'Revoke recipient', lambda who=first.request.owner: p.invalidate(who), 'danger')
             for g in entries:
-                row = line(layout)
-                label(row, ('' if by_owner else recipient(g.request) + ' · ') +
-                      ('' if g.enabled else 'Paused · ') + g.terms.describe())
-                self.button(row, 'Manage', lambda g=g: self.show_page('Overview', g))
-                self.button(row, 'Revoke', lambda g=g: p.revoke(g.request.owner, g.terms.kind), 'danger')
+                self.grant_card(layout, g)
