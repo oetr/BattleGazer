@@ -33,7 +33,7 @@ from pathlib import Path
 import tempfile
 from typing import Sequence
 
-from desktop_control import (CANVAS_Z, CAPTURE_TOOLS, JOB_TOOLS, LAYER_PRESETS, PERMISSION_TOOLS, TASK_TOOLS,
+from desktop_control import (CANVAS_Z, CAPTURE_TOOLS, JOB_TOOLS, LAYER_PRESETS, PERMISSION_TOOLS, SCREEN_TOOLS, TASK_TOOLS,
                              DesktopJob, ToolProfile, capture_options, key_identity, monitor_layout,
                              overlay_element_with_defaults, validate_z_index)
 from mouse_buttons import MouseHolds, button_number, check_released
@@ -649,6 +649,10 @@ class DesktopControlBridge(QObject):
             response = self.controller.dispatch(request, sandbox=True)
             if response.get("ok"):
                 if request["command"] in CAPTURE_TOOLS:
+                    if job.label in SCREEN_TOOLS:
+                        # Native analysis consumes pixels, not a position observation.
+                        response.pop('pointer', None)
+                        response.pop('gaze', None)
                     response = job.register_frame(response)
                     if reaction and not job.cancelled.is_set():
                         self.controller.desktop.key_hold.check_focus()

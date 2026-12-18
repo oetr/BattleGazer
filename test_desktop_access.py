@@ -192,12 +192,19 @@ class Access(unittest.TestCase):
         self.assertEqual(self.p.get(AGENT, 'keyboard_read').count, 1)
 
     def test_position_usage_counts_deliveries_not_probes_or_cached_snapshots(self):
+        self.p.clock = Mock(return_value=10.)
         authorize(self.b)
         self.b.access.filter(dict(mouse='cached'))
         self.assertIsNone(self.call('state', turn_start=1)['mouse'])
         for _ in range(3):
             self.assertEqual(self.call('state')['mouse'], 'secret')
-        self.assertEqual(self.p.get(AGENT, 'mouse_read').count, 3)
+        def usage():
+            state = self.call('permission_status')
+            grant = next(g for g in state['grants'] if g['kind'] == 'mouse_read')
+            return grant['total'], grant['last_second']
+        self.assertEqual(usage(), (3, 3))
+        self.p.clock.return_value += 1
+        self.assertEqual(usage(), (3, 0))
 
     def test_batch_from_before_regrant_cannot_use_replacement(self):
         import time

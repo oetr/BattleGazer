@@ -385,13 +385,16 @@ class PythonDesktopTests(unittest.TestCase):
                                  (2, 1) if reason == "duration" else (1, 0))
 
     def test_native_inspection_uses_raw_socket_capture_without_python(self):
+        from PySide6.QtCore import QPoint
         from desktop_control import dispatch_action
 
         self.bridge.python_mode = None
         desktop = self.frame_desktop()
         args = dict(monitor=0, region=[2, 4, 3, 5], color="red")
-        result = self.socket_turn(lambda agent: dispatch_action("inspect_region", args, agent.send, {}))
+        with patch('gaze_overlay.QCursor.pos', return_value=QPoint(-635, 210)):
+            result = self.socket_turn(lambda agent: dispatch_action("inspect_region", args, agent.send, {}))
         self.assertTrue(result["ok"], result)
+        self.assertEqual(self.bridge.permissions.require('agent', 'mouse_read').count, 0)
         self.assertEqual(result["largest"], [dict(bounds=[2, 4, 3, 5], center=[3, 6], pixels=15)])
         self.assertEqual(result["screenshot_pixels"], 15)
         desktop._capture_region.assert_called_once_with(-638, 204, 3, 5)

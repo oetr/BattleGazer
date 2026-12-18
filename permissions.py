@@ -340,9 +340,10 @@ class Permissions:
         self.sent(g, amount)
 
     def sent(self, g, amount=1):
+        now = self.clock()
+        g.rate(now)  # Keep the telemetry window bounded even without a rate limit or open panel.
         g.count += amount
-        if g.terms.rate:
-            g.recent.extend([self.clock()] * amount)
+        g.recent.extend([now] * amount)
 
     def finish(self, g):
         if g and g.terms.total and g.count >= g.terms.total:
