@@ -804,7 +804,7 @@ class DesktopControlBridge(QObject):
                   or envelope["expired"].is_set()
                   or job is not None and self.job_expired(job)
                   or (job is not None or command in INPUT_COMMANDS or command in JOB_TOOLS
-                      or command in TASK_TOOLS or command == "take_task_events")
+                      or command in TASK_TOOLS or command in ("take_task_events", "read_input"))
                   and envelope["cancelled"].is_set()):
                 response = {"ok": False, "cancelled": True}
             elif command == "stop_all_tools":

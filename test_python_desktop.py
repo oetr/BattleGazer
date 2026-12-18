@@ -894,6 +894,23 @@ bg.call('mouse_down', button='left')
             self.assertFalse(self.script("print(1)")["response"]["ok"])
 
     @unittest.skipUnless(Path('/usr/bin/bwrap').exists(), 'needs Bubblewrap')
+    def test_pause_cancels_last_python_invocation_before_queued_input(self):
+        self.bridge.python_mode = 'control'
+        store = self.bridge.permissions
+        grant = store.require('agent', 'python')
+        store.manage(grant, total=1)
+        posted = Event()
+        self.bridge.request.connect(lambda _: posted.set(), Qt.ConnectionType.DirectConnection)
+        run = self.script("bg.call('press_keys', keys=['x'])")
+        self.assertTrue(posted.wait(3))
+        store.manage(grant, enabled=False)
+        self.assertTrue(self.result(run)['cancelled'])
+        self.app.processEvents()
+        self.desktop.press_keys.assert_not_called()
+        self.assertNotIn(('agent', 'python'), store.grants)
+        self.assertTrue(store.get('agent', 'keyboard_write'))
+
+    @unittest.skipUnless(Path('/usr/bin/bwrap').exists(), 'needs Bubblewrap')
     def test_revoking_python_stops_held_keys_and_pending_scroll(self):
         from gaze_overlay import TimedDeltas
         self.bridge.python_mode = 'control'

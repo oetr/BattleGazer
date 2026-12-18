@@ -305,10 +305,11 @@ class Permissions:
         if enabled is not None:
             grant.enabled = enabled
         event = 'Restricted' if enabled is None else 'Started' if enabled else 'Paused'
-        self._record(grant.request, event, grant)
         if t.total and grant.count >= t.total:
-            self.revoke(owner, t.kind, 'Consumed')
+            # The last invocation may still be running. Only normal completion is Consumed.
+            self.revoke(owner, t.kind, event)
         else:
+            self._record(grant.request, event, grant)
             self.changed(owner, t.kind, event)
 
     def get(self, owner, kind):

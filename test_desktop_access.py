@@ -135,6 +135,19 @@ class Access(unittest.TestCase):
         self.assertEqual(self.call('read_input', arguments=args)['events'], [('x', True)])
         self.assertEqual(self.p.get(AGENT, 'keyboard_read').count, 1)
 
+    def test_stop_then_resume_does_not_revive_queued_input_read(self):
+        authorize(self.b, [dict(kind='keyboard_read', keys=['x'])])
+        args = dict(device='keyboard')
+        queued = dict(done=Event(), expired=Event(), cancelled=self.b.cancelled, generation=self.b.generation,
+                      request=dict(command='read_input', arguments=args))
+        self.assertTrue(self.call('stop_all_tools')['ok'])
+        self.assertTrue(self.call('resume_tools')['ok'])
+        self.b.access.monitor.record('keyboard', 'x', True)
+        self.b.execute(queued)
+        self.assertEqual(queued['response'], dict(ok=False, cancelled=True))
+        self.assertEqual(self.call('read_input', arguments=args)['events'], [('x', True)])
+        self.assertEqual(self.p.get(AGENT, 'keyboard_read').count, 1)
+
     def test_position_usage_counts_deliveries_not_probes_or_cached_snapshots(self):
         authorize(self.b)
         self.b.access.filter(dict(mouse='cached'))
