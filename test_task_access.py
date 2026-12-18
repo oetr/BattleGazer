@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 
 from PySide6.QtWidgets import QApplication
 from PySide6.QtCore import QRect
-from desktop_control import CANVAS_Z
+from desktop_control import CANVAS_Z, monitor_layout
 from gaze_overlay import DesktopController, DesktopControlBridge, paint_annotation
 from task_layers import LayerTasks
 from permissions import Permissions
@@ -36,6 +36,8 @@ class TaskContracts(unittest.TestCase):
         self.app = QApplication.instance() or QApplication([])
         self.desktop = d = Mock(geometry=(0, 0, 640, 480), screen_geometries=[(0, 0, 640, 480)])
         d.overlay.task_layers = {}
+        d.application.screens.return_value = [Mock(geometry=lambda: QRect(*d.geometry), devicePixelRatio=lambda: 1)]
+        d.monitor_layout = monitor_layout(d.application.screens())
         d.overlay.canvas_z = CANVAS_Z.copy()
         d.control_bridge = DesktopControlBridge(DesktopController(d), python_mode='control')
         self.tasks = LayerTasks(d, paint_annotation)
@@ -103,7 +105,6 @@ class TaskContracts(unittest.TestCase):
         d = self.desktop
         d.overlay.winId.return_value = 99
         d.overlay.temporary_canvas = d.overlay.annotation_canvas = None
-        d.application.screens.return_value = [Mock(geometry=lambda: QRect(*d.geometry), devicePixelRatio=lambda: 1)]
         worker = self.enterContext(patch('live_tasks.LiveWorker')).return_value
         callback = worker.submit.return_value = Future()
         spec = dict(kind='live', sources=[], monitor=0, output=[0, 0, 80, 60], fps=1, simulate=True,
@@ -128,7 +129,6 @@ class TaskContracts(unittest.TestCase):
         d = self.desktop
         d.overlay.winId.return_value = 99
         d.overlay.temporary_canvas = d.overlay.annotation_canvas = None
-        d.application.screens.return_value = [Mock(geometry=lambda: QRect(*d.geometry), devicePixelRatio=lambda: 1)]
         monitor = d.control_bridge.access.monitor
         monitor.open = monitor.sync = Mock()
         d.press_keys.return_value = {}

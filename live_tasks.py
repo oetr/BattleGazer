@@ -8,7 +8,7 @@ import time
 from PySide6.QtCore import QObject, QRect, Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QImage
 
-from desktop_control import capture_options
+from desktop_control import capture_options, checked_screens
 from live_canvas import GLCanvas, compose
 from live_capture import XCapture
 from live_spec import check_size, MAX_PIXELS
@@ -124,20 +124,18 @@ class Stream:
             self.events.append(event)
         return True
 
-    def render(self, frames, paint, elapsed, captured_at, gpu):
+    def submit(self, frames, elapsed, captured_at):
+        self.pending_at = self.observed_at
+        self.pending = self.worker.submit(frames, self.size, elapsed, captured_at, self.inputs)
+        self.pending.add_done_callback(lambda _: self.callback_ready.emit())
+        if self.task.spec.get('sync'):
+            self.sync_frames = frames
+
+    def render(self, frames, paint, gpu):
         spec = self.task.spec
-        display = frames
-        if self.worker:
-            if self.sync_frames is not None:
-                display = self.sync_frames
-            if self.pending is None:
-                self.pending_at = self.observed_at
-                self.pending = self.worker.submit(frames, self.size, elapsed, captured_at, self.inputs)
-                self.pending.add_done_callback(lambda _: self.callback_ready.emit())
-                if spec.get('sync'):
-                    self.sync_frames = frames
-            if spec.get('sync') and display is frames:
-                return None
+        display = self.sync_frames if self.worker and spec.get('sync') else frames
+        if display is None:
+            return None
         views = spec.get('views', []) + self.drawings
         if not views and not self.callbacks:
             return None
@@ -295,19 +293,22 @@ class LiveEngine(QObject):
         captured_at = time.monotonic()
         results = []
         for stream, elapsed in batch.streams:
+            submission = None
             try:
                 if stream.cancelled or time.monotonic() >= stream.expires:
                     continue
                 sources = stream.task.spec['sources']
                 _check_sources(sources, batch.screens, batch.images)
                 frames = {s['name']: batch.source(s, self.desktop) for s in sources}
-                result = stream.render(frames, self.manager.paint, elapsed, captured_at, self.gpu)
+                result = stream.render(frames, self.manager.paint, self.gpu)
+                if stream.worker and stream.pending is None:
+                    submission = frames, elapsed, captured_at
                 stream.renderer = self.gpu.backend
                 stream.transport = ('layers' if not batch.requests else
                                     'shm' if self.capture.shm is not None else 'x11')
             except Exception as exc:
                 result = exc
-            results.append((stream, result))
+            results.append((stream, result, submission))
         return results
 
     def _schedule(self):
@@ -334,7 +335,7 @@ class LiveEngine(QObject):
         self.changed(task, None)
 
     def _layout(self):
-        screens = self.desktop.application.screens()
+        screens = checked_screens(self.desktop)
         if ([s.geometry() for s in screens] != self.manager.screens or
                 any(s.devicePixelRatio() != 1 for s in screens)):
             raise RuntimeError('Live capture requires unchanged monitor layout and 1:1 Qt scaling')
@@ -352,6 +353,7 @@ class LiveEngine(QObject):
                     or time.monotonic() >= stream.expires or not self.manager.permitted(task)):
                 continue
             try:
+                self._layout()
                 stream.finish_callback()
                 if stream.intents:
                     self.manager.deliver(stream)
@@ -432,9 +434,9 @@ class LiveEngine(QObject):
             self._layout()
             results = future.result()
         except Exception as exc:
-            results = [(s, exc) for s, _ in due]
+            results = [(s, exc, None) for s, _ in due]
         now = self.manager.clock()
-        for stream, result in results:
+        for stream, result, submission in results:
             task = stream.task
             if (token.is_set() or self.streams.get(task.id) is not stream or not self.manager.permitted(task)
                     or time.monotonic() >= stream.expires):
@@ -442,6 +444,13 @@ class LiveEngine(QObject):
             if isinstance(result, Exception):
                 self._failed(stream, result)
                 continue
+            # Only the GUI thread can validate the current QScreens before disclosing pixels.
+            if submission:
+                try:
+                    stream.submit(*submission)
+                except Exception as exc:
+                    self._failed(stream, exc)
+                    continue
             if result is None:
                 continue
             stream.count += 1

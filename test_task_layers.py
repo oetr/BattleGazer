@@ -11,7 +11,7 @@ from PySide6.QtGui import QColor
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QHBoxLayout, QWidget
 
-from desktop_control import LAYER_PRESETS, ToolProfile
+from desktop_control import LAYER_PRESETS, ToolProfile, monitor_layout
 from gaze_overlay import DesktopControlBridge, paint_annotation, screenshot_image
 from task_layers import canvas
 from test_task_access import GrantedTasks as LayerTasks
@@ -237,6 +237,7 @@ class LayerTests(unittest.TestCase):
         vars(self.desktop.control_bridge).update(stopped=False, generation="current", cancelled=Event())
         self.desktop.application = Mock()
         self.desktop.application.screens.return_value = [Mock(geometry=lambda: self.manager.screens[0])]
+        self.desktop.monitor_layout = monitor_layout(self.desktop.application.screens())
         bar = np.zeros((4, 100, 4), dtype=np.uint8)
         bar[:, :, 3] = 255
         bar[:, :72, 0] = 255

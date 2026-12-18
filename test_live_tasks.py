@@ -12,7 +12,7 @@ from PySide6.QtCore import QPoint, QRect, Qt
 from PySide6.QtGui import QImage, QColor
 from PySide6.QtWidgets import QApplication
 
-from desktop_control import CANVAS_Z, ToolProfile
+from desktop_control import CANVAS_Z, ToolProfile, monitor_layout
 from gaze_overlay import OverlayApplication, paint_annotation
 from task_layers import canvas
 from test_task_access import GrantedTasks as LayerTasks
@@ -27,6 +27,7 @@ class LiveTests(unittest.TestCase):
         desktop.application = Mock()
         desktop.application.screens.return_value = [Mock(geometry=Mock(return_value=QRect(*rect)),
             devicePixelRatio=Mock(return_value=1), refreshRate=Mock(return_value=120)) for rect in desktop.screen_geometries]
+        desktop.monitor_layout = monitor_layout(desktop.application.screens())
         desktop.overlay = SimpleNamespace(winId=lambda: 99, task_layers={}, annotation_canvas=canvas(300, 100),
                                           temporary_canvas=None, canvas_z=CANVAS_Z.copy(), update=Mock())
         desktop.control_bridge = SimpleNamespace(profile=ToolProfile.DESKTOP, python_mode='observe',
@@ -229,6 +230,18 @@ def on_frame(ctx):
         self.assertEqual(saved['spec'], self.spec)
         self.wait(lambda: task.metrics['frames'] > count)
         self.assertEqual(task.asset.pixelColor(5, 5), QColor('red'))
+
+    def test_replacement_during_capture_never_reaches_script_or_layer(self):
+        worker = self.enterContext(patch('live_tasks.LiveWorker')).return_value
+        task = self.manager.start(dict(self.spec, code='def on_frame(ctx): pass'))
+        engine = self.manager.live
+        engine.advance()
+        engine.pending[0].result(timeout=2)
+        self.desktop.application.screens()[0].serialNumber.return_value = 'replacement'
+        engine.collect()
+        worker.submit.assert_not_called()
+        self.assertIsNone(task.asset)
+        self.assertEqual(task.status, 'failed')
 
     def test_invalid_layout_and_disabled_profile(self):
         with self.assertRaises(ValueError):

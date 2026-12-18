@@ -15,7 +15,7 @@ import numpy as np
 from PySide6.QtCore import QPoint, QRect, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QImage, QImageReader, QPainter
 
-from desktop_control import CANVAS_Z, DRAWINGS
+from desktop_control import CANVAS_Z, DRAWINGS, checked_screens
 from local_tasks import TaskManager, VISUAL
 from live_capture import list_windows
 from live_tasks import LiveEngine, validate_geometry
@@ -374,8 +374,7 @@ class LayerTasks(TaskAccess, TaskManager):
 
         def check_task():
             nonlocal grant
-            if desktop.application.screens()[monitor].geometry() != self.screens[monitor]:
-                raise RuntimeError("Task monitor layout changed")
+            checked_screens(desktop)
             if not cancelled() and task.approved_at is not None and self.eligible_target(task) == task.target:
                 grant = task.target, task.approved_at
             if cancelled():
@@ -383,6 +382,7 @@ class LayerTasks(TaskAccess, TaskManager):
 
         if cancelled() or not self.reserve(task, 'capture'):
             return None
+        checked_screens(desktop)
         if key not in self.captures:
             request = dict(generation=bridge.generation, x=x, y=y, width=w, height=h,
                            layers=sorted(layers), color_mode=color)
@@ -392,6 +392,7 @@ class LayerTasks(TaskAccess, TaskManager):
                 if cancelled():
                     return None
                 raise
+            checked_screens(desktop)
             if (result["pixel_format"] != "RGBA" or (result["width"], result["height"]) != (w, h)
                     or (result["monitor"], result["region"]["x"], result["region"]["y"]) != (monitor, x, y)):
                 raise ValueError("Unexpected task frame format or region")
