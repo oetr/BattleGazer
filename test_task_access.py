@@ -34,9 +34,11 @@ class GrantedTasks(LayerTasks):
 class TaskContracts(unittest.TestCase):
     def setUp(self):
         self.app = QApplication.instance() or QApplication([])
-        self.desktop = d = Mock(geometry=(0, 0, 640, 480), screen_geometries=[(0, 0, 640, 480)])
+        self.desktop = d = Mock(geometry=(0, 0, 1920, 480),
+                                screen_geometries=[(x, 0, 640, 480) for x in (0, 640, 1280)])
         d.overlay.task_layers = {}
-        d.application.screens.return_value = [Mock(geometry=lambda: QRect(*d.geometry), devicePixelRatio=lambda: 1)]
+        d.application.screens.return_value = [Mock(geometry=Mock(return_value=QRect(*rect)), devicePixelRatio=lambda: 1)
+                                              for rect in d.screen_geometries]
         d.monitor_layout = monitor_layout(d.application.screens())
         d.overlay.canvas_z = CANVAS_Z.copy()
         d.control_bridge = DesktopControlBridge(DesktopController(d), python_mode='control')
@@ -306,6 +308,45 @@ class TaskContracts(unittest.TestCase):
             self.assertTrue(report['failed'])
             self.assertNotIn('private', str(report))
         self.assertNotIn('private', str(self.tasks.events.take(time.monotonic())))
+
+    def test_retargeting_replaces_the_whole_drawing_scope_and_requires_fresh_approval(self):
+        worker = self.enterContext(patch('live_tasks.LiveWorker'))
+        spec = dict(kind='live', sources=[], monitor=0, output=[1, 2, 30, 40], code='def on_frame(ctx): pass')
+        owner = self.tasks.execute('task_start', dict(spec=spec))['id']
+        original = self.p.pending[owner]
+        self.p.decide(original, original.terms)
+
+        def configure(revision, **fields):
+            return self.tasks.execute('task_update', dict(id=owner, revision=revision,
+                                                         change=dict(action='configure', **fields)))
+
+        selected = configure(1, monitors=[0, 2])
+        self.assertNotIn('monitor', selected)
+        self.assertIsNone(selected['output'])
+        self.assertEqual(selected['status'], 'waiting')
+        self.assertNotIn(owner, self.tasks.live.streams)
+        worker.return_value.close.assert_called_once()
+        request = self.p.pending[owner]
+        self.assertEqual(selected['pending'], request.id)
+        self.assertCountEqual([t.kind for t in request.terms], ['task', 'overlay', 'python'])
+        overlay, = [t for t in request.terms if t.kind == 'overlay']
+        self.assertEqual(overlay.monitors, (0, 2))
+        self.assertIn('monitors 0, 2', overlay.describe())
+        self.p.decide(request, request.terms)
+        with self.assertRaises(ValueError):
+            configure(2, monitors='all', monitor=0)
+        self.assertIn(owner, self.tasks.live.streams)
+        expanded = configure(2, monitors='all')
+        self.assertEqual(expanded['status'], 'waiting')
+        self.assertFalse(self.p.grants)
+        stale = self.p.pending[owner]
+        self.assertIn('desktop-wide', next(t.describe() for t in stale.terms if t.kind == 'overlay'))
+        single = configure(3, monitor=1, output=[3, 4, 20, 10])
+        self.assertNotIn('monitors', single)
+        self.assertEqual(single['monitor'], 1)
+        with self.assertRaises(ValueError):
+            self.p.decide(stale, stale.terms)
+        self.assertNotIn(owner, self.tasks.live.streams)
 
     def test_no_worker_until_grant_and_script_edit_invalidates_but_move_does_not(self):
         worker = self.enterContext(patch('live_tasks.LiveWorker'))

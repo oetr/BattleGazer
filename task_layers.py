@@ -178,8 +178,12 @@ class LayerTasks(TaskAccess, TaskManager):
             if not item.get('removed'):
                 item['permissions'] = [kind for who, kind in self.permissions.grants
                                        if who == item['id'] and self.permissions.get(who, kind)]
-        if name == 'task_start' and result['status'] == 'waiting':
-            result['pending'] = self.request_access(result['id'], []).id
+        retarget = (name == 'task_update' and result.get('kind') == 'live'
+                    and {'monitor', 'monitors'}.intersection(args['change']))
+        if name == 'task_start' or retarget:
+            task = self.tasks[result['id']]
+            if task.waiting and (name == 'task_start' or task.contract_revision == task.revision):
+                result['pending'] = self.request_access(task.id, []).id
         if name == "task_list":
             result["restore_errors"] = self.restore_errors
             if args.get("windows"):

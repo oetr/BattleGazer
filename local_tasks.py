@@ -18,7 +18,7 @@ from task_callbacks import HOOKS, validate_state
 
 VISUAL = ("clock", "countdown", "stopwatch", "drawing", "picture")
 PLACEMENT = {"monitor", "anchor", "offset", "z_index"}
-LIVE_CHANGE = {"monitor", "output", "sources", "views", "code", "sync", "fps", "z_index", "inputs", "simulate"}
+LIVE_CHANGE = {"monitor", "monitors", "output", "sources", "views", "code", "sync", "fps", "z_index", "inputs", "simulate"}
 ANCHORS = ("top_left", "top_right", "bottom_left", "bottom_right", "center", "pointer")
 DELIVERY = ("local", "immediate", "batched")
 MAX_TASKS = 16
@@ -339,7 +339,13 @@ class TaskManager:
             task.spec = {**old.spec, **change}
         elif (old.kind == "live" and action in ("configure", "move")
               and set(change) - {"action"} and set(change) <= LIVE_CHANGE | {"action"}):
-            task.spec = {**old.spec, **{k: v for k, v in change.items() if k != "action"}}
+            task.spec = old.spec.copy()
+            if 'monitors' in change:
+                task.spec.pop('monitor', None)
+                task.spec.pop('output', None)
+            elif 'monitor' in change:
+                task.spec.pop('monitors', None)
+            task.spec.update((k, v) for k, v in change.items() if k != 'action')
             if set(change) - {"action", "z_index"}:
                 task.asset, task.metrics = None, {}
             self.prepare(task)
