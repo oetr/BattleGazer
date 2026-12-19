@@ -50,6 +50,21 @@ class Messaging(unittest.TestCase):
             self.send('different', key='once')
         self.assertEqual(len(self.bus.read('paper')), 1)
 
+    def test_retry_ignores_json_order_but_never_retargets_a_new_approval(self):
+        first = self.send('hi', key='once')
+        retry = dict(message=dict(text='hi', type='text'), key='once', id='note')
+        self.assertEqual(self.bus.send('agent', retry), dict(first, duplicate=True))
+        self.bus.disconnect(self.link)
+        with self.assertRaisesRegex(ValueError, 'No approved'):
+            self.bus.send('agent', retry)
+        self.bus.connect(Route('agent', 'other', alias='note'))
+        with self.assertRaisesRegex(ValueError, 'fresh key'):
+            self.bus.send('agent', retry)
+        self.assertFalse(self.bus.read('other'))
+        self.now = 60
+        self.bus.send('agent', retry)
+        self.assertEqual(len(self.bus.read('other')), 1)
+
     def test_only_approved_subscribers_receive_independent_snapshots(self):
         for who in ('paper', 'clock'):
             self.bus.connect(Route('timer', who, channel='alerts'))
