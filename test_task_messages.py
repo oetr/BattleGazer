@@ -1,0 +1,89 @@
+import unittest
+
+from task_messages import MessageBus, Route, validate_outbox
+
+
+class Messaging(unittest.TestCase):
+    def setUp(self):
+        self.now = 0
+        self.bus = MessageBus(lambda: self.now)
+        self.link = Route('agent', 'paper', alias='note')
+        self.bus.connect(self.link)
+
+    def send(self, text, **options):
+        return self.bus.send('agent', dict(id='note', message=dict(type='text', text=text), **options))
+
+    def test_fifo_latest_and_commit_only_on_submission(self):
+        self.send('one')
+        self.send('two', latest='text')
+        callbacks = []
+        preview = self.bus.read('paper', on_delivery=callbacks)
+        self.assertEqual(preview, self.bus.read('paper', on_delivery=[]))
+        self.send('three')
+        self.send('four', latest='text')
+        callbacks[0]()
+        self.assertEqual([m['data']['text'] for m in self.bus.read('paper')], ['three', 'four'])
+        self.assertEqual(self.bus.boxes['paper'].counts['replaced'], 1)
+
+    def test_no_eviction_and_bounded_reads(self):
+        for i in range(64):
+            self.send(i)
+        with self.assertRaisesRegex(ValueError, 'full'):
+            self.send(64)
+        self.assertEqual([m['data']['text'] for m in self.bus.read('paper')], list(range(16)))
+        self.now = 60
+        self.assertFalse(self.bus.read('paper'))
+        self.assertEqual(self.bus.boxes['paper'].counts['expired'], 48)
+        for _ in range(15):
+            self.send('a' * 4000)
+        with self.assertRaisesRegex(ValueError, 'full'):
+            self.send('b' * 4000)
+
+    def test_untrusted_fields_size_and_retry(self):
+        for item in [dict(sender='agent'), dict(key='fake'), dict(channel='both'),
+                     dict(message={'data': float('nan')}), dict(message={'text': 'é' * 2048})]:
+            with self.assertRaises(ValueError):
+                validate_outbox([dict(id='paper', message={}) | item])
+        first = self.send('hi', key='once')
+        self.assertEqual(self.send('hi', key='once')['message_id'], first['message_id'])
+        with self.assertRaises(ValueError):
+            self.send('different', key='once')
+        self.assertEqual(len(self.bus.read('paper')), 1)
+
+    def test_only_approved_subscribers_receive_independent_snapshots(self):
+        for who in ('paper', 'clock'):
+            self.bus.connect(Route('timer', who, channel='alerts'))
+        with self.assertRaises(ValueError):
+            self.bus.send('timer', dict(id='paper', message={}))
+        result = self.bus.send('timer', dict(channel='alerts', message={'list': [1]}))
+        self.assertEqual(result['queued'], 2)
+        self.bus.read('paper')[0]['data']['list'].clear()
+        self.assertEqual(self.bus.read('clock')[0]['data'], {'list': [1]})
+        self.assertFalse(self.bus.read('agent'))
+
+    def test_replies_need_reverse_route_and_a_received_message(self):
+        mid = self.send('hello')['message_id']
+        reply = dict(id='agent', message={}, reply_to=mid)
+        with self.assertRaises(ValueError):
+            self.bus.send('paper', reply)
+        self.bus.read('paper')
+        with self.assertRaises(ValueError):
+            self.bus.send('paper', reply)
+        self.bus.connect(Route('paper', 'agent', delivery='inbox'))
+        self.bus.send('paper', reply)
+        self.assertFalse(self.bus.read('agent', waking=True))
+        self.assertEqual(self.bus.read('agent')[0]['reply_to'], mid)
+        self.bus.disconnect(self.link)
+        with self.assertRaises(ValueError):
+            self.bus.send('paper', reply)
+
+    def test_flood_isolated_to_route_and_sender(self):
+        self.bus.connect(Route('agent', 'other'))
+        for i in range(360):
+            self.send(i, latest='x')
+        with self.assertRaisesRegex(ValueError, 'rate'):
+            self.send('overflow')
+        self.bus.send('agent', dict(id='other', message={}))
+        self.now = 1
+        self.send('fresh', latest='x')
+        self.assertEqual(self.bus.read('paper')[0]['data']['text'], 'fresh')

@@ -1,0 +1,246 @@
+"""Desktop-thread messaging. Only the host owns routes and chooses the sender and inbox."""
+
+from collections import Counter, OrderedDict, defaultdict, deque
+from dataclasses import dataclass
+from functools import partial
+import hashlib
+from itertools import islice
+import json
+import re
+import time
+import uuid
+
+from permissions import AGENT
+
+
+MAX_PENDING = 64
+MAX_BYTES = 65536
+MAX_BATCH = 16
+TTL = 60
+MAX_HOPS = 8
+WAKE = ('inbox', 'batched', 'immediate')
+
+
+def identifier(value):
+    return isinstance(value, str) and bool(re.fullmatch(r'[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}', value))
+
+
+def encode(value):
+    return json.dumps(value, separators=(',', ':'), ensure_ascii=False, allow_nan=False).encode()
+
+
+def validate_send(item, *, agent=False):
+    fields = {'id', 'channel', 'message', 'latest', 'reply_to'}
+    if agent:
+        fields.add('key')
+    if (not isinstance(item, dict) or set(item) - fields or ('id' in item) == ('channel' in item)
+            or 'reply_to' in item and 'channel' in item
+            or not all(identifier(v) for k, v in item.items() if k != 'message')):
+        raise ValueError('Specify one id or channel, and optional short identifiers')
+    msg = item.get('message')
+    if not isinstance(msg, dict) or not identifier(msg.get('type', 'message')) or len(encode(msg)) > 4096:
+        raise ValueError('Expected JSON message up to 4096 bytes with optional short type')
+
+
+def validate_outbox(items):
+    if not isinstance(items, list) or len(items) > MAX_BATCH:
+        raise ValueError('Expected up to 16 outgoing messages')
+    for item in items:
+        validate_send(item)
+
+
+@dataclass(frozen=True, eq=False)
+class Route:
+    sender: str
+    recipient: str
+    channel: str | None = None
+    alias: str | None = None
+    delivery: str = 'local'
+
+
+@dataclass(frozen=True)
+class Letter:
+    route: Route
+    at: float
+    body: bytes
+    hops: int
+
+
+class Inbox:
+    def __init__(self):
+        # A replaceable slot moves to the tail, keeping expiry and delivery in arrival order.
+        self.pending = OrderedDict()
+        self.size = 0
+        self.counts = Counter()
+        self.receipts = OrderedDict()
+
+    def remove(self, slot, reason):
+        self.size -= len(self.pending.pop(slot).body)
+        self.counts[reason] += 1
+
+    def expire(self, now):
+        while self.pending:
+            first = next(iter(self.pending))
+            if now - self.pending[first].at < TTL:
+                break
+            self.remove(first, 'expired')
+
+    def push(self, letter, latest):
+        self.expire(letter.at)
+        slot = (letter.route, latest) if latest else object()
+        prior = self.pending.get(slot)
+        if (not prior and len(self.pending) >= MAX_PENDING or
+                self.size + len(letter.body) - (len(prior.body) if prior else 0) > MAX_BYTES):
+            self.counts['rejected'] += 1
+            return False
+        if prior:
+            self.remove(slot, 'replaced')
+        self.pending[slot] = letter
+        self.size += len(letter.body)
+        self.counts['accepted'] += 1
+        return True
+
+    def cancel(self, route):
+        for slot, letter in list(self.pending.items()):
+            if letter.route is route:
+                self.remove(slot, 'cancelled')
+        for mid, (source, _, _) in list(self.receipts.items()):
+            if source is route:
+                del self.receipts[mid]
+
+    def _commit(self, batch, now):
+        for slot, letter, message in batch:
+            if self.pending.get(slot) is letter:
+                self.remove(slot, 'delivered')
+                self.receipts[message['id']] = letter.route, letter.hops, now
+                if len(self.receipts) > MAX_PENDING:
+                    self.receipts.popitem(last=False)
+
+    def read(self, now, on_delivery, waking):
+        self.expire(now)
+        items = self.pending.items()
+        if waking:
+            batched = [v for v in self.pending.values() if v.route.delivery == 'batched']
+            ready = len(batched) >= 10 or batched and now - batched[0].at >= 5
+            items = ((k, v) for k, v in items if v.route.delivery == 'immediate'
+                     or ready and v.route.delivery == 'batched')
+        batch = [(k, v, json.loads(v.body)) for k, v in islice(items, MAX_BATCH)]
+        if batch:
+            if on_delivery is None:
+                self._commit(batch, now)
+            else:
+                on_delivery.append(partial(self._commit, batch, now))
+        return [message for _, _, message in batch]
+
+    def stats(self, now):
+        self.expire(now)
+        return dict(self.counts, pending=len(self.pending), bytes=self.size)
+
+
+class Rate:
+    def __init__(self):
+        self.sent = deque()
+        self.blocked_until = 0
+
+    def allow(self, now, limit):
+        if now < self.blocked_until:
+            return False
+        while self.sent and self.sent[0] <= now - 1:
+            self.sent.popleft()
+        if len(self.sent) >= limit:
+            self.blocked_until = now + 1
+            return False
+        self.sent.append(now)
+        return True
+
+
+class MessageBus:
+    def __init__(self, clock=time.monotonic):
+        self.clock = clock
+        self.boxes = defaultdict(Inbox)
+        self.routes = {}
+        self.aliases = {}
+        self.rates = defaultdict(Rate)
+        self.versions = Counter()
+        self.retries = OrderedDict()
+
+    def connect(self, route):
+        targets = self.routes.setdefault((route.sender, route.channel), {})
+        if route.recipient in targets or route.alias and (route.sender, route.alias) in self.aliases:
+            raise ValueError('Message route or alias already in use')
+        targets[route.recipient] = route
+        if route.alias:
+            self.aliases[route.sender, route.alias] = route.recipient
+        self.versions[route.sender] += 1
+
+    def disconnect(self, route):
+        key = route.sender, route.channel
+        targets = self.routes.get(key)
+        if not targets or targets.get(route.recipient) is not route:
+            return
+        del targets[route.recipient]
+        if not targets:
+            del self.routes[key]
+        if route.alias:
+            del self.aliases[route.sender, route.alias]
+        self.rates.pop(route, None)
+        self.boxes[route.recipient].cancel(route)
+        self.versions[route.sender] += 1
+        self.versions[route.recipient] += 1
+
+    def forget(self, owner):
+        self.boxes.pop(owner, None)
+        self.rates.pop(owner, None)
+        self.versions.pop(owner, None)
+
+    def read(self, recipient, *, on_delivery=None, waking=False):
+        box = self.boxes.get(recipient)
+        if not box or not box.pending:
+            return []
+        return box.read(self.clock(), on_delivery, waking)
+
+    def send(self, sender, item):
+        validate_send(item, agent=sender == AGENT)
+        now = self.clock()
+        key = item.get('key')
+        if key:
+            digest = hashlib.sha256(encode(item)).digest()
+            if key in self.retries:
+                at, original, result = self.retries[key]
+                if now - at < TTL:
+                    if original != digest:
+                        raise ValueError('Message key already used')
+                    return dict(result, duplicate=True)
+        channel = item.get('channel')
+        targets = self.routes.get((sender, channel), {})
+        hops = 0
+        if not channel:
+            target = self.aliases.get((sender, item['id']), item['id'])
+            targets = (targets[target],) if target in targets else ()
+            if 'reply_to' in item:
+                receipt = self.boxes[sender].receipts.get(item['reply_to'])
+                if not receipt or receipt[0].sender != target or now - receipt[2] >= TTL:
+                    raise ValueError('Unknown or expired reply')
+                hops = receipt[1] + 1
+        else:
+            targets = targets.values()
+        if not targets:
+            raise ValueError('No approved message route')
+        if hops > MAX_HOPS or not self.rates[sender].allow(now, 720):
+            raise ValueError('Message rate or reply chain limit')
+        data = item['message'].copy()
+        mid = uuid.uuid4().hex
+        body = encode(dict(id=mid, sender=sender, type=data.pop('type', 'message'), data=data,
+                           channel=channel, reply_to=item.get('reply_to')))
+        queued = 0
+        for route in targets:
+            if self.rates[route].allow(now, 360):
+                queued += self.boxes[route.recipient].push(Letter(route, now, body, hops), item.get('latest'))
+        if not queued:
+            raise ValueError('Mailbox full or route rate limited')
+        result = dict(message_id=mid, queued=queued, rejected=len(targets) - queued)
+        if key:
+            self.retries[key] = now, digest, result.copy()
+            if len(self.retries) > 128:
+                self.retries.popitem(last=False)
+        return result
