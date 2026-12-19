@@ -113,6 +113,7 @@ class LayerTasks(TaskAccess, TaskManager):
         self.pointer = None
         self.captures = None
         self.settings = None
+        self.bulk_removal = False
         self.restore_errors = []
         self.pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="task-callback") if enabled else None
         self.inflight = {}
@@ -395,6 +396,18 @@ class LayerTasks(TaskAccess, TaskManager):
             self.drop_links(task.id)
         super().fail(task, exc)
 
+    def remove_selected(self, targets):
+        # Check the whole selection before the first removal. Save one snapshot, even for an empty store.
+        selected = [self.at_revision(*target) for target in targets]
+        self.bulk_removal = True
+        try:
+            for task in selected:
+                self.changed(task, None)
+        finally:
+            self.bulk_removal = False
+            if any(task.spec.get('restore') for task in selected):
+                self.save(changed=True)
+
     def changed(self, old, new):
         self.update_authority(old, new)
         if old and (not new or new.status != 'running' or new.kind == 'live' and not new.visible):
@@ -427,7 +440,7 @@ class LayerTasks(TaskAccess, TaskManager):
         else:
             self.layers.pop(old.id, None)
             self.desktop.overlay.update()
-        if any(t and t.spec.get("restore") for t in (old, new)):
+        if not self.bulk_removal and any(t and t.spec.get("restore") for t in (old, new)):
             self.save(changed=True)
 
     def frame(self, point):

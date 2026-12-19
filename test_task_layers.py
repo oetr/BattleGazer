@@ -244,6 +244,26 @@ class LayerTests(unittest.TestCase):
         panel.remove.click()
         self.assertEqual(list(self.manager.tasks), [tasks[4].id])
 
+    def test_stale_bulk_removal_leaves_every_task_until_reconfirmed(self):
+        self.desktop.control_bridge.cancelled = Event()
+        path = str(Path(self.enterContext(TemporaryDirectory())) / 'settings.ini')
+        tasks = self.manager
+        tasks.open_store(QSettings(path, QSettings.Format.IniFormat), ['display'])
+        first, second = [tasks.start(dict(kind='clock', restore=True)) for _ in range(2)]
+        panel = self.open_task_panel()
+        panel.rows.selectAll()
+        tasks.update(second.id, second.revision, dict(action='hide'))
+        panel.remove.click()
+        self.assertEqual(list(tasks.tasks), [first.id, second.id])
+        panel.remove.click()
+        self.assertFalse(tasks.tasks)
+        tasks.settings.sync()
+        restored = LayerTasks(self.desktop, paint_annotation)
+        self.addCleanup(restored.close)
+        restored.open_store(QSettings(path, QSettings.Format.IniFormat), ['display'])
+        self.assertFalse(restored.restore_errors)
+        self.assertFalse(restored.tasks)
+
     def test_ctrl_deselect_keeps_details_and_actions_on_the_remaining_task(self):
         self.desktop.control_bridge.cancelled = Event()
         first, second = [self.manager.start(dict(kind='clock', name=name)) for name in ('First', 'Second')]

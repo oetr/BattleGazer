@@ -366,10 +366,14 @@ class TaskManager:
         self.changed(None, task)
         return task
 
-    def update(self, identifier, revision, change):
+    def at_revision(self, identifier, revision):
         old = self.tasks.get(identifier)
         if old is None or type(revision) is not int or revision != old.revision:
             raise ValueError("Unknown task or stale revision; check task_list")
+        return old
+
+    def update(self, identifier, revision, change):
+        old = self.at_revision(identifier, revision)
         if not isinstance(change, dict) or not change:
             raise ValueError("Expected a non-empty change")
         action = change.get("action", "move")

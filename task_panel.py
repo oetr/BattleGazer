@@ -193,8 +193,7 @@ class TaskPanel(ConversationPanel):
         if self.tasks.desktop.control_bridge.cancelled.is_set():
             return
         try:
-            for identifier, revision in self.marked:
-                self.tasks.update(identifier, revision, {'action': 'remove'})
+            self.tasks.remove_selected(self.marked)
         except ValueError as exc:
             self.refresh()
             self.show_notice(str(exc))
