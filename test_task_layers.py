@@ -110,8 +110,8 @@ class LayerTests(unittest.TestCase):
         self.assertEqual(restored.read_mail(task.id), [])
         with self.assertRaises(ValueError):
             restored.decide_link(route, True)
-        with self.assertRaisesRegex(ValueError, 'No approved'):
-            restored.execute('task_send', item)
+        self.assertTrue(restored.execute('task_send', item)['pending'])
+        self.assertFalse(restored.read_mail(task.id))
 
     def test_delayed_trail_across_monitors_and_pause(self):
         trail = self.manager.start(dict(kind="pointer_trail"))

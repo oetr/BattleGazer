@@ -922,7 +922,7 @@ class TaskContracts(unittest.TestCase):
         self.assertEqual(self.tasks.tasks[owner].usage, {'simulated': 1})
         self.assertNotIn((owner, 'python'), self.p.grants)
         self.assertEqual([m['data'] for m in self.tasks.read_mail('agent')], [{'done': True}])
-        with self.assertRaisesRegex(ValueError, 'No approved'):
+        with self.assertRaisesRegex(ValueError, 'authorized'):
             self.tasks.execute('task_send', dict(id=owner, message={}))
         self.assertEqual([e['event'] for e in self.tasks.events.take(time.monotonic())['events']],
                          ['permission_decision', 'finished'])
@@ -1008,8 +1008,9 @@ class TaskContracts(unittest.TestCase):
             return env['response']
 
         self.assertTrue(send('task_link', sender='agent', recipient=task.id)['pending'])
-        self.assertFalse(send('task_send', id=task.id, message={})['ok'])
+        self.assertTrue(send('task_send', id=task.id, message={})['pending'])
         self.tasks.decide_link(next(iter(self.tasks.links)), True)
+        self.assertEqual(self.tasks.read_mail(task.id)[0]['data'], {})
         self.assertFalse(send('task_send', id=task.id, message={}, sender='other')['ok'])
         self.assertEqual(send('task_send', id=task.id, message={'private': 'body'})['queued'], 1)
         self.assertFalse(send('task_receive', id=task.id)['ok'])
@@ -1070,6 +1071,26 @@ class TaskContracts(unittest.TestCase):
         self.assertEqual((page['next_offset'], page['total']), (2, 3))
         with self.assertRaises(ValueError):
             self.tasks.start(dict(spec, interface=dict(accepts={'fake': {'grant': 'python'}})))
+
+    def test_first_send_binds_pending_body_to_exact_offer_and_active_retry_key(self):
+        task = self.stream(True).task
+        send = self.tasks.send_agent
+        item = dict(id='live', key='first', message={'value': 1})
+        self.assertTrue(send(item)['pending'])
+        self.assertTrue(send(item)['duplicate'])
+        item['message']['value'] = 2
+        with self.assertRaisesRegex(ValueError, 'fresh key'):
+            send(item)
+        self.p.configure('custom', [], messaging=['to_tasks'])
+        self.assertEqual([m['data'] for m in self.tasks.read_mail(task.id)], [{'value': 1}])
+        self.p.configure('ask', [])
+        self.assertTrue(send(dict(item, key='second'))['pending'])
+        self.tasks.decide_link(next(iter(self.tasks.links)), False)
+        self.assertFalse(self.tasks.deferred)
+        self.p.configure('custom', [], messaging=['to_tasks'])
+        self.assertTrue(send(dict(item, key='third'))['pending'])
+        self.tasks.decide_link(next(iter(self.tasks.links)), True)
+        self.assertEqual(len(self.tasks.read_mail(task.id)), 1)
 
     def test_links_need_native_approval_and_follow_security_contracts(self):
         task = self.stream(True).task

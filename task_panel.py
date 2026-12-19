@@ -129,6 +129,8 @@ class TaskPanel(ConversationPanel):
             label(box, f'{via} · {route.delivery}', 'accent')
             if not active:
                 label(box, 'The sender can share its observations with this recipient, which may act on or relay them.', 'warning')
+                if route.sender == AGENT:
+                    label(box, 'Approving also sends any waiting messages less than 60 seconds old.', 'muted')
             actions = line(box)
             deny = QPushButton('Revoke link' if active else 'Reject')
             deny.clicked.connect(lambda _, r=route: self.link_decision(r, False))

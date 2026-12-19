@@ -80,6 +80,14 @@ class Route:
 
 
 @dataclass(frozen=True)
+class Deferred:
+    routes: tuple
+    at: float
+    key: str | None
+    body: bytes
+
+
+@dataclass(frozen=True)
 class Dispatch:
     epoch: int
     sources: tuple
@@ -289,7 +297,7 @@ class MessageBus:
                     self.on_ready(route.recipient)
         if not queued:
             raise ValueError('Mailbox full or route rate limited')
-        result = dict(message_id=mid, queued=queued, rejected=recipients - queued)
+        result = dict(message_id=mid, status='queued', queued=queued, rejected=recipients - queued)
         if key:
             self.retries[key] = now, signature, result.copy()
         return result

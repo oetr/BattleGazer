@@ -2,13 +2,14 @@
 
 from dataclasses import replace
 import hashlib
+import json
 import math
 import time
 from threading import Event
 
 from desktop_control import capture_options
 from permissions import AGENT, WRITES, Terms
-from task_messages import MessageBus, Route
+from task_messages import MAX_BYTES, MAX_PENDING, TTL, Deferred, MessageBus, Route, encode
 
 
 def security_spec(spec):
@@ -59,6 +60,9 @@ class TaskAccess:
         bridge = self.desktop.control_bridge
         self.bus = MessageBus(self.clock, self.mail_ready)
         self.links = {}
+        self.routes = {}
+        self.aliases = {}
+        self.deferred = []
         self.automatic_links = set()
         self.excluded_pairs = set()
         self.permissions = bridge.permissions
@@ -105,10 +109,8 @@ class TaskAccess:
     def resolve(self, name, sender=None):
         if name == AGENT or name in self.tasks:
             return name
-        if sender:
-            for route in self.links:
-                if route.sender == sender and route.alias == name:
-                    return route.recipient
+        if (sender, name) in self.aliases:
+            return self.aliases[sender, name]
         matches = [t.id for t in self.tasks.values() if t.spec.get('name', t.kind).casefold() == name.casefold()]
         if len(matches) > 1:
             raise ValueError('Ambiguous task name; use an ID: ' + ', '.join(matches))
@@ -119,20 +121,73 @@ class TaskAccess:
     def request_link(self, args):
         sender = self.resolve(args['sender'])
         route = Route.parse(dict(args, sender=sender, recipient=self.resolve(args['recipient'], sender)))
+        route = self.ensure_route(route)
+        return dict(active=self.links[route], pending=not self.links[route])
+
+    def ensure_route(self, route, *, implicit=False):
+        key = route.sender, route.recipient, route.channel
+        other = self.routes.get(key)
+        if implicit and other:
+            return other
         self.check_endpoints(route)
-        for other, active in self.links.items():
-            if other.sender != route.sender:
-                continue
-            if other.recipient == route.recipient and other.channel == route.channel:
-                if (other.delivery, other.alias) != (route.delivery, route.alias):
-                    raise ValueError('Revoke the existing link in Tasks first')
-                return dict(active=active, pending=not active)
-            if route.alias and route.alias == other.alias:
+        if other:
+            if (other.delivery, other.alias) != (route.delivery, route.alias):
+                raise ValueError('Revoke the existing link in Tasks first')
+            return other
+        if route.alias:
+            if (route.sender, route.alias) in self.aliases:
                 raise ValueError('Alias already requested by this sender')
+            self.aliases[route.sender, route.alias] = route.recipient
+        self.routes[key] = route
         self.links[route] = False
         if self.link_covered(route):
             self.decide_link(route, True, automatic=True)
-        return dict(active=self.links[route], pending=not self.links[route])
+        return route
+
+    def send_agent(self, args):
+        if 'channel' in args:
+            return self.bus.send(AGENT, args)
+        target = self.resolve(args['id'], AGENT)
+        if target == AGENT:
+            raise ValueError('Choose a task recipient')
+        item = dict(args, id=target)
+        routes = (self.ensure_route(Route(AGENT, target), implicit=True),)
+        if all(self.links[r] for r in routes):
+            return self.bus.send(AGENT, item)
+        self.expire_deferred()
+        body = encode(item, sort_keys=True)
+        key = item.get('key')
+        pending = dict(pending=True, status='pending', queued=0, recipient=target, expires_in_s=TTL)
+        if key:
+            for other in self.deferred:
+                if key == other.key:
+                    if other.routes != routes or other.body != body:
+                        raise ValueError('Message key already used; choose a fresh key')
+                    return dict(pending, duplicate=True, expires_in_s=other.at + TTL - self.clock())
+            if key in self.bus.retries and self.clock() - self.bus.retries[key][0] < TTL:
+                raise ValueError('Message key already used; choose a fresh key')
+        if len(self.deferred) >= MAX_PENDING or sum(len(d.body) for d in self.deferred) + len(body) > MAX_BYTES:
+            raise ValueError('Too many messages awaiting approval')
+        self.deferred.append(Deferred(routes, self.clock(), key, body))
+        return pending
+
+    def expire_deferred(self):
+        if self.deferred:
+            now = self.clock()
+            self.deferred = [d for d in self.deferred if now - d.at < TTL]
+
+    def flush_deferred(self, route):
+        self.expire_deferred()
+        for operation in self.deferred.copy():
+            if route not in operation.routes or not all(self.links.get(r) for r in operation.routes):
+                continue
+            self.deferred.remove(operation)
+            try:
+                for required in operation.routes:
+                    self.check_endpoints(required)
+                self.bus.send(AGENT, json.loads(operation.body))
+            except ValueError:
+                self.bus.boxes[operation.routes[0].recipient].counts['blocked'] += 1
 
     def decide_link(self, route, allow, *, automatic=False):
         if route not in self.links:
@@ -143,11 +198,16 @@ class TaskAccess:
             self.links[route] = True
             if automatic:
                 self.automatic_links.add(route)
+            self.flush_deferred(route)
         else:
             self.excluded_pairs.add((route.sender, route.recipient))
             self.unlink(route)
 
     def unlink(self, route):
+        self.deferred = [d for d in self.deferred if route not in d.routes]
+        del self.routes[route.sender, route.recipient, route.channel]
+        if route.alias:
+            del self.aliases[route.sender, route.alias]
         self.bus.disconnect(route)
         self.automatic_links.discard(route)
         del self.links[route]

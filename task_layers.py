@@ -194,9 +194,7 @@ class LayerTasks(TaskAccess, TaskManager):
                 return self.request_link(args)
             if name == 'task_receive':
                 return dict(messages=self.read_mail(AGENT))
-            if 'id' in args:
-                args = dict(args, id=self.resolve(args['id'], AGENT))
-            return self.bus.send(AGENT, args)
+            return self.send_agent(args)
         # A source edit can advance a consumer's contract independently of its task revision.
         previous = {key: t.contract_revision for key, t in self.tasks.items()} if name != 'task_list' else {}
         result = super().execute(name, args)
@@ -427,6 +425,7 @@ class LayerTasks(TaskAccess, TaskManager):
     def frame(self, point):
         if self.captures is not None:
             return  # A clean capture can pump the Qt event loop.
+        self.expire_deferred()
         if not self.tasks and not self.inflight:
             self.positions.clear()
             return
