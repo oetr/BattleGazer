@@ -316,23 +316,31 @@ class TaskContracts(unittest.TestCase):
         access.monitor.record('mouse', 'scroll', 4)
         self.assertEqual(access.read(offer.owner, 'mouse')['events'], [('scroll', 4)])
 
-    def test_shared_verifier_rechecks_pid_before_completing_a_second_offer(self):
-        from Xlib import X
-
+    def second_keyboard_offer(self, window=None):
         monitor = self.desktop.control_bridge.access.monitor
         first = self.offline_input_task(Terms('mouse_read', operations=('scroll',)))
         key = first.terms[1]
         self.p.revoke_group('agent')
-        display = self.connect_input()
+        self.connect_input()
         monitor.pid_atom, monitor.active_atom = 30, 31
-        with patch('input_monitor._pid', return_value=key.pid), self.record_client(Mock()):
+        client = Mock()
+        with patch('input_monitor._pid', return_value=key.pid), self.record_client(client):
             self.assertIsNone(self.tasks.request_access(first.owner, []))
         original = self.p.require(first.owner, key.kind)
         spec = dict(kind='live', sources=[], monitor=0, code='def on_frame(ctx): pass',
-                    inputs=[dict(key.rule_data(), window=key.window, pid=key.pid)])
+                    inputs=[dict(key.rule_data(), window=window or key.window, pid=key.pid)])
         with patch.object(monitor, 'open', side_effect=ConnectionError('offline')):
             owner = self.tasks.execute('task_start', dict(spec=spec))['id']
-        offer = self.p.pending[owner]
+        return original, self.p.pending[owner], client
+
+    def test_shared_verifier_rechecks_pid_before_completing_a_second_offer(self):
+        from Xlib import X
+
+        original, offer, _ = self.second_keyboard_offer()
+        key, = offer.terms
+        owner = offer.owner
+        monitor = self.desktop.control_bridge.access.monitor
+        display = monitor.display
         self.p.decision = Mock()
         queued = []
         display.pending_events.side_effect = lambda: len(queued)
@@ -351,7 +359,7 @@ class TaskContracts(unittest.TestCase):
         self.assertFalse(queued)
         self.assertIs(self.p.pending[owner], offer)
         self.assertIsNone(self.p.get(owner, key.kind))
-        self.assertIs(self.p.require(first.owner, key.kind), original)
+        self.assertIs(self.p.require(original.request.owner, key.kind), original)
         self.p.decision.assert_not_called()
         with patch('input_monitor._pid', return_value=key.pid):
             self.assertIsNone(self.tasks.request_access(owner, []))
@@ -387,9 +395,47 @@ class TaskContracts(unittest.TestCase):
         def enable(receive, **kwargs):
             receive(Mock(category=record.StartOfData))
 
-        with patch('Xlib.display.Display', return_value=client), patch('input_monitor.record.EnableContext', enable), \
+        with patch('Xlib.display.Display', return_value=client) as connect, \
+                patch('input_monitor.record.EnableContext', enable), \
                 patch('input_monitor.select.select', return_value=([client], [], [])):
-            yield
+            yield connect
+
+    def test_failed_keyboard_extension_preserves_running_reader(self):
+        from Xlib.error import DisplayConnectionError
+
+        access = self.desktop.control_bridge.access
+        monitor = access.monitor
+        grant, offer, original = self.second_keyboard_offer(0x600001)
+        key, = offer.terms
+        owner = grant.request.owner
+        stream = self.tasks.live.streams[owner]
+        monitor.record('keyboard', 'left', True, (1, 2), delivered=grant.terms.window)
+        self.p.decision = Mock()
+        trial = Mock()
+        monitor.display.create_resource_object.side_effect = lambda kind, xid: Mock(id=xid)
+
+        def pid(d, window):
+            # Only the added window changes PID after the RECORD handshake.
+            return 0 if window.id == key.window and trial.pending_events.called else key.pid
+
+        with patch('input_monitor._pid', side_effect=pid), self.record_client(trial) as connect:
+            connect.side_effect = [trial, DisplayConnectionError('secondary', 'refused')]
+            self.assertIs(self.tasks.request_access(offer.owner, []), offer)
+        self.assertIsNone(self.p.get(offer.owner, key.kind))
+        self.p.decision.assert_not_called()
+        self.assertIs(self.p.get(owner, key.kind), grant)
+        self.assertFalse(stream.cancelled)
+        with patch.object(monitor, 'focused', return_value=True):
+            self.assertEqual(access.read(owner, 'keyboard')['events'], [('left', True)])
+        connect.assert_called_once()
+        trial.close.assert_called_once()
+        original.close.assert_not_called()
+
+        with patch('input_monitor._pid', return_value=key.pid), self.record_client(Mock()):
+            self.assertIsNone(self.tasks.request_access(offer.owner, []))
+        original.close.assert_called_once()
+        self.p.decision.assert_called_once_with(offer.owner, 'Granted')
+        self.assertIs(self.p.require(owner, key.kind), grant)
 
     def test_record_disconnect_after_handshake_keeps_mouse_and_keyboard_offer(self):
         from Xlib.error import ConnectionClosedError

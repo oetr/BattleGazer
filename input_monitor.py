@@ -490,19 +490,25 @@ class InputMonitor(QObject):
         try:
             while self._pending_subscriptions is not None:
                 active, frozen = self._pending_subscriptions
-                with self.connection():
-                    self._sync_subscriptions(active, frozen)
-                if self._pending_subscriptions == (active, frozen):
+                with self.connection(), self._sync_subscriptions(active, frozen):
+                    if self._pending_subscriptions != (active, frozen):
+                        continue
+                    admitted = {}
                     for key, g in active.items():
                         starting = key not in self.readers or self.readers[key].frozen
                         if g.automatic and key not in frozen and not self._verified(g.terms, starting=starting):
                             self.readers.pop(key, None)
                             unavailable.append(g)
-                            continue
+                        else:
+                            admitted[key] = g
+                    if len(admitted) != len(active):
+                        self._pending_subscriptions = admitted, frozen
+                        continue
+                    for key, g in active.items():
                         if key not in self.readers:
                             self.readers[key] = Subscription(g)
                         self.readers[key].frozen = key in frozen
-                    break
+                    self._pending_subscriptions = None
         finally:
             self._pending_subscriptions = None
         return unavailable
@@ -515,13 +521,13 @@ class InputMonitor(QObject):
             return False
         if starting:
             # A shared RECORD context can predate a PID change drained during sync.
-            with self.connection() as d:
-                try:
-                    KeyDelivery.validate(d, t.window, t.pid)
-                except PermissionError:
-                    return False
+            try:
+                KeyDelivery.validate(self.display, t.window, t.pid)
+            except PermissionError:
+                return False
         return True
 
+    @contextmanager
     def _sync_subscriptions(self, active, frozen):
         resuming = any(r.frozen and key not in frozen for key, r in self.readers.items())
         windows = {g.terms.window for g in active.values() if g.terms.window}
@@ -557,9 +563,14 @@ class InputMonitor(QObject):
         try:
             if d and (changed or resuming or active.keys() - self.readers.keys()):
                 self.sync()
+            if previous and self.delivery and not self.delivery.active:
+                self.delivery, previous = previous, self.delivery
+            yield
         finally:
             if previous:
-                if self.delivery and not self.delivery.active:
+                # A nested update or rejected PID needs a different scope. Keep the
+                # working subset until the next pass checks it against that scope.
+                if self.delivery and previous.active and self._pending_subscriptions is not None:
                     self.delivery, previous = previous, self.delivery
                 previous.close()
 
