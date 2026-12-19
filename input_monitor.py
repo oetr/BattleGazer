@@ -494,7 +494,8 @@ class InputMonitor(QObject):
                     self._sync_subscriptions(active, frozen)
                 if self._pending_subscriptions == (active, frozen):
                     for key, g in active.items():
-                        if g.automatic and key not in frozen and not self._verified(g.terms):
+                        starting = key not in self.readers or self.readers[key].frozen
+                        if g.automatic and key not in frozen and not self._verified(g.terms, starting=starting):
                             self.readers.pop(key, None)
                             unavailable.append(g)
                             continue
@@ -506,11 +507,20 @@ class InputMonitor(QObject):
             self._pending_subscriptions = None
         return unavailable
 
-    def _verified(self, t):
+    def _verified(self, t, *, starting=False):
         if t.kind != 'keyboard_read' or not t.window:
             return True
-        return (t.window not in self.destroyed and self.delivery is not None and self.delivery.active
-                and self.delivery.windows.get(t.window) == t.pid)
+        if (t.window in self.destroyed or not self.delivery or not self.delivery.active
+                or self.delivery.windows.get(t.window) != t.pid):
+            return False
+        if starting:
+            # A shared RECORD context can predate a PID change drained during sync.
+            with self.connection() as d:
+                try:
+                    KeyDelivery.validate(d, t.window, t.pid)
+                except PermissionError:
+                    return False
+        return True
 
     def _sync_subscriptions(self, active, frozen):
         resuming = any(r.frozen and key not in frozen for key, r in self.readers.items())

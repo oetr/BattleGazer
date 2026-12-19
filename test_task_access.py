@@ -316,6 +316,48 @@ class TaskContracts(unittest.TestCase):
         access.monitor.record('mouse', 'scroll', 4)
         self.assertEqual(access.read(offer.owner, 'mouse')['events'], [('scroll', 4)])
 
+    def test_shared_verifier_rechecks_pid_before_completing_a_second_offer(self):
+        from Xlib import X
+
+        monitor = self.desktop.control_bridge.access.monitor
+        first = self.offline_input_task(Terms('mouse_read', operations=('scroll',)))
+        key = first.terms[1]
+        self.p.revoke_group('agent')
+        display = self.connect_input()
+        monitor.pid_atom, monitor.active_atom = 30, 31
+        with patch('input_monitor._pid', return_value=key.pid), self.record_client(Mock()):
+            self.assertIsNone(self.tasks.request_access(first.owner, []))
+        original = self.p.require(first.owner, key.kind)
+        spec = dict(kind='live', sources=[], monitor=0, code='def on_frame(ctx): pass',
+                    inputs=[dict(key.rule_data(), window=key.window, pid=key.pid)])
+        with patch.object(monitor, 'open', side_effect=ConnectionError('offline')):
+            owner = self.tasks.execute('task_start', dict(spec=spec))['id']
+        offer = self.p.pending[owner]
+        self.p.decision = Mock()
+        queued = []
+        display.pending_events.side_effect = lambda: len(queued)
+        display.next_event.side_effect = queued.pop
+        pids = iter((0, key.pid))
+
+        def changing_pid(d, window):
+            pid = next(pids, 0)
+            if pid == key.pid:
+                queued.append(Mock(type=X.PropertyNotify, atom=monitor.pid_atom,
+                                   window=Mock(id=key.window), send_event=False))
+            return pid
+
+        with patch('input_monitor._pid', side_effect=changing_pid):
+            self.p.apply_rules()
+        self.assertFalse(queued)
+        self.assertIs(self.p.pending[owner], offer)
+        self.assertIsNone(self.p.get(owner, key.kind))
+        self.assertIs(self.p.require(first.owner, key.kind), original)
+        self.p.decision.assert_not_called()
+        with patch('input_monitor._pid', return_value=key.pid):
+            self.assertIsNone(self.tasks.request_access(owner, []))
+        self.assertTrue(self.p.require(owner, key.kind).automatic)
+        self.p.decision.assert_called_once_with(owner, 'Granted')
+
     def test_record_client_refusal_preserves_unrelated_mouse_reader_and_queued_scroll(self):
         from Xlib.error import DisplayConnectionError
 
