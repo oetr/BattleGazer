@@ -2,11 +2,11 @@
 
 from textwrap import fill
 
-from PySide6.QtCore import Qt, QTimer, QUrl
+from PySide6.QtCore import QItemSelectionModel, Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import QListWidget, QPushButton, QSizePolicy, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QPushButton, QVBoxLayout, QWidget
 
-from conversation_panel import CheckBox, ConversationPanel, card, label, line
+from conversation_panel import CheckBox, ConversationPanel, SelectionList, card, label, line
 from permissions import AGENT
 from task_layers import PICTURES
 from task_messages import MAX_BYTES, MAX_PENDING
@@ -19,12 +19,6 @@ CAPABILITIES = {
 }
 
 
-class TaskList(QListWidget):
-    def minimumSizeHint(self):
-        # Even a single row should take just its own height, not Qt's scroll-area minimum.
-        return self.sizeHint()
-
-
 class TaskPanel(ConversationPanel):
     def __init__(self, tasks, overlay):
         super().__init__(overlay, 'Tasks')
@@ -35,11 +29,8 @@ class TaskPanel(ConversationPanel):
         layout.setContentsMargins(16, 10, 16, 10)
         layout.setSpacing(12)
         self.scroll.setWidget(body)
-        self.rows = TaskList()
-        # Size to all rows; only the outer panel should scroll.
-        self.rows.setSizeAdjustPolicy(QListWidget.SizeAdjustPolicy.AdjustToContents)
-        self.rows.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        self.rows.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.rows = SelectionList()
+        self.hint = label(layout, self.rows.hint, 'muted')
         layout.addWidget(self.rows)
         self.controls = card(layout)
         self.link_layout = QVBoxLayout()
@@ -82,11 +73,13 @@ class TaskPanel(ConversationPanel):
         self.selection = None
         self.pause.clicked.connect(lambda: self.change(action=self.pause.text().lower()))
         self.visibility.clicked.connect(lambda: self.change(action=self.visibility.text().lower()))
-        self.remove.clicked.connect(lambda: self.change(action="remove"))
+        self.marked = ()
+        self.remove.clicked.connect(self.remove_selected)
         self.restore.clicked.connect(lambda checked: self.change(restore=checked))
         self.pictures.setToolTip("Put PNG files in the local task pictures folder")
         self.pictures.clicked.connect(self.open_pictures)
         self.rows.currentRowChanged.connect(self.select_row)
+        self.rows.itemSelectionChanged.connect(self.refresh)
         self.timer = QTimer(self)
         self.toggle.destroyed.connect(self.timer.stop)
         self.timer.timeout.connect(self.refresh)
@@ -192,6 +185,18 @@ class TaskPanel(ConversationPanel):
         self.notice.setText(message)
         self.notice.setVisible(bool(message))
 
+    def remove_selected(self):
+        if self.tasks.desktop.control_bridge.cancelled.is_set():
+            return
+        try:
+            for identifier, revision in self.marked:
+                self.tasks.update(identifier, revision, {'action': 'remove'})
+        except ValueError as exc:
+            self.refresh()
+            self.show_notice(str(exc))
+            return
+        self.refresh()
+
     def change(self, **change):
         if self.selection and not self.tasks.desktop.control_bridge.cancelled.is_set():
             try:
@@ -212,21 +217,35 @@ class TaskPanel(ConversationPanel):
         role = Qt.ItemDataRole.UserRole
         current = self.rows.currentItem()
         selected = current.data(role) if current else None
+        marked = {item.data(role) for item in self.rows.selectedItems()}
+        if not self.rows.count() and entries:
+            marked.add(entries[0]['id'])
         self.rows.blockSignals(True)
         while self.rows.count() > len(entries):
             self.rows.takeItem(self.rows.count() - 1)
-        row = 0
+        row = None
         for i, t in enumerate(entries):
             if i == self.rows.count():
                 self.rows.addItem("")
             item = self.rows.item(i)
             item.setData(role, t["id"])
+            item.setSelected(t['id'] in marked)
             if selected == t["id"]:
                 row = i
             item.setText(f"{t['name']}     ·     {t['status'].capitalize()}")
-        self.rows.setCurrentRow(row)
+        if row is None and entries:
+            row = next((i for i, t in enumerate(entries) if t['id'] in marked), 0)
+            self.rows.setCurrentRow(row, QItemSelectionModel.SelectionFlag.NoUpdate)
+        elif row is not None and row != self.rows.currentRow():
+            self.rows.setCurrentRow(row, QItemSelectionModel.SelectionFlag.NoUpdate)
         self.rows.blockSignals(False)
+        targets = tuple((t['id'], t['revision']) for t in entries if t['id'] in marked)
+        if targets != self.marked:
+            self.remove.setDown(False)
+            self.marked = targets
         t = entries[row] if entries else None
+        count = len(targets)
+        self.hint.setVisible(len(entries) > 1)
         for widget in (self.rows, self.status, self.pause, self.visibility, self.remove, self.restore, self.more):
             widget.setVisible(bool(t))
         self.summary.setText(t['name'] if t else 'No background tasks')
@@ -241,7 +260,15 @@ class TaskPanel(ConversationPanel):
                     if active and t and t['id'] in (r.sender, r.recipient))
         self.show_links(tuple(rows))
         enabled = bool(t) and not tasks.desktop.control_bridge.cancelled.is_set()
-        self.remove.setEnabled(enabled)
+        self.remove.setText(f'Remove {count}' if count > 1 else 'Remove')
+        self.remove.setEnabled(enabled and bool(count))
+        enabled = enabled and count == 1 and t['id'] in marked
+        if count > 1:
+            self.summary.setText(f'{count} tasks selected')
+            self.status.clear()
+            self.access.setText('Remove stops the selected tasks and revokes their permissions and links.')
+            self.more.setChecked(False)
+        self.more.setEnabled(count == 1)
         self.restore.setEnabled(enabled)
         self.restore.setChecked(bool(t and t["restore"]))
         self.visibility.setEnabled(enabled and "draw" in t["permissions"])

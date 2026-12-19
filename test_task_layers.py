@@ -218,6 +218,32 @@ class LayerTests(unittest.TestCase):
         panel.remove.click()
         self.assertNotIn(last.id, self.manager.tasks)
 
+    def test_mark_tasks_with_clicks_and_drag_survives_refresh_and_rejects_stale_press(self):
+        self.desktop.control_bridge.cancelled = Event()
+        tasks = [self.manager.start(dict(kind='clock', name=str(i))) for i in range(6)]
+        panel = self.open_task_panel()
+        QTest.qWait(20)
+        rows = panel.rows
+        def point(i):
+            return rows.visualItemRect(rows.item(i)).center()
+        left = Qt.MouseButton.LeftButton
+        QTest.mousePress(rows.viewport(), left, pos=point(1))
+        QTest.mouseMove(rows.viewport(), point(2))
+        QTest.mouseRelease(rows.viewport(), left, pos=point(2))
+        self.assertEqual(len(rows.selectedItems()), 2)
+        QTest.mouseClick(rows.viewport(), left, Qt.KeyboardModifier.ShiftModifier, point(3))
+        QTest.mouseClick(rows.viewport(), left, Qt.KeyboardModifier.ControlModifier, point(5))
+        self.manager.update(tasks[0].id, 1, dict(action='remove'))
+        panel.refresh()
+        self.assertEqual(panel.remove.text(), 'Remove 4')
+        QTest.mousePress(panel.remove, left)
+        self.manager.update(tasks[1].id, 1, dict(action='hide'))
+        panel.refresh()
+        QTest.mouseRelease(panel.remove, left)
+        self.assertEqual(len(self.manager.tasks), 5)
+        panel.remove.click()
+        self.assertEqual(list(self.manager.tasks), [tasks[4].id])
+
     def test_native_panel_edits_and_only_opted_in_tasks_reload_on_matching_layout(self):
         root = Path(self.enterContext(TemporaryDirectory()))
         path = str(root / "settings.ini")

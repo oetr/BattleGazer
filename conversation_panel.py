@@ -5,7 +5,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QEvent, QSize, Qt, Signal
 from PySide6.QtGui import QShortcut
-from PySide6.QtWidgets import (QCheckBox, QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea, QSizePolicy,
+from PySide6.QtWidgets import (QCheckBox, QFrame, QHBoxLayout, QLabel, QListWidget, QPushButton, QScrollArea, QSizePolicy,
                                QVBoxLayout)
 
 
@@ -51,6 +51,27 @@ QLabel[role="active"] { color:#85e6af; font-weight:600; }
 QLabel[role="warning"] { color:#ffc579; font-weight:600; }
 QLabel[role="muted"] { color:#afc0d3; }
 '''.replace('CHECK_ICON', Path(__file__).with_name('assets').joinpath('check.svg').as_posix())
+
+
+class SelectionList(QListWidget):
+    hint = 'Drag or Shift-click for a range. Ctrl-click to add or remove individual rows.'
+
+    def __init__(self):
+        super().__init__()
+        self.setSelectionMode(self.SelectionMode.ExtendedSelection)
+        self.setToolTip(self.hint)
+        self.setAccessibleDescription(self.hint)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.setSizeAdjustPolicy(self.SizeAdjustPolicy.AdjustToContents)
+
+    def sizeHint(self):
+        size = super().sizeHint()
+        size.setHeight(min(size.height(), 640))
+        return size
+
+    def minimumSizeHint(self):
+        return self.sizeHint()
 
 
 class CheckBox(QCheckBox):
