@@ -47,9 +47,8 @@ class DesktopAccess:
             raise ValueError('Gaze tracking is not configured')
 
     def lost(self):
-        for owner, kind in list(self.store.grants):
-            if kind in INPUT:
-                self.store.revoke(owner, kind, 'Monitoring lost')
+        inputs = (g for (_, kind), g in self.store.grants.items() if kind in INPUT)
+        self.store.withdraw(inputs, 'Monitoring lost')
 
     def release(self, device):
         b = self.bridge

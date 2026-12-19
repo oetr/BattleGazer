@@ -314,6 +314,30 @@ class TaskContracts(unittest.TestCase):
         self.assertNotIn(task.id, self.p.pending)
         self.assertEqual(self.p.require(task.id, 'python').terms.total, 2)
 
+    def test_shared_disconnect_withdraws_all_inputs_before_notifying_either_owner(self):
+        from Xlib.error import ConnectionClosedError
+
+        access = self.desktop.control_bridge.access
+        offer = self.offline_input_task(Terms.parse(dict(kind='mouse_write', operations=['click'])))
+        self.p.revoke_group('agent')
+        reader = self.p.propose([Terms('mouse_read', operations=('scroll',))])
+        self.connect_input()
+        self.p.decide(reader, reader.terms)
+        seen = {}
+
+        def updated(owner, kind, event):
+            if event == 'Monitoring lost':
+                seen[owner] = self.p.get('agent', 'mouse_read'), self.p.get(offer.owner, 'mouse_write')
+                if owner == 'agent':
+                    raise RuntimeError('listener failed')
+
+        access.updated = updated
+        with patch('input_monitor._pid', side_effect=[0, ConnectionClosedError('server')]):
+            self.p.apply_rules()
+        self.assertEqual(seen, {'agent': (None, None), offer.owner: (None, None)})
+        self.assertIsNone(access.monitor.display)
+        self.assertIs(self.p.pending[offer.owner], offer)
+
     def test_scoped_pid_transport_failure_invalidates_mouse_but_wrong_pid_does_not(self):
         from Xlib.error import ConnectionClosedError
 

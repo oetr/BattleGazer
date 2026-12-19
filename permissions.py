@@ -436,24 +436,30 @@ class Permissions:
             remaining = missing()
             self._check_pending(pending, req.terms, remaining)
         except Exception as exc:
-            self._rollback((g for g in covered.values() if g.request is req), exc)
+            self.withdraw((g for g in covered.values() if g.request is req), 'Invalidated', error=exc)
             raise
         return remaining
 
-    def _rollback(self, grants, error):
+    def withdraw(self, grants, reason, *, error=None):
         # Detach the entire failed batch before a listener can re-enter or fail again.
         withdrawn = []
-        for grant in grants:
+        for grant in tuple(grants):
             key = grant.request.owner, grant.terms.kind
             if self.grants.get(key) is grant:
                 del self.grants[key]
-                self._record(grant.request, 'Invalidated', grant)
+                self._record(grant.request, reason, grant)
                 withdrawn.append(key)
+        failure = error
         for owner, kind in withdrawn:
             try:
-                self.changed(owner, kind, 'Invalidated')
+                self.changed(owner, kind, reason)
             except Exception as cleanup:
-                error.add_note(f'Failed to notify withdrawal of {kind}: {cleanup}')
+                if failure is None:
+                    failure = cleanup
+                else:
+                    failure.add_note(f'Failed to notify withdrawal of {kind}: {cleanup}')
+        if failure is not None and error is None:
+            raise failure
 
     @staticmethod
     def _cap(value, ceiling):
