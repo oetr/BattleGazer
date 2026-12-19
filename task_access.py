@@ -65,9 +65,17 @@ class TaskAccess:
         for task in self.tasks.values():
             self.cover_task(task)
 
+    def _implicit_terms(self, task):
+        request = self.permissions.pending.get(task.id)
+        if not request or request.revision != task.contract_revision:
+            return task.requirements
+        # A retry must not substitute the task maximum for a narrower open offer.
+        offered = {t.kind: t for t in request.terms}
+        return tuple(offered.get(t.kind, t) for t in task.requirements)
+
     def cover_task(self, task):
         if self.permissions.rules and task.requirements:
-            self.permissions.cover(task.requirements, task.id, task.contract_revision,
+            self.permissions.cover(self._implicit_terms(task), task.id, task.contract_revision,
                                    task.spec.get('name', task.kind))
 
     def current_request(self, request):
@@ -84,23 +92,24 @@ class TaskAccess:
         task = self.tasks[owner]
         if 'source_id' in task.spec and task.source_revision is None:
             raise ValueError('Callback source was removed')
-        needed = {t.kind: t for t in task.requirements}
         if not terms:
             self.permissions.expire()
-            terms = [t for k, t in needed.items()
-                     if (g := self.permissions.grants.get((owner, k))) is None or self.permissions.consumed(g)]
-            if not terms:
+            requested = [t for t in self._implicit_terms(task)
+                         if (g := self.permissions.grants.get((owner, t.kind))) is None or self.permissions.consumed(g)]
+            if not requested:
                 return None
-        requested = []
-        for term in terms:
-            ceiling = needed.get(term.kind)
-            if not ceiling:
-                raise ValueError('Change the task definition before requesting different capabilities')
-            if term != ceiling:
-                if term.kind not in ('task', 'capture', 'overlay', 'python') or term.window or term.monitor is not None:
-                    raise ValueError('Request the exact task input terms')
-                term = replace(ceiling, seconds=term.seconds, rate=term.rate, total=term.total)
-            requested.append(term)
+        else:
+            needed = {t.kind: t for t in task.requirements}
+            requested = []
+            for term in terms:
+                ceiling = needed.get(term.kind)
+                if not ceiling:
+                    raise ValueError('Change the task definition before requesting different capabilities')
+                if term != ceiling:
+                    if term.kind not in ('task', 'capture', 'overlay', 'python') or term.window or term.monitor is not None:
+                        raise ValueError('Request the exact task input terms')
+                    term = replace(ceiling, seconds=term.seconds, rate=term.rate, total=term.total)
+                requested.append(term)
         return self.permissions.propose(requested, owner, task.contract_revision, task.spec.get('name', task.kind),
                                         resume=resume)
 

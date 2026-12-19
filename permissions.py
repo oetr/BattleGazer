@@ -326,11 +326,19 @@ class Permissions:
             return
         # Devices that record people stay off until requested, even after a restart.
         self.cover([t for k, t in self.rules.items() if k not in ('microphone', 'gaze', 'task')])
-        for owner, req in list(self.pending.items()):
-            remaining = self.cover(req.terms, owner, req.revision, req.label)
-            if self.pending.get(owner) is req:
-                self._resolve_pending(req, set(req.terms) - set(remaining))
-        self.refresh_tasks()
+        requests = tuple(self.pending.values())
+        try:
+            for req in requests:
+                if self.pending.get(req.owner) is req:
+                    self.cover(req.terms, req.owner, req.revision, req.label)
+            self.refresh_tasks()
+        finally:
+            # Later tasks can recover or lose a shared device, even if refresh fails.
+            for req in requests:
+                if self.pending.get(req.owner) is req:
+                    grants, _ = self._coverage(req, native_watcher=False)
+                    self._resolve_pending(req, {t for t in req.terms
+                                                if t.kind in grants and self.active(grants[t.kind])})
 
     def _resolve_pending(self, request, covered):
         # Preserve the native offer's order and identity unless its contents change.

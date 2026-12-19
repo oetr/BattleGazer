@@ -144,6 +144,17 @@ class Contracts(unittest.TestCase):
         self.assertEqual(withdrawals, {'microphone': [], 'gaze': []})
         self.assertFalse(self.p.grants)
 
+    def test_later_task_refresh_can_withdraw_an_earlier_recovery(self):
+        read = Terms('keyboard_read', keys=('left',))
+        offer = self.p.propose([read])
+        decisions = []
+        self.p.decision = lambda *args: decisions.append(args)
+        self.p.refresh_tasks = lambda: self.p.revoke(AGENT, read.kind, 'Monitoring lost')
+        self.p.configure('custom', [read])
+        self.assertIs(self.p.pending[AGENT], offer)
+        self.assertFalse(decisions)
+        self.assertNotIn('Granted', [entry['event'] for entry in self.p.history])
+
     def test_offline_retry_preserves_history_until_saved_devices_recover(self):
         keyboard = Terms('keyboard_read', keys=('left',))
         mouse = Terms('mouse_read', operations=('scroll',))

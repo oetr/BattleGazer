@@ -260,6 +260,60 @@ class TaskContracts(unittest.TestCase):
             owner = self.tasks.execute('task_start', dict(spec=spec))['id']
         return self.p.pending[owner]
 
+    def test_task_refresh_reconciles_inputs_recovered_after_monitor_loss(self):
+        access = self.desktop.control_bridge.access
+        monitor = access.monitor
+        offer = self.offline_input_task(Terms('mouse_read', operations=('scroll',)))
+        self.p.revoke_group('agent')
+        self.p.decision = Mock()
+        self.disconnect_on_second_sync()
+        open_monitor = monitor.open
+
+        def reconnect():
+            if monitor.display is None:
+                self.connect_input()
+            open_monitor()
+
+        with patch.object(monitor, 'open', reconnect), patch('input_monitor._pid', return_value=0):
+            self.p.apply_rules()
+            monitor.record('mouse', 'scroll', 5)
+            self.assertEqual(access.read(offer.owner, 'mouse')['events'], [('scroll', 5)])
+            partial = self.p.pending[offer.owner]
+            self.assertEqual((partial.id, partial.terms), (offer.id, (offer.terms[1],)))
+            with self.assertRaises(ValueError):
+                self.p.decide(offer, [])
+            self.assertIs(self.tasks.request_access(offer.owner, []), partial)
+            self.p.decision.assert_not_called()
+
+        with patch('input_monitor._pid', return_value=partial.terms[0].pid), patch('input_monitor.KeyDelivery'):
+            self.p.apply_rules()
+            self.p.apply_rules()
+        self.assertNotIn(offer.owner, self.p.pending)
+        self.assertTrue(self.p.require(offer.owner, 'keyboard_read').automatic)
+        self.p.decision.assert_called_once_with(offer.owner, 'Granted')
+
+    def test_implicit_retry_and_refresh_preserve_narrow_offer(self):
+        self.enterContext(patch('live_tasks.LiveWorker'))
+        rules = [Terms('task'), Terms('overlay')]
+        self.p.configure('custom', rules)
+        task = self.tasks.start(dict(kind='live', sources=[], monitor=0, code='def on_frame(ctx): pass'))
+        offer = self.tasks.request_access(task.id, [Terms('python', total=2)])
+        self.assertIs(self.tasks.request_access(task.id, []), offer)
+        with self.assertRaisesRegex(ValueError, 'already pending'):
+            self.tasks.request_access(task.id, [Terms('python', total=3)])
+
+        def unavailable_once(term):
+            if term == offer.terms[0]:
+                self.p.prepare = prepare
+                raise ConnectionError('retry during refresh')
+            return prepare(term)
+
+        prepare = self.p.prepare
+        self.p.prepare = unavailable_once
+        self.p.configure('custom', [*rules, Terms('python')])
+        self.assertNotIn(task.id, self.p.pending)
+        self.assertEqual(self.p.require(task.id, 'python').terms.total, 2)
+
     def test_scoped_pid_transport_failure_invalidates_mouse_but_wrong_pid_does_not(self):
         from Xlib.error import ConnectionClosedError
 
