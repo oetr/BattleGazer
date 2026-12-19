@@ -24,6 +24,7 @@ class DesktopAccess:
         self.sandbox_timers = set()
         self.updated = lambda owner, kind, event: None
         p.prepare = self.prepare
+        p.admit = self.admit
         p.discard_preparation = self.refresh_inputs
         p.changed = self.changed
         p.decision = self.decision
@@ -45,6 +46,17 @@ class DesktopAccess:
                 raise ValueError('Unknown monitor')
         if t.kind == 'gaze' and not getattr(self.desktop, 'gaze_enabled', False):
             raise ValueError('Gaze tracking is not configured')
+
+    def admit(self, grant):
+        if grant.terms.kind != 'keyboard_read' or not grant.terms.window:
+            return True
+        tasks = self.bridge.tasks
+        task = tasks and tasks.tasks.get(grant.request.owner)
+        if task and task.kind == 'live' and task.status == 'running' and task.visible and tasks.permitted(task):
+            # Publishing an observation change cancels the worker's outstanding results.
+            self.refresh_inputs(starting=grant)
+            return grant.id in self.monitor.readers
+        return True
 
     def lost(self, inputs=None):
         if inputs is None:
@@ -108,9 +120,9 @@ class DesktopAccess:
         self.refresh_inputs(replacing=event == 'Replaced')
         self.updated(owner, kind, event)
 
-    def refresh_inputs(self, *, replacing=False):
+    def refresh_inputs(self, *, replacing=False, starting=None):
         p, tasks = self.store, self.bridge.tasks
-        if p.paused or not any(k in INPUT and g.enabled for (_, k), g in p.grants.items()):
+        if p.paused or starting is None and not any(k in INPUT and g.enabled for (_, k), g in p.grants.items()):
             if not replacing:
                 self.monitor.close()
             return
@@ -125,6 +137,8 @@ class DesktopAccess:
                 task = tasks.tasks.get(owner)
                 if task and task.status == 'failed' and task.visible and not task.waiting:
                     frozen.add(g.id)
+        if starting is not None:
+            active.append(starting)
         unavailable = self.monitor.subscribe(active, frozen=frozen)
         if unavailable:
             p.withdraw(unavailable, 'Unavailable')

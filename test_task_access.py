@@ -1072,6 +1072,47 @@ class TaskContracts(unittest.TestCase):
                          ['permission_decision', 'finished'])
         worker.submit.assert_called_once()
 
+    def test_unavailable_keyboard_retries_preserve_paid_callback_events_and_mail(self):
+        from Xlib.error import DisplayConnectionError
+
+        d = self.desktop
+        d.overlay.winId.return_value = 99
+        d.overlay.temporary_canvas = d.overlay.annotation_canvas = None
+        access = d.control_bridge.access
+        self.connect_input()
+        worker = self.enterContext(patch('live_tasks.LiveWorker')).return_value
+        callback = worker.submit.return_value = Future()
+        key = Terms('keyboard_read', keys=('left',))
+        mouse = Terms('mouse_read', operations=('scroll',))
+        pid = os.getpid() + 1
+        self.p.configure('custom', [Terms('task'), Terms('overlay'), Terms('python', total=1), mouse, key],
+                         messaging=['to_agent', 'wake'])
+        spec = dict(kind='live', sources=[], monitor=0, fps=1, delivery='immediate', code='def on_frame(ctx): pass',
+                    inputs=[mouse.rule_data(), dict(key.rule_data(), window=0x400001, pid=pid)])
+        with patch('input_monitor._pid', return_value=0):
+            owner = self.tasks.execute('task_start', dict(spec=spec))['id']
+        offer = self.p.pending[owner]
+        self.tasks.request_link(dict(sender=owner, recipient='agent', delivery='inbox'))
+        engine = self.tasks.live
+        engine.advance()
+        engine.pending[0].result(timeout=2)
+        engine.collect()
+        self.tasks.emit(self.tasks.tasks[owner], 'queued')
+        access.monitor.record('mouse', 'scroll', 5)
+        callback.set_result(([], 'finished', [], [dict(id='agent', message={'done': True})]))
+        with patch('input_monitor._pid', return_value=pid), \
+                patch('Xlib.display.Display', side_effect=DisplayConnectionError('secondary', 'refused')):
+            self.p.apply_rules()
+            self.assertIs(self.tasks.request_access(owner, offer.terms), offer)
+        self.assertIsNone(self.p.get(owner, key.kind))
+        self.assertEqual(access.read(owner, 'mouse')['events'], [('scroll', 5)])
+        self.app.processEvents()
+        self.assertEqual([e['event'] for e in self.tasks.events.take(time.monotonic())['events']],
+                         ['queued', 'finished'])
+        self.assertEqual([m['data'] for m in self.tasks.read_mail('agent')], [{'done': True}])
+        self.assertEqual(self.p.budgets['python'].count, 1)
+        worker.submit.assert_called_once()
+
     def test_automatic_write_renewal_keeps_last_callback_but_rejects_its_stale_tap(self):
         d = self.desktop
         d.overlay.winId.return_value = 99

@@ -265,6 +265,7 @@ class Permissions:
         self.decision = lambda owner, event: None
         self.current = lambda request: request.owner == AGENT
         self.prepare = lambda terms: None
+        self.admit = lambda grant: True
         self.discard_preparation = lambda: None
         self.cutoff = {}
 
@@ -427,28 +428,29 @@ class Permissions:
             except Exception:
                 continue  # Unavailable devices still need a native decision.
         # A shared backend can invalidate both earlier preparations and existing grants.
-        selected = {k: candidates[k] for k, valid in checks.items() if valid is None or valid()}
+        selected = {k for k, valid in checks.items() if valid is None or valid()}
         remaining = missing(selected)
         try:
             self._check_pending(pending, req.terms, remaining)
         except ValueError:
             self.discard_preparation()
             raise
-        if not pending:
-            for kind, t in candidates.items():
-                if kind not in selected:
-                    self._record(replace(req, terms=(t,)), 'Unavailable')
-        if not selected:
-            if candidates:
-                # No grant notification will reconcile a partially opened backend.
-                self.discard_preparation()
+        if not candidates:
             return remaining
         try:
-            for kind, t in selected.items():
-                covered[kind] = self._grant(req, t, automatic=True)
-            if owner != AGENT and selected.keys() <= WRITES:
+            activated = []
+            for kind, t in candidates.items():
+                if kind in selected and (grant := self._grant(req, t, automatic=True)):
+                    covered[kind] = grant
+                    activated.append(kind)
+                elif not pending:
+                    self._record(replace(req, terms=(t,)), 'Unavailable')
+            if not activated:
+                # No grant notification will reconcile a partially opened backend.
+                self.discard_preparation()
+            elif owner != AGENT and set(activated) <= WRITES:
                 # Device-only changes leave the worker's observations valid.
-                for kind in selected:
+                for kind in activated:
                     self.changed(owner, kind, 'Automatic')
             else:
                 self.changed(owner, None, 'Automatic')
@@ -567,8 +569,13 @@ class Permissions:
 
     def _grant(self, request, terms, *, automatic=False):
         key = request.owner, terms.kind
-        self.revoke(*key, 'Replaced')
         grant = Grant(uuid.uuid4().hex, request, terms, self.clock(), automatic or not terms.continuous, automatic)
+        if automatic:
+            # Admission can drain device events. Never displace a binding installed during that drain.
+            if not self.admit(grant) or key in self.grants or not self.current(request):
+                return None
+        else:
+            self.revoke(*key, 'Replaced')
         self.grants[key] = grant
         self._record(request, 'Automatic' if automatic else 'Allowed' if grant.enabled else 'Ready', grant)
         return grant
