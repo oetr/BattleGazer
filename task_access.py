@@ -300,7 +300,14 @@ class TaskAccess:
         task = self.tasks.get(owner)
         if not task or event == 'Pending' or event == 'Rejected':
             return
-        if event not in ('Granted', 'Partially granted', 'Started', 'Automatic', 'Allowed'):
+        if event == 'Consumed':
+            # Like final events, outgoing mail was authorized before the last use settled.
+            # A waiting task cannot accept new mail or produce another outbox.
+            if not self.permitted(task):
+                for route in list(self.links):
+                    if route.recipient == owner:
+                        self.decide_link(route, False)
+        elif event not in ('Granted', 'Partially granted', 'Started', 'Automatic', 'Allowed'):
             self.drop_links(owner)
         if task.detector and kind == 'keyboard_write':
             task.approved_at = None

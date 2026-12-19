@@ -889,14 +889,21 @@ class TaskContracts(unittest.TestCase):
         owner = self.tasks.execute('task_start', dict(spec=spec))['id']
         req = self.p.pending[owner]
         self.p.decide(req, [replace(t, total=1) if t.kind == 'python' else t for t in req.terms])
+        for args in [dict(sender=owner, recipient='agent', delivery='inbox'),
+                     dict(sender='agent', recipient=owner)]:
+            self.tasks.request_link(args)
+            self.tasks.decide_link(next(reversed(self.tasks.links)), True)
         engine = self.tasks.live
         engine.advance()
         engine.pending[0].result(timeout=2)
         engine.collect()
-        callback.set_result(([], 'finished', [['tap', ['x']]], []))
+        callback.set_result(([], 'finished', [['tap', ['x']]], [dict(id='agent', message={'done': True})]))
         self.app.processEvents()
         self.assertEqual(self.tasks.tasks[owner].usage, {'simulated': 1})
         self.assertNotIn((owner, 'python'), self.p.grants)
+        self.assertEqual([m['data'] for m in self.tasks.read_mail('agent')], [{'done': True}])
+        with self.assertRaisesRegex(ValueError, 'No approved'):
+            self.tasks.execute('task_send', dict(id=owner, message={}))
         self.assertEqual([e['event'] for e in self.tasks.events.take(time.monotonic())['events']],
                          ['permission_decision', 'finished'])
         worker.submit.assert_called_once()
