@@ -63,7 +63,6 @@ class TaskAccess:
         self.bus = MessageBus(self.clock, self.mail_ready)
         self.links = {}
         self.routes = {}
-        self.aliases = {}
         self.deferred = []
         self.automatic_links = set()
         self.excluded_pairs = set()
@@ -108,13 +107,13 @@ class TaskAccess:
                 except ValueError:
                     self.unlink(route)
 
-    def resolve(self, name, sender=None):
+    def resolve(self, name, sender=None, dispatch=None):
         if name == AGENT or name in self.tasks:
             return name
         if reserved_address(name):
             raise ValueError('Unknown task ID; check task_list')
-        if (sender, name) in self.aliases:
-            return self.aliases[sender, name]
+        if target := self.bus.alias_target(sender, name, dispatch):
+            return target
         matches = [t.id for t in self.tasks.values() if t.spec.get('name', t.kind).casefold() == name.casefold()]
         if len(matches) > 1:
             raise ValueError('Ambiguous task name; use an ID: ' + ', '.join(matches))
@@ -140,10 +139,7 @@ class TaskAccess:
             if vars(other) != vars(route):
                 raise ValueError('Revoke the existing link in Tasks first')
             return other
-        if route.alias:
-            if (route.sender, route.alias) in self.aliases:
-                raise ValueError('Alias already requested by this sender')
-            self.aliases[route.sender, route.alias] = route.recipient
+        self.bus.reserve_alias(route)
         self.routes[key] = route
         self.links[route] = False
         if self.link_covered(route):
@@ -214,8 +210,6 @@ class TaskAccess:
     def unlink(self, route):
         self.deferred = [d for d in self.deferred if route not in d.routes]
         del self.routes[route.sender, route.recipient, route.channel]
-        if route.alias:
-            del self.aliases[route.sender, route.alias]
         self.bus.disconnect(route)
         self.automatic_links.discard(route)
         del self.links[route]
@@ -335,7 +329,7 @@ class TaskAccess:
         for item in items:
             try:
                 if 'id' in item and item['id'] not in self.tasks and item['id'] != AGENT:
-                    item = dict(item, id=self.resolve(item['id'], task.id))
+                    item = dict(item, id=self.resolve(item['id'], task.id, dispatch))
                 result = self.bus.send(task.id, item, hops=hops, dispatch=dispatch)
             except ValueError:
                 # A full inbox or unavailable link must not stop animation or reveal other recipients.

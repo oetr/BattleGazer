@@ -879,6 +879,28 @@ class TaskContracts(unittest.TestCase):
         self.tasks.update(task.id, task.revision, dict(action='resume'))
         self.assertEqual(bridge.access.read(task.id, 'keyboard')['events'], [])
 
+    def test_revoked_callback_alias_cannot_fall_back_to_another_approved_task_name(self):
+        self.p.configure('custom', [Terms(k) for k in ('task', 'overlay', 'python')],
+                         messaging=['to_tasks', 'between_tasks'])
+        tasks = self.tasks
+        sender = tasks.start(dict(kind='custom_python', hook='on_message', code='def on_message(ctx): return {}'))
+        first = tasks.start(dict(kind='clock'))
+        other = tasks.start(dict(kind='clock', name='note'))
+        tasks.request_link(dict(sender=sender.id, recipient=first.id, alias='note'))
+        alias, = tasks.links
+        tasks.request_link(dict(sender=sender.id, recipient=other.id))
+        tasks.execute('task_send', dict(id=sender.id, message={}))
+        future = Future()
+        with patch.object(tasks.pool, 'submit', return_value=future):
+            tasks.schedule_callback(sender, time.monotonic())
+        tasks.decide_link(alias, False)
+        future.set_result(dict(outbox=[dict(id='note', message={'type': 'private'}),
+                                       dict(id=other.id, message={'type': 'public'})]))
+        tasks.collect_callbacks()
+        self.assertEqual([m['type'] for m in tasks.read_mail(other.id)], ['public'])
+        self.assertFalse(tasks.read_mail(first.id))
+        self.assertEqual(tasks.bus.boxes[sender.id].counts['blocked'], 1)
+
     def test_final_on_message_reply_survives_unrelated_link_and_settles_before_sleep(self):
         task = self.tasks.start(dict(kind='custom_python', hook='on_message', code='def on_message(ctx): return {}'))
         req = self.tasks.request_access(task.id, [])

@@ -121,6 +121,7 @@ class Dispatch:
     epoch: int
     sources: tuple
     hops: int
+    aliases: dict[str, Route]
 
 
 @dataclass(frozen=True)
@@ -234,17 +235,41 @@ class MessageBus:
         self.retries = OrderedDict()
         self.waiters = {}
 
+    def reserve_alias(self, route):
+        if not route.alias:
+            return
+        aliases = self.aliases.get(route.sender, {})
+        if route.alias in aliases:
+            if aliases[route.alias] is not route:
+                raise ValueError('Alias already requested by this sender')
+            return
+        # Replace rather than mutate the map retained by in-flight callbacks.
+        self.aliases[route.sender] = {**aliases, route.alias: route}
+
+    def alias_target(self, sender, name, dispatch=None):
+        route = self.aliases.get(sender, {}).get(name)
+        if dispatch is not None and dispatch.aliases.get(name) is not route:
+            raise ValueError('Message alias changed during callback')
+        return route.recipient if route else None
+
     def connect(self, route):
         targets = self.routes.setdefault((route.sender, route.channel), {})
-        if route.recipient in targets or route.alias and (route.sender, route.alias) in self.aliases:
-            raise ValueError('Message route or alias already in use')
+        if route.recipient in targets:
+            raise ValueError('Message route already in use')
+        self.reserve_alias(route)
         targets[route.recipient] = route
-        if route.alias:
-            self.aliases[route.sender, route.alias] = route.recipient
         self.epoch += 1
         self.approved[route] = self.epoch
 
     def disconnect(self, route):
+        # Pending offers also reserve aliases, without granting a route.
+        if route.alias and self.aliases.get(route.sender, {}).get(route.alias) is route:
+            aliases = self.aliases[route.sender].copy()
+            del aliases[route.alias]
+            if aliases:
+                self.aliases[route.sender] = aliases
+            else:
+                del self.aliases[route.sender]
         key = route.sender, route.channel
         targets = self.routes.get(key)
         if not targets or targets.get(route.recipient) is not route:
@@ -252,8 +277,6 @@ class MessageBus:
         del targets[route.recipient]
         if not targets:
             del self.routes[key]
-        if route.alias:
-            del self.aliases[route.sender, route.alias]
         self.rates.pop(route, None)
         self.boxes[route.recipient].cancel(route)
         del self.approved[route]
@@ -282,7 +305,8 @@ class MessageBus:
     def dispatch(self, owner, messages):
         # A worker may forward the whole batch, even without explicitly replying.
         receipts = [self.boxes[owner].receipts[m['id']] for m in messages or ()]
-        return Dispatch(self.epoch, tuple(r[0] for r in receipts), max((r[1] + 1 for r in receipts), default=0))
+        return Dispatch(self.epoch, tuple(r[0] for r in receipts), max((r[1] + 1 for r in receipts), default=0),
+                        self.aliases.get(owner, {}))
 
     def has_retry(self, key):
         now = self.clock()
@@ -296,7 +320,7 @@ class MessageBus:
         channel = item.get('channel')
         targets = self.routes.get((sender, channel), {})
         if not channel:
-            target = self.aliases.get((sender, item['id']), item['id'])
+            target = self.alias_target(sender, item['id'], dispatch) or item['id']
             targets = (targets[target],) if target in targets else ()
             if 'reply_to' in item:
                 receipt = self.boxes[sender].receipts.get(item['reply_to'])
