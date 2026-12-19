@@ -265,8 +265,13 @@ class LayerTests(unittest.TestCase):
         stale.click()
         self.assertTrue(self.manager.request_link(args)['pending'])
         button('Allow link').click()
-        self.manager.bus.send('agent', dict(id=task.id, message={}))
+        self.manager.bus.send('agent', dict(id=task.id, message={'private': 'secret'}))
+        panel.more.click()
+        panel.refresh()
+        self.assertIn('1/64 pending', panel.details.text())
+        self.assertNotIn('secret', panel.details.text())
         button('Revoke link').click()
+        self.assertIn('1 cancelled', panel.details.text())
         self.assertFalse(self.manager.bus.read(task.id))
 
     def test_native_inboxes_accept_only_typed_operations_and_never_change_definitions(self):

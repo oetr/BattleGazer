@@ -9,6 +9,7 @@ from PySide6.QtWidgets import QListWidget, QPushButton, QSizePolicy, QVBoxLayout
 from conversation_panel import CheckBox, ConversationPanel, card, label, line
 from permissions import AGENT
 from task_layers import PICTURES
+from task_messages import MAX_BYTES, MAX_PENDING
 
 
 CAPABILITIES = {
@@ -270,6 +271,14 @@ class TaskPanel(ConversationPanel):
                 if stats := t['metrics']:
                     description += (f"\n{stats['fps']} fps · {stats['render_ms']} ms · {stats['skipped']} skipped"
                                     f" · {stats['callbacks']} callbacks")
+            if box := tasks.bus.boxes.get(t['id']):
+                mail = box.stats(tasks.clock())
+                description += (f"\nInbox: {mail['pending']}/{MAX_PENDING} pending · {mail['bytes']}/{MAX_BYTES} bytes"
+                                f"\n{mail.get('delivered', 0)} delivered · {mail.get('sent', 0)} sent")
+                outcomes = [f'{mail[key]} {key}' for key in ('replaced', 'expired', 'cancelled', 'rejected',
+                                                              'blocked', 'unsupported') if mail.get(key)]
+                if outcomes:
+                    description += '\n' + ' · '.join(outcomes)
             if t['last_event']:
                 description += f"\nLast event: {t['last_event'].get('event', '—')}"
             if t["error"]:
