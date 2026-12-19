@@ -243,36 +243,43 @@ class TaskPanel(ConversationPanel):
         elif row is not None and row != self.rows.currentRow():
             self.rows.setCurrentRow(row, QItemSelectionModel.SelectionFlag.NoUpdate)
         self.rows.blockSignals(False)
-        targets = tuple((t['id'], t['revision']) for t in entries if t['id'] in marked)
+        # Ctrl-click can leave keyboard focus on an unselected row.
+        chosen = [t for t in entries if t['id'] in marked]
+        targets = tuple((t['id'], t['revision']) for t in chosen)
         if targets != self.marked:
             self.remove.setDown(False)
             self.marked = targets
-        t = entries[row] if entries else None
-        count = len(targets)
+        count = len(chosen)
+        t = chosen[0] if count == 1 else None
         self.hint.setVisible(len(entries) > 1)
-        for widget in (self.rows, self.status, self.pause, self.visibility, self.remove, self.restore, self.more):
+        self.rows.setVisible(bool(entries))
+        self.remove.setVisible(bool(count))
+        for widget in (self.status, self.pause, self.visibility, self.restore, self.more):
             widget.setVisible(bool(t))
-        self.summary.setText(t['name'] if t else 'No background tasks')
+        if t:
+            self.summary.setText(t['name'])
+            self.access.setText('  ·  '.join(CAPABILITIES.get(key, key) for key in t['permissions']))
+        elif count:
+            self.summary.setText(f'{count} tasks selected')
+            self.access.setText('Remove stops the selected tasks and revokes their permissions and links.')
+        elif entries:
+            self.summary.setText('No tasks selected')
+            self.access.setText('Select a task to see its details and controls.')
+        else:
+            self.summary.setText('No background tasks')
+            self.access.setText('Tasks created in the conversation will appear here.')
         self.status.setText(t['status'].capitalize() if t else '')
-        self.access.setText('  ·  '.join(CAPABILITIES.get(key, key) for key in t['permissions'])
-                            if t else 'Tasks created in the conversation will appear here.')
-        if not t or t['id'] != selected:
+        if not t or not self.selection or t['id'] != self.selection[0]:
             self.more.setChecked(False)
-        self.selection = (t["id"], t["revision"]) if t else None
+        self.selection = targets[0] if t else None
         rows = [(r, False) for r in pending]
         rows.extend((r, True) for r, active in tasks.links.items()
                     if active and t and t['id'] in (r.sender, r.recipient))
         self.show_links(tuple(rows))
-        enabled = bool(t) and not tasks.desktop.control_bridge.cancelled.is_set()
+        enabled = not tasks.desktop.control_bridge.cancelled.is_set()
         self.remove.setText(f'Remove {count}' if count > 1 else 'Remove')
         self.remove.setEnabled(enabled and bool(count))
-        enabled = enabled and count == 1 and t['id'] in marked
-        if count > 1:
-            self.summary.setText(f'{count} tasks selected')
-            self.status.clear()
-            self.access.setText('Remove stops the selected tasks and revokes their permissions and links.')
-            self.more.setChecked(False)
-        self.more.setEnabled(count == 1)
+        enabled = enabled and bool(t)
         self.restore.setEnabled(enabled)
         self.restore.setChecked(bool(t and t["restore"]))
         self.visibility.setEnabled(enabled and "draw" in t["permissions"])

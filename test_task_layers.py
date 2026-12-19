@@ -244,6 +244,23 @@ class LayerTests(unittest.TestCase):
         panel.remove.click()
         self.assertEqual(list(self.manager.tasks), [tasks[4].id])
 
+    def test_ctrl_deselect_keeps_details_and_actions_on_the_remaining_task(self):
+        self.desktop.control_bridge.cancelled = Event()
+        first, second = [self.manager.start(dict(kind='clock', name=name)) for name in ('First', 'Second')]
+        panel = self.open_task_panel()
+        self.app.processEvents()
+        rows = panel.rows
+        for _ in range(2):
+            QTest.mouseClick(rows.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ControlModifier,
+                             rows.visualItemRect(rows.item(1)).center())
+        panel.refresh()
+        self.assertEqual(panel.summary.text(), 'First')
+        panel.pause.click()
+        self.assertEqual(self.manager.tasks[first.id].status, 'paused')
+        panel.remove.click()
+        self.assertEqual(list(self.manager.tasks), [second.id])
+        self.assertFalse(panel.remove.isEnabled())
+
     def test_native_panel_edits_and_only_opted_in_tasks_reload_on_matching_layout(self):
         root = Path(self.enterContext(TemporaryDirectory()))
         path = str(root / "settings.ini")
