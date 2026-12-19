@@ -447,6 +447,8 @@ class Permissions:
             key = grant.request.owner, grant.terms.kind
             if self.grants.get(key) is grant:
                 del self.grants[key]
+                if reason == 'Revoked' and key[1] in self.rules:
+                    self.excluded.add(key)
                 self._record(grant.request, reason, grant)
                 withdrawn.append(key)
         failure = error
@@ -607,12 +609,8 @@ class Permissions:
         self.invalidate(owner)
 
     def revoke(self, owner, kind, reason='Revoked'):
-        grant = self.grants.pop((owner, kind), None)
-        if grant:
-            if reason == 'Revoked' and kind in self.rules:
-                self.excluded.add((owner, kind))
-            self._record(grant.request, reason, grant)
-            self.changed(owner, kind, reason)
+        if grant := self.grants.get((owner, kind)):
+            self.withdraw([grant], reason)
 
     def expire(self):
         now = self.clock()

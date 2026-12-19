@@ -45,6 +45,27 @@ class NativeConsent(unittest.TestCase):
         self.editor(QPushButton, 'Edit limits: ' + name).click()
         self.app.processEvents()
 
+    def test_bulk_revoke_detaches_marked_grants_and_rejects_only_selected_requests(self):
+        from conversation_panel import SelectionList
+        p = self.p
+        p.configure('custom', [Terms('overlay'), Terms('windows'), Terms('capture')])
+        p.propose([Terms('gaze')])
+        self.panel.open()
+        self.button('Select…').click()
+        self.app.processEvents()
+        rows = self.panel.findChild(SelectionList)
+        for i, modifier in enumerate((Qt.KeyboardModifier.NoModifier, Qt.KeyboardModifier.ShiftModifier,
+                                      Qt.KeyboardModifier.ControlModifier)):
+            item = rows.item((0, 1, 3)[i])
+            QTest.mouseClick(rows.viewport(), Qt.MouseButton.LeftButton, modifier, rows.visualItemRect(item).center())
+        observed = []
+        p.changed = lambda *args: observed.append(set(p.grants))
+        self.button('Revoke selected · 3').click()
+        self.assertEqual(observed[0], {(AGENT, 'capture')})
+        self.assertFalse(p.pending)
+        p.apply_rules()
+        self.assertEqual(set(p.grants), {(AGENT, 'capture')})
+
     def test_selected_access_follows_edits_including_activation_and_deselection(self):
         self.p.propose([self.tap, Terms('microphone')])
         self.panel.refresh()

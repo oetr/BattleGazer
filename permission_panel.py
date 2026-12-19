@@ -7,7 +7,7 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (QAbstractButton, QFormLayout, QFrame, QGridLayout, QHBoxLayout,
                                QLineEdit, QPushButton, QSpinBox, QVBoxLayout, QWidget)
 
-from conversation_panel import CheckBox, ConversationPanel, card, label, line, scale_type
+from conversation_panel import CheckBox, ConversationPanel, SelectionList, card, label, line, scale_type
 from permissions import AGENT, LIMITS, METERED, NAMES, OPERATIONS, WRITES, Terms, keyboard_keys
 
 
@@ -421,6 +421,7 @@ class PermissionPanel(ConversationPanel):
             self.tabs[page] = tab
         self.page = None
         self.group = 'Recipient'
+        self.marked = set()
         self.deferred = set()
         self.request_owner = None
         self.footer = None
@@ -443,6 +444,7 @@ class PermissionPanel(ConversationPanel):
 
     def deactivate(self):
         super().deactivate()
+        self.marked.clear()
         self.rule_drafts.clear()
         self.edit_mode = None
         self.page = self.detail = None
@@ -452,6 +454,7 @@ class PermissionPanel(ConversationPanel):
         self.deferred.update(g.id for g in self.store.grants.values() if not g.enabled)
 
     def show_page(self, page, detail=None, *, mode=None):
+        self.marked.clear()
         self.rule_drafts.clear()
         self.edit_mode = mode
         self.page, self.detail = page, detail
@@ -573,6 +576,8 @@ class PermissionPanel(ConversationPanel):
                 self.request(layout, request)
         elif page == 'History':
             self.history(layout)
+        elif page == 'Revoke':
+            self.revoke_selection(layout)
         elif ready:
             box = card(layout)
             label(box, permission_name(ready.terms.kind), 'title')
@@ -589,7 +594,7 @@ class PermissionPanel(ConversationPanel):
             self.overview(layout)
         layout.addStretch()
         for name, tab in self.tabs.items():
-            tab.setChecked(name == ('Overview' if page == 'Active' else page))
+            tab.setChecked(name == ('Overview' if page in ('Active', 'Revoke') else page))
         self.scroll.setWidget(body)
         self.scroll.updateGeometry()
         self.overlay.present(self)
@@ -615,9 +620,48 @@ class PermissionPanel(ConversationPanel):
             p.invalidate()
             self.show_page('Overview')
 
+        if not paused and self.page != 'Revoke' and (p.grants or p.pending):
+            self.button(row, 'Select…', lambda: self.show_page('Revoke')).setToolTip(
+                'Select permissions and requests to revoke together')
         revoke = self.button(row, 'Revoke all', clear, 'danger')
         revoke.setEnabled(bool(p.pending or p.grants or p.rules or p.settings is not None))
         revoke.setToolTip('Clear saved access in every profile, active grants and pending requests')
+
+    def revoke_selection(self, layout):
+        p = self.store
+        label(layout, 'Select permissions to revoke', 'heading')
+        label(layout, SelectionList.hint + ' Selected requests will be rejected. Saved rules stay in place; '
+              'revoked grants stay off for these recipients this session.', 'muted')
+        rows = SelectionList()
+        layout.addWidget(rows)
+        grants = tuple(p.grants.values())
+        requests = tuple(p.pending.values())
+        entries = [(g.id, f'{permission_name(g.terms.kind)} · {recipient(g.request)}') for g in grants]
+        entries.extend((r.id, f'Pending: {recipient(r)} · ' + ', '.join(permission_name(t.kind) for t in r.terms))
+                       for r in requests)
+        for i, (key, text) in enumerate(entries):
+            rows.addItem(text)
+            item = rows.item(i)
+            item.setData(Qt.ItemDataRole.UserRole, key)
+            item.setSelected(key in self.marked)
+
+        def apply():
+            p.withdraw([g for g in grants if g.id in self.marked], 'Revoked')
+            for req in requests:
+                if req.id in self.marked and p.pending.get(req.owner) is req:
+                    p.decide(req, [])
+            self.show_page('Overview')
+
+        bar = self.action_bar()
+        self.button(bar, 'Cancel', lambda: self.show_page('Overview'))
+        bar.addStretch()
+        revoke = self.button(bar, 'Revoke selected', apply, 'danger')
+        def selection():
+            self.marked = {item.data(Qt.ItemDataRole.UserRole) for item in rows.selectedItems()}
+            revoke.setEnabled(bool(self.marked))
+            revoke.setText(f'Revoke selected · {len(self.marked)}')
+        rows.itemSelectionChanged.connect(selection)
+        selection()
 
     def defer(self, obj):
         self.deferred.add(obj.id)
