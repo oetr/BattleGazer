@@ -31,6 +31,10 @@ def address(value):
     return isinstance(value, str) and 0 < len(value) <= 80 and value.isprintable() and bool(value.strip())
 
 
+def reserved_address(value):
+    return value == AGENT or bool(re.fullmatch('[a-fA-F0-9]{32}', value))
+
+
 def encode(value, *, sort_keys=False):
     return json.dumps(value, separators=(',', ':'), ensure_ascii=False, allow_nan=False, sort_keys=sort_keys).encode()
 
@@ -94,7 +98,7 @@ class Route:
         route = cls(**args)
         if route.sender == route.recipient:
             raise ValueError('Choose two different endpoints')
-        if route.alias and (route.channel or route.alias == AGENT or re.fullmatch('[a-f0-9]{32}', route.alias)):
+        if route.alias and (route.channel or reserved_address(route.alias)):
             raise ValueError('Only direct routes may use an alias distinct from endpoint IDs')
         if route.recipient == AGENT:
             if route.delivery not in WAKE:
@@ -280,6 +284,12 @@ class MessageBus:
         receipts = [self.boxes[owner].receipts[m['id']] for m in messages or ()]
         return Dispatch(self.epoch, tuple(r[0] for r in receipts), max((r[1] + 1 for r in receipts), default=0))
 
+    def has_retry(self, key):
+        now = self.clock()
+        while self.retries and now - next(iter(self.retries.values()))[0] >= TTL:
+            self.retries.popitem(last=False)
+        return key in self.retries
+
     def send(self, sender, item, *, hops=0, dispatch=None):
         validate_send(item, agent=sender == AGENT)
         now = self.clock()
@@ -305,14 +315,17 @@ class MessageBus:
             raise ValueError('No approved message route')
         key = item.get('key')
         if key:
-            while self.retries and now - next(iter(self.retries.values()))[0] >= TTL:
-                self.retries.popitem(last=False)
             # Bind retries to the actual approvals, not just a reusable alias or channel name.
             digest = hashlib.sha256(encode(item, sort_keys=True))
             for route in targets:
                 digest.update(self.approved[route].to_bytes(8, 'big'))
+            if item.get('wait_for_reply'):
+                reverse = self.routes.get((target, None), {}).get(sender)
+                if not reverse:
+                    raise ValueError('No approved reply route')
+                digest.update(self.approved[reverse].to_bytes(8, 'big'))
             signature = digest.digest()
-            if key in self.retries:
+            if self.has_retry(key):
                 _, original, result = self.retries[key]
                 if original != signature:
                     raise ValueError('Message key already used; choose a fresh key')

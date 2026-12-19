@@ -9,7 +9,7 @@ from threading import Event
 
 from desktop_control import capture_options
 from permissions import AGENT, WRITES, Terms
-from task_messages import MAX_BYTES, MAX_PENDING, NATIVE_EVENTS, TTL, Deferred, MessageBus, Route, encode
+from task_messages import MAX_BYTES, MAX_PENDING, NATIVE_EVENTS, TTL, Deferred, MessageBus, Route, encode, reserved_address
 
 
 def security_spec(spec):
@@ -111,6 +111,8 @@ class TaskAccess:
     def resolve(self, name, sender=None):
         if name == AGENT or name in self.tasks:
             return name
+        if reserved_address(name):
+            raise ValueError('Unknown task ID; check task_list')
         if (sender, name) in self.aliases:
             return self.aliases[sender, name]
         matches = [t.id for t in self.tasks.values() if t.spec.get('name', t.kind).casefold() == name.casefold()]
@@ -149,33 +151,33 @@ class TaskAccess:
         return route
 
     def send_agent(self, args):
-        if 'channel' in args:
-            return self.bus.send(AGENT, args)
-        target = self.resolve(args['id'], AGENT)
+        target = self.resolve(args['id'], AGENT) if 'id' in args else None
         if target == AGENT:
             raise ValueError('Choose a task recipient')
-        item = dict(args, id=target)
+        item = dict(args, id=target) if target else args
+        key = item.get('key')
+        self.expire_deferred()
+        if key:
+            for other in self.deferred:
+                if key == other.key:
+                    if other.body != encode(item, sort_keys=True):
+                        raise ValueError('Message key already used; choose a fresh key')
+                    return dict(pending=True, status='pending', queued=0, recipient=target, duplicate=True,
+                                expires_in_s=other.at + TTL - self.clock())
+        if not target:
+            return self.bus.send(AGENT, item)
+        if key and self.bus.has_retry(key):
+            return dict(self.bus.send(AGENT, item), recipient=target)
         routes = (self.ensure_route(Route(AGENT, target), implicit=True),)
         if item.get('wait_for_reply'):
             routes += (self.ensure_route(Route(target, AGENT, delivery='inbox'), implicit=True),)
         if all(self.links[r] for r in routes):
             return dict(self.bus.send(AGENT, item), recipient=target)
-        self.expire_deferred()
         body = encode(item, sort_keys=True)
-        key = item.get('key')
-        pending = dict(pending=True, status='pending', queued=0, recipient=target, expires_in_s=TTL)
-        if key:
-            for other in self.deferred:
-                if key == other.key:
-                    if other.routes != routes or other.body != body:
-                        raise ValueError('Message key already used; choose a fresh key')
-                    return dict(pending, duplicate=True, expires_in_s=other.at + TTL - self.clock())
-            if key in self.bus.retries and self.clock() - self.bus.retries[key][0] < TTL:
-                raise ValueError('Message key already used; choose a fresh key')
         if len(self.deferred) >= MAX_PENDING or sum(len(d.body) for d in self.deferred) + len(body) > MAX_BYTES:
             raise ValueError('Too many messages awaiting approval')
         self.deferred.append(Deferred(routes, self.clock(), key, body))
-        return pending
+        return dict(pending=True, status='pending', queued=0, recipient=target, expires_in_s=TTL)
 
     def expire_deferred(self):
         if self.deferred:

@@ -1139,6 +1139,20 @@ class TaskContracts(unittest.TestCase):
         self.tasks.decide_link(next(iter(self.tasks.links)), True)
         self.assertEqual(len(self.tasks.read_mail(task.id)), 1)
 
+    def test_no_name_fallback_for_removed_ids_or_retry_retargeting_during_approval(self):
+        self.p.configure('custom', [Terms('task'), Terms('overlay')], messaging=['to_tasks'])
+        old = self.tasks.start(dict(kind='clock'))
+        self.tasks.update(old.id, 1, dict(action='remove'))
+        replacement = self.tasks.start(dict(kind='clock', name=old.id))
+        send = self.tasks.send_agent
+        with self.assertRaisesRegex(ValueError, 'Unknown task ID'):
+            send(dict(id=old.id, message={}))
+        other = self.tasks.start(dict(kind='stopwatch'))
+        self.assertTrue(send(dict(id=other.id, key='busy', message={}, wait_for_reply=True))['pending'])
+        with self.assertRaisesRegex(ValueError, 'fresh key'):
+            send(dict(id=replacement.id, key='busy', message={}))
+        self.assertFalse(any(r.recipient == replacement.id for r in self.tasks.links))
+
     def test_links_need_native_approval_and_follow_security_contracts(self):
         task = self.stream(True).task
         args = dict(sender='agent', recipient=task.id)
