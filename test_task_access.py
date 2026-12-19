@@ -1114,6 +1114,25 @@ class TaskContracts(unittest.TestCase):
         self.p.invalidate()
         self.assertFalse(self.tasks.links)
 
+    def test_revoking_direct_link_preserves_approved_channel_and_mail_on_policy_refresh(self):
+        tasks = self.tasks
+        rules = [Terms('task'), Terms('overlay')]
+        self.p.configure('custom', rules, messaging=['to_tasks', 'channels'])
+        clock = tasks.start(dict(kind='clock'))
+        direct = dict(sender='agent', recipient=clock.id)
+        self.assertTrue(tasks.request_link(direct)['active'])
+        route, = tasks.links
+        self.assertTrue(tasks.request_link(dict(direct, channel='news'))['active'])
+        tasks.send_agent(dict(channel='news', message={'type': 'update'}))
+        tasks.decide_link(route, False)
+        self.p.configure('custom', rules, messaging=['to_tasks', 'channels'])
+        self.assertEqual([m['type'] for m in tasks.read_mail(clock.id)], ['update'])
+        self.assertTrue(tasks.request_link(direct)['pending'])
+        tasks.send_agent(dict(channel='news', message={}))
+        self.p.configure('custom', rules, messaging=['to_tasks'])
+        self.assertFalse(tasks.read_mail(clock.id))
+        self.assertEqual(list(tasks.links.values()), [False])
+
     def test_interface_lookup_and_ambiguous_names_do_not_leak_source_or_guess(self):
         api = dict(accepts=dict(set_text=dict(purpose='Update label', params=dict(text='string'), reply='ok')),
                    emits=['changed'])

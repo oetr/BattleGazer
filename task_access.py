@@ -85,12 +85,14 @@ class TaskAccess:
                 raise ValueError('Message links require running, authorized tasks')
 
     def link_covered(self, route):
+        # A revocation prevents new automatic links, not existing approvals for the same pair.
+        if route not in self.automatic_links and (route.sender, route.recipient) in self.excluded_pairs:
+            return False
         choices = self.permissions.messaging
         direction = ('to_tasks' if route.sender == AGENT else
                      'to_agent' if route.recipient == AGENT else 'between_tasks')
         return (direction in choices and (not route.channel or 'channels' in choices)
-                and (route.delivery not in ('immediate', 'batched') or 'wake' in choices)
-                and (route.sender, route.recipient) not in self.excluded_pairs)
+                and (route.delivery not in ('immediate', 'batched') or 'wake' in choices))
 
     def refresh_links(self, reset=False):
         if reset:
