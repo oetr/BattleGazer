@@ -25,6 +25,20 @@ class Messaging(unittest.TestCase):
         self.assertEqual([m['data']['text'] for m in self.bus.read('paper')], ['three', 'four'])
         self.assertEqual(self.bus.boxes['paper'].counts['replaced'], 1)
 
+    def test_dispatch_keeps_unchanged_targets_and_rejects_replaced_sources(self):
+        first = Route('paper', 'clock', channel='news')
+        self.bus.connect(first)
+        self.send('update')
+        dispatch = self.bus.dispatch('paper', self.bus.read('paper'))
+        self.bus.connect(Route('paper', 'late', channel='news'))
+        item = dict(channel='news', message={})
+        self.assertEqual(self.bus.send('paper', item, dispatch=dispatch)['rejected'], 1)
+        self.assertEqual(len(self.bus.read('clock')), 1)
+        self.assertFalse(self.bus.read('late'))
+        self.bus.disconnect(self.link)
+        with self.assertRaisesRegex(ValueError, 'withdrawn'):
+            self.bus.send('paper', item, dispatch=dispatch)
+
     def test_no_eviction_and_bounded_reads(self):
         for i in range(64):
             self.send(i)

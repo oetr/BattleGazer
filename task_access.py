@@ -240,18 +240,18 @@ class TaskAccess:
         self.permissions.expire()
         return self.bus.read(owner, on_delivery=on_delivery, waking=waking)
 
-    def send_outbox(self, task, version, items, *, hops=0):
+    def send_outbox(self, task, items, *, dispatch=None, hops=0):
         if not items:
             return
         self.permissions.expire()
         bridge = self.desktop.control_bridge
         if (bridge.stopped or bridge.cancelled.is_set() or self.tasks.get(task.id) is not task
-                or self.bus.versions[task.id] != version or not self.permitted(task)):
+                or not self.permitted(task)):
             return
         counts = self.bus.boxes[task.id].counts
         for item in items:
             try:
-                result = self.bus.send(task.id, item, hops=hops)
+                result = self.bus.send(task.id, item, hops=hops, dispatch=dispatch)
             except ValueError:
                 # A full inbox or unavailable link must not stop animation or reveal other recipients.
                 counts['blocked'] += 1

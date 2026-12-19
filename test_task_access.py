@@ -878,6 +878,26 @@ class TaskContracts(unittest.TestCase):
         self.tasks.update(task.id, task.revision, dict(action='resume'))
         self.assertEqual(bridge.access.read(task.id, 'keyboard')['events'], [])
 
+    def test_final_on_message_reply_survives_unrelated_link_and_settles_before_sleep(self):
+        task = self.tasks.start(dict(kind='custom_python', hook='on_message', code='def on_message(ctx): return {}'))
+        req = self.tasks.request_access(task.id, [])
+        self.p.decide(req, [replace(t, total=1) if t.kind == 'python' else t for t in req.terms])
+        self.p.configure('custom', [], messaging=['to_agent', 'to_tasks', 'channels'])
+        self.tasks.request_link(dict(sender='agent', recipient=task.id))
+        reverse = dict(sender=task.id, recipient='agent', delivery='inbox')
+        self.tasks.request_link(reverse)
+        mid = self.tasks.execute('task_send', dict(id=task.id, message={}))['message_id']
+        future = Future()
+        with patch.object(self.tasks.pool, 'submit', return_value=future):
+            self.tasks.schedule_callback(task, time.monotonic())
+        self.tasks.request_link(dict(reverse, channel='stats'))
+        future.set_result(dict(outbox=[dict(id='agent', reply_to=mid, message={'done': True})]))
+        self.tasks.collect_callbacks()
+        self.assertEqual(self.tasks.read_mail('agent')[0]['reply_to'], mid)
+        self.assertTrue(task.waiting)
+        self.assertNotIn((task.id, 'python'), self.p.grants)
+        self.assertFalse(any(route.recipient == task.id for route in self.tasks.links))
+
     def test_last_callback_delivers_without_buying_another_frame(self):
         d = self.desktop
         d.overlay.winId.return_value = 99

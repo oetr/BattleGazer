@@ -76,6 +76,13 @@ class Route:
 
 
 @dataclass(frozen=True)
+class Dispatch:
+    epoch: int
+    sources: tuple
+    hops: int
+
+
+@dataclass(frozen=True)
 class Letter:
     route: Route
     at: float
@@ -181,7 +188,8 @@ class MessageBus:
         self.routes = {}
         self.aliases = {}
         self.rates = defaultdict(Rate)
-        self.versions = Counter()
+        self.epoch = 0
+        self.approved = {}
         self.retries = OrderedDict()
 
     def connect(self, route):
@@ -191,7 +199,8 @@ class MessageBus:
         targets[route.recipient] = route
         if route.alias:
             self.aliases[route.sender, route.alias] = route.recipient
-        self.versions[route.sender] += 1
+        self.epoch += 1
+        self.approved[route] = self.epoch
 
     def disconnect(self, route):
         key = route.sender, route.channel
@@ -205,13 +214,11 @@ class MessageBus:
             del self.aliases[route.sender, route.alias]
         self.rates.pop(route, None)
         self.boxes[route.recipient].cancel(route)
-        self.versions[route.sender] += 1
-        self.versions[route.recipient] += 1
+        del self.approved[route]
 
     def forget(self, owner):
         self.boxes.pop(owner, None)
         self.rates.pop(owner, None)
-        self.versions.pop(owner, None)
 
     def read(self, recipient, *, on_delivery=None, waking=False):
         box = self.boxes.get(recipient)
@@ -219,14 +226,12 @@ class MessageBus:
             return []
         return box.read(self.clock(), on_delivery, waking)
 
-    def forward_hops(self, owner, messages):
-        if not messages:
-            return 0
-        # A worker can forward a batch with send/publish instead of explicitly replying.
-        receipts = self.boxes[owner].receipts
-        return 1 + max(receipts[m['id']][1] for m in messages)
+    def dispatch(self, owner, messages):
+        # A worker may forward the whole batch, even without explicitly replying.
+        receipts = [self.boxes[owner].receipts[m['id']] for m in messages or ()]
+        return Dispatch(self.epoch, tuple(r[0] for r in receipts), max((r[1] + 1 for r in receipts), default=0))
 
-    def send(self, sender, item, *, hops=0):
+    def send(self, sender, item, *, hops=0, dispatch=None):
         validate_send(item, agent=sender == AGENT)
         now = self.clock()
         channel = item.get('channel')
@@ -238,9 +243,15 @@ class MessageBus:
                 receipt = self.boxes[sender].receipts.get(item['reply_to'])
                 if not receipt or receipt[0].sender != target or now - receipt[2] >= TTL:
                     raise ValueError('Unknown or expired reply')
-                hops = receipt[1] + 1
+                hops = max(hops, receipt[1] + 1)
         else:
             targets = targets.values()
+        recipients = len(targets)
+        if dispatch:
+            if any(r not in self.approved or self.approved[r] > dispatch.epoch for r in dispatch.sources):
+                raise ValueError('Message source withdrawn')
+            targets = tuple(r for r in targets if self.approved[r] <= dispatch.epoch)
+            hops = max(hops, dispatch.hops)
         if not targets:
             raise ValueError('No approved message route')
         key = item.get('key')
@@ -248,7 +259,10 @@ class MessageBus:
             while self.retries and now - next(iter(self.retries.values()))[0] >= TTL:
                 self.retries.popitem(last=False)
             # Bind retries to the actual approvals, not just a reusable alias or channel name.
-            signature = hashlib.sha256(encode(item, sort_keys=True)).digest(), tuple(targets)
+            digest = hashlib.sha256(encode(item, sort_keys=True))
+            for route in targets:
+                digest.update(self.approved[route].to_bytes(8, 'big'))
+            signature = digest.digest()
             if key in self.retries:
                 _, original, result = self.retries[key]
                 if original != signature:
@@ -271,7 +285,7 @@ class MessageBus:
                     self.on_ready(route.recipient)
         if not queued:
             raise ValueError('Mailbox full or route rate limited')
-        result = dict(message_id=mid, queued=queued, rejected=len(targets) - queued)
+        result = dict(message_id=mid, queued=queued, rejected=recipients - queued)
         if key:
             self.retries[key] = now, signature, result.copy()
         return result

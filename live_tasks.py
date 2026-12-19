@@ -412,7 +412,7 @@ class LiveEngine(QObject):
             try:
                 self._layout()
                 stream.finish_callback()
-                self.manager.send_outbox(task, stream.mail_version, stream.outbox, hops=stream.mail_hops)
+                self.manager.send_outbox(task, stream.outbox, dispatch=stream.dispatch)
                 stream.outbox = []
                 if stream.intents:
                     self.manager.deliver(stream)
@@ -528,12 +528,11 @@ class LiveEngine(QObject):
                     if stream.cancelled or token.is_set() or time.monotonic() >= stream.expires:
                         continue
                     python = store.require(task.id, 'python')
-                    stream.mail_version = self.manager.bus.versions[task.id]
                     stream.submit(*submission, inputs)
                     store.sent(python)
                     for commit in on_delivery:
                         commit()
-                    stream.mail_hops = self.manager.bus.forward_hops(task.id, inputs.get('messages'))
+                    stream.dispatch = self.manager.bus.dispatch(task.id, inputs.get('messages'))
                 except Exception as exc:
                     self._failed(stream, exc)
                     continue

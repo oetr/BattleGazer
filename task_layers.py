@@ -504,7 +504,7 @@ class LayerTasks(TaskAccess, TaskManager):
                     items.append(dict(channel=channel, message=payload))
                 else:
                     items.extend(dict(id=target, message=payload) for target in targets)
-        self.send_outbox(task, self.bus.versions[task.id], items)
+        self.send_outbox(task, items)
 
     def native_messages(self):
         # Never call another handler from send(). Limit redraws to one per batch.
@@ -547,7 +547,7 @@ class LayerTasks(TaskAccess, TaskManager):
                 else:
                     task.asset, task.updated = image, self.wall()
                     self.refresh(task)
-            self.send_outbox(task, self.bus.versions[owner], replies)
+            self.send_outbox(task, replies)
 
     def schedule_callback(self, task, now):
         if task.id in self.inflight or len(self.inflight) >= 2:
@@ -561,6 +561,8 @@ class LayerTasks(TaskAccess, TaskManager):
         context = dict(elapsed_ms=round(task.seconds(now) * 1000), state=task.state)
         frame = source = None
         if spec["hook"] == "on_frame":
+            if not self.reserve(task, check_only=('python',)):
+                return
             frame = self.sample(task)
             if frame is None:
                 return
@@ -584,21 +586,21 @@ class LayerTasks(TaskAccess, TaskManager):
         if source:
             task.source_sequence = source.sequence
         job = TaskCallback(spec["code"], spec["hook"], context, frame)
-        job.mail_version = self.bus.versions[task.id]
+        job.grants = [self.permissions.get(task.id, k) for k in ('python', 'capture')]
         self.inflight[task.id] = task, job, self.pool.submit(job.invoke), token, source
         for commit in on_delivery:
             commit()
-        job.mail_hops = self.bus.forward_hops(task.id, mail)
+        job.dispatch = self.bus.dispatch(task.id, mail)
 
     def collect_callbacks(self):
         for identifier, (task, job, future, token, source) in list(self.inflight.items()):
             if not future.done():
                 continue
             del self.inflight[identifier]
-            if (job.cancelled.is_set() or token.is_set() or self.tasks.get(identifier) is not task or not self.permitted(task)
-                    or source is not None and self.tasks.get(source.id) is not source):
-                continue
             try:
+                if (job.cancelled.is_set() or token.is_set() or self.tasks.get(identifier) is not task
+                        or not self.permitted(task) or source is not None and self.tasks.get(source.id) is not source):
+                    continue
                 result = future.result()
                 image = task.asset
                 if "elements" in result:
@@ -613,9 +615,12 @@ class LayerTasks(TaskAccess, TaskManager):
                     self.refresh(task)
                 if "event" in result:
                     self.emit(task, result["event"])
-                self.send_outbox(task, job.mail_version, result.get('outbox'), hops=job.mail_hops)
+                self.send_outbox(task, result.get('outbox'), dispatch=job.dispatch)
             except Exception as exc:
                 self.fail(task, exc)
+            finally:
+                for grant in job.grants:
+                    self.permissions.finish(grant)
 
     def eligible_target(self, task):
         try:
