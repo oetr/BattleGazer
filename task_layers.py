@@ -17,7 +17,7 @@ from PySide6.QtCore import QPoint, QRect, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QImage, QImageReader, QPainter, QRegion
 
 from desktop_control import CANVAS_Z, DRAWINGS, MESSAGE_TOOLS, checked_screens
-from local_tasks import TaskManager, VISUAL, validate_command
+from local_tasks import LIST_SECTIONS, TaskManager, VISUAL, validate_command
 from permissions import AGENT
 from live_capture import list_windows
 from live_tasks import LiveEngine, validate_geometry
@@ -194,14 +194,20 @@ class LayerTasks(TaskAccess, TaskManager):
                 return self.request_link(args)
             if name == 'task_receive':
                 return dict(messages=self.read_mail(AGENT))
+            if 'id' in args:
+                args = dict(args, id=self.resolve(args['id'], AGENT))
             return self.bus.send(AGENT, args)
         # A source edit can advance a consumer's contract independently of its task revision.
-        previous = {key: t.contract_revision for key, t in self.tasks.items()}
+        previous = {key: t.contract_revision for key, t in self.tasks.items()} if name != 'task_list' else {}
         result = super().execute(name, args)
-        for item in result.get('tasks', [result]):
-            if not item.get('removed'):
-                item['permissions'] = [kind for (who, kind), g in self.permissions.grants.items()
-                                       if who == item['id'] and self.permissions.active(g)]
+        include = args.get('include', LIST_SECTIONS)
+        if 'permissions' in include:
+            items = {item['id']: item for item in result.get('tasks', [result]) if not item.get('removed')}
+            for item in items.values():
+                item['permissions'] = []
+            for (who, kind), grant in self.permissions.grants.items():
+                if who in items and self.permissions.active(grant):
+                    items[who]['permissions'].append(kind)
         retarget = (name == 'task_update' and result.get('kind') == 'live'
                     and {'monitor', 'monitors'}.intersection(args['change']))
         if name == 'task_start' or retarget or (name == 'task_update' and self.permissions.rules
@@ -212,15 +218,19 @@ class LayerTasks(TaskAccess, TaskManager):
         if name != 'task_list' and (request := self.permissions.pending.get(result['id'])):
             result['pending'] = request.id
         if name == "task_list":
-            result['links'] = [dict(vars(route), active=active) for route, active in self.links.items()]
-            for item in result['tasks']:
-                owner = item['id']
-                item['message_types'] = self.tasks[owner].message_types
-                if owner in self.bus.boxes:
-                    item['mailbox'] = self.bus.boxes[owner].stats(self.clock())
-            result["restore_errors"] = self.restore_errors
+            if 'links' in include:
+                owners = {item['id'] for item in result['tasks']}
+                result['links'] = [dict(vars(r), active=active) for r, active in self.links.items()
+                                   if r.sender in owners or r.recipient in owners]
+            if 'messages' in include:
+                for item in result['tasks']:
+                    if box := self.bus.boxes.get(item['id']):
+                        item['mailbox'] = box.stats(self.clock())
             if args.get("windows"):
                 result["windows"] = list_windows()
+            if 'assets' not in include:
+                return result
+            result["restore_errors"] = self.restore_errors
             result["canvas_z"] = dict(getattr(self.desktop.overlay, "canvas_z", CANVAS_Z))
             result["pictures"] = sorted(p.name for p in PICTURES.glob("*.png")
                                         if not p.is_symlink() and p.is_file())[:100]
@@ -524,7 +534,9 @@ class LayerTasks(TaskAccess, TaskManager):
             text = None
             for msg in messages:
                 kind, data = msg['type'], msg['data']
-                if kind == 'get_status' and not data:
+                if kind == 'ping' and not data:
+                    replies.append(dict(id=msg['sender'], reply_to=msg['id'], message=dict(type='pong')))
+                elif kind == 'get_status' and not data:
                     status = dict(type='status', status=task.display_status, elapsed_ms=round(task.seconds(self.clock()) * 1000))
                     replies.append(dict(id=msg['sender'], reply_to=msg['id'], message=status))
                 elif kind == 'reset' and kind in operations and not data:

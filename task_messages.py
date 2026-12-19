@@ -25,6 +25,10 @@ def identifier(value):
     return isinstance(value, str) and bool(re.fullmatch(r'[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}', value))
 
 
+def address(value):
+    return isinstance(value, str) and 0 < len(value) <= 80 and value.isprintable() and bool(value.strip())
+
+
 def encode(value, *, sort_keys=False):
     return json.dumps(value, separators=(',', ':'), ensure_ascii=False, allow_nan=False, sort_keys=sort_keys).encode()
 
@@ -35,7 +39,7 @@ def validate_send(item, *, agent=False):
         fields.add('key')
     if (not isinstance(item, dict) or set(item) - fields or ('id' in item) == ('channel' in item)
             or 'reply_to' in item and 'channel' in item
-            or not all(identifier(v) for k, v in item.items() if k != 'message')):
+            or not all(address(v) if k == 'id' else identifier(v) for k, v in item.items() if k != 'message')):
         raise ValueError('Specify one id or channel, and optional short identifiers')
     msg = item.get('message')
     if not isinstance(msg, dict) or not identifier(msg.get('type', 'message')) or len(encode(msg)) > 4096:
@@ -60,7 +64,7 @@ class Route:
     @classmethod
     def parse(cls, args):
         if (not isinstance(args, dict) or not {'sender', 'recipient'} <= set(args) <= set(cls.__annotations__)
-                or not all(map(identifier, args.values()))):
+                or not all(address(v) if k in ('sender', 'recipient') else identifier(v) for k, v in args.items())):
             raise ValueError('Specify sender and recipient IDs and optional channel, alias or delivery')
         route = cls(**args)
         if route.sender == route.recipient:

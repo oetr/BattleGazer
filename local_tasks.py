@@ -14,12 +14,13 @@ from screen_tools import TaskDetector, WATCHERS, validate_watcher
 from live_spec import validate_live
 from python_sandbox import validate_script
 from task_callbacks import HOOKS, validate_state
-from task_messages import Route, validate_send
+from task_messages import Route, address, encode, identifier, validate_send
 
 
 VISUAL = ("clock", "countdown", "stopwatch", "drawing", "picture")
 PLACEMENT = {"monitor", "anchor", "offset", "z_index"}
-LIVE_CHANGE = {"monitor", "monitors", "output", "sources", "views", "code", "sync", "fps", "z_index", "inputs", "simulate"}
+LIVE_CHANGE = {"monitor", "monitors", "output", "sources", "views", "code", "sync", "fps", "z_index", "inputs", "simulate", "interface"}
+LIST_SECTIONS = ('status', 'permissions', 'details', 'messages', 'links', 'assets')
 ANCHORS = ("top_left", "top_right", "bottom_left", "bottom_right", "center", "pointer")
 DELIVERY = ("local", "immediate", "batched")
 MAX_EVENTS = 128
@@ -32,8 +33,21 @@ def integer(value, field, low, high):
 
 
 def label(value, field):
-    if not isinstance(value, str) or not value.strip() or len(value) > 80 or not value.isprintable():
+    if not address(value):
         raise ValueError(f"{field} must be 1..80 printable characters")
+
+
+def validate_interface(value):
+    if (not isinstance(value, dict) or set(value) - {'accepts', 'emits'} or len(encode(value)) > 4096
+            or not isinstance(value.get('accepts', {}), dict) or not isinstance(value.get('emits', []), list)
+            or not all(map(identifier, value.get('emits', [])))):
+        raise ValueError('Expected interface with accepts object and emits list, up to 4096 bytes')
+    for name, info in value.get('accepts', {}).items():
+        if (not identifier(name) or not isinstance(info, dict) or set(info) - {'purpose', 'params', 'reply'}
+                or not isinstance(info.get('params', {}), dict)
+                or not all(identifier(k) and address(v) for k, v in info.get('params', {}).items())
+                or not all(address(v) for k, v in info.items() if k != 'params')):
+            raise ValueError('Describe each accepted type with optional purpose, params and reply')
 
 
 def validate_spec(spec, profile, python_enabled=False):
@@ -51,6 +65,9 @@ def validate_spec(spec, profile, python_enabled=False):
         validate_z_index(spec.get("z_index", TASK_Z))
     if kind == "live":
         allowed.update(validate_live(spec, python_enabled))
+    if 'code' in spec and 'interface' in spec:
+        allowed.add('interface')
+        validate_interface(spec['interface'])
     if custom:
         allowed.update(("monitor", "code", "hook", "fps"))
         validate_script(spec.get("code"), 1)
@@ -115,8 +132,16 @@ def validate_command(name, args, profile, python_enabled=False):
         return
     if name == 'task_receive' and not args:
         return
-    if name == "task_list" and (not args or (profile is ToolProfile.DESKTOP and set(args) == {"windows"}
-                                             and type(args["windows"]) is bool)):
+    if name == 'task_list':
+        include = args.get('include', [])
+        if (set(args) - {'query', 'include', 'offset', 'limit', 'windows'} or not isinstance(include, list)
+                or any(k not in LIST_SECTIONS for k in include)
+                or 'windows' in args and (profile is not ToolProfile.DESKTOP or type(args['windows']) is not bool)):
+            raise ValueError('Invalid task list fields')
+        if 'query' in args:
+            label(args['query'], 'query')
+        integer(args.get('offset', 0), 'offset', 0, 2**53)
+        integer(args.get('limit', 50), 'limit', 1, 100)
         return
     if name == "task_start" and set(args) in ({"spec"}, {"spec", "key"}):
         if "key" in args:
@@ -193,8 +218,8 @@ class Task:
     @property
     def message_types(self):
         if 'code' in self.spec:
-            return ['script']
-        operations = ['get_status']
+            return list(self.spec.get('interface', {}).get('accepts', {})) or ['script']
+        operations = ['get_status', 'ping']
         if self.kind in ('stopwatch', 'countdown'):
             operations.append('reset')
         if self.kind == 'drawing' and any(e['type'] == 'text' for e in self.spec['elements']):
@@ -389,10 +414,37 @@ class TaskManager:
         self.changed(old, task)
         return task
 
+    def list_tasks(self, args):
+        query = args.get('query', '').casefold()
+        include = args.get('include', LIST_SECTIONS)
+        offset, limit = args.get('offset', 0), args.get('limit', 50)
+        matches = [t for t in self.tasks.values() if not query or query in t.id or query in t.kind
+                   or query in t.spec.get('name', '').casefold()]
+        items = []
+        now = self.clock()
+        for task in matches[offset:offset + limit]:
+            item = dict(id=task.id, revision=task.revision, kind=task.kind, name=task.spec.get('name', task.kind))
+            if 'details' in include:
+                item.update(task.describe(now))
+                item.pop('permissions')
+            elif 'status' in include:
+                item.update(status=task.display_status, visible=task.visible, failed=bool(task.error))
+                if task.metrics:
+                    item['metrics'] = task.metrics.copy()
+            if 'messages' in include:
+                item['message_types'] = task.message_types
+                if 'interface' in task.spec:
+                    item['untrusted_interface'] = task.spec['interface']
+            items.append(item)
+        result = dict(tasks=items, total=len(matches), dropped=self.events.dropped)
+        if offset + limit < len(matches):
+            result['next_offset'] = offset + limit
+        return result
+
     def execute(self, name, args):
         validate_command(name, args, self.profile, self.python_enabled)
         if name == "task_list":
-            return dict(tasks=[t.describe(self.clock()) for t in self.tasks.values()], dropped=self.events.dropped)
+            return self.list_tasks(args)
         if name == "task_start":
             task = self.start(**args)
         elif name == 'task_update':

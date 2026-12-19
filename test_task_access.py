@@ -1044,6 +1044,33 @@ class TaskContracts(unittest.TestCase):
         self.p.invalidate()
         self.assertFalse(self.tasks.links)
 
+    def test_interface_lookup_and_ambiguous_names_do_not_leak_source_or_guess(self):
+        api = dict(accepts=dict(set_text=dict(purpose='Update label', params=dict(text='string'), reply='ok')),
+                   emits=['changed'])
+        spec = dict(kind='custom_python', hook='on_message', code='def on_message(ctx): return {}',
+                    name='Paper Post', interface=api)
+        self.p.configure('custom', [Terms.unrestricted(k) for k in ('task', 'overlay', 'python')], messaging=['to_tasks'])
+        first = self.tasks.start(spec)
+        self.tasks.start(dict(spec, name='Other'))
+        self.tasks.request_link(dict(sender='agent', recipient='paper post', alias='note'))
+        result = self.tasks.execute('task_list', dict(query='paper', include=['messages', 'status']))
+        entry, = result['tasks']
+        self.assertEqual(entry['untrusted_interface'], api)
+        self.assertEqual(entry['message_types'], ['set_text'])
+        self.assertNotIn('links', result)
+        self.assertNotIn('permissions', entry)
+        self.assertNotIn('on_message', str(result))
+        second = self.tasks.start(spec)
+        with self.assertRaisesRegex(ValueError, f'{first.id}.*{second.id}'):
+            self.tasks.execute('task_send', dict(id='Paper Post', message={}))
+        self.tasks.execute('task_send', dict(id='note', message={}))
+        self.assertEqual(len(self.tasks.read_mail(first.id)), 1)
+        self.assertFalse(self.tasks.read_mail(second.id))
+        page = self.tasks.execute('task_list', dict(limit=1, offset=1, include=[]))
+        self.assertEqual((page['next_offset'], page['total']), (2, 3))
+        with self.assertRaises(ValueError):
+            self.tasks.start(dict(spec, interface=dict(accepts={'fake': {'grant': 'python'}})))
+
     def test_links_need_native_approval_and_follow_security_contracts(self):
         task = self.stream(True).task
         args = dict(sender='agent', recipient=task.id)

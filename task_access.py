@@ -102,8 +102,23 @@ class TaskAccess:
                 except ValueError:
                     self.unlink(route)
 
+    def resolve(self, name, sender=None):
+        if name == AGENT or name in self.tasks:
+            return name
+        if sender:
+            for route in self.links:
+                if route.sender == sender and route.alias == name:
+                    return route.recipient
+        matches = [t.id for t in self.tasks.values() if t.spec.get('name', t.kind).casefold() == name.casefold()]
+        if len(matches) > 1:
+            raise ValueError('Ambiguous task name; use an ID: ' + ', '.join(matches))
+        if not matches:
+            raise ValueError('Unknown task; check task_list')
+        return matches[0]
+
     def request_link(self, args):
-        route = Route.parse(args)
+        sender = self.resolve(args['sender'])
+        route = Route.parse(dict(args, sender=sender, recipient=self.resolve(args['recipient'], sender)))
         self.check_endpoints(route)
         for other, active in self.links.items():
             if other.sender != route.sender:
@@ -251,6 +266,8 @@ class TaskAccess:
         counts = self.bus.boxes[task.id].counts
         for item in items:
             try:
+                if 'id' in item and item['id'] not in self.tasks and item['id'] != AGENT:
+                    item = dict(item, id=self.resolve(item['id'], task.id))
                 result = self.bus.send(task.id, item, hops=hops, dispatch=dispatch)
             except ValueError:
                 # A full inbox or unavailable link must not stop animation or reveal other recipients.
