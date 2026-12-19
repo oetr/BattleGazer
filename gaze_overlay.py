@@ -899,6 +899,8 @@ class DesktopControlBridge(QObject):
                 if command == "take_task_events":
                     self.permissions.expire()
                     response = {"ok": True, **self.tasks.events.take(time.monotonic())}
+                    if messages := self.tasks.read_mail(AGENT, waking=True):
+                        response['messages'] = messages
                 else:
                     response = {"ok": True, **self.tasks.execute(command, request.get("arguments"))}
             elif command == "finish_mouse_turn":

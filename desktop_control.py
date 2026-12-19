@@ -33,7 +33,8 @@ CONVERSATION_COMMANDS = frozenset({
     "status", "conversation_event", "conversation_metadata", "take_typed_messages",
     "microphone_state", "speech_events", "acknowledge_speech",
 })
-TASK_TOOLS = frozenset({"task_start", "task_list", "task_update"})
+MESSAGE_TOOLS = frozenset({'task_link', 'task_send', 'task_receive'})
+TASK_TOOLS = frozenset({"task_start", "task_list", "task_update"}) | MESSAGE_TOOLS
 PERMISSION_TOOLS = frozenset({'request_permissions', 'permission_status', 'restrict_permission', 'read_input'})
 _COMPANION_GUI_ACTIONS = TASK_TOOLS | {"mute_microphone", "draw_overlay", "clear_overlays"}
 _COMPANION_ACTIONS = _COMPANION_GUI_ACTIONS | {"thinking_about", "set_status"}

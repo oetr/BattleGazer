@@ -77,6 +77,22 @@ class Messaging(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.bus.send('paper', reply)
 
+    def test_batched_wake_preserves_each_payload_and_does_not_consume_silent_mail(self):
+        self.bus.connect(Route('timer', 'agent', delivery='batched'))
+        self.bus.connect(Route('other', 'agent', delivery='inbox'))
+        self.bus.send('other', dict(id='agent', message={}))
+        for i in range(9):
+            self.bus.send('timer', dict(id='agent', message={'number': i}))
+        self.now = 4.99
+        self.assertFalse(self.bus.read('agent', waking=True))
+        self.now = 5
+        wake = self.bus.read('agent', waking=True)
+        self.assertEqual([m['data']['number'] for m in wake], list(range(9)))
+        for _ in range(10):
+            self.bus.send('timer', dict(id='agent', message={}))
+        self.assertEqual(len(self.bus.read('agent', waking=True)), 10)
+        self.assertEqual([m['sender'] for m in self.bus.read('agent')], ['other'])
+
     def test_flood_isolated_to_route_and_sender(self):
         self.bus.connect(Route('agent', 'other'))
         for i in range(360):

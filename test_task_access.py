@@ -969,6 +969,34 @@ class TaskContracts(unittest.TestCase):
         self.p.invalidate(owner)
         self.assertFalse(self.tasks.live.streams)
 
+    def test_agent_bridge_never_accepts_an_inbox_selector_or_forged_sender(self):
+        bridge = self.desktop.control_bridge
+        task = self.stream(True).task
+
+        def send(command, **args):
+            request = dict(command=command, generation=bridge.generation, arguments=args)
+            env = dict(request=request, done=Event(), expired=Event(), generation=bridge.generation,
+                       cancelled=bridge.cancelled)
+            bridge.execute(env)
+            return env['response']
+
+        self.assertTrue(send('task_link', sender='agent', recipient=task.id)['pending'])
+        self.assertFalse(send('task_send', id=task.id, message={})['ok'])
+        self.tasks.decide_link(next(iter(self.tasks.links)), True)
+        self.assertFalse(send('task_send', id=task.id, message={}, sender='other')['ok'])
+        self.assertEqual(send('task_send', id=task.id, message={'private': 'body'})['queued'], 1)
+        self.assertFalse(send('task_receive', id=task.id)['ok'])
+        self.assertEqual(send('task_receive')['messages'], [])
+        self.assertNotIn('private', str(send('task_list')))
+        self.assertEqual(self.tasks.read_mail(task.id)[0]['data'], {'private': 'body'})
+        for delivery in ('inbox', 'immediate'):
+            send('task_link', sender=task.id, recipient='agent', delivery=delivery, channel=delivery)
+            self.tasks.decide_link(next(reversed(self.tasks.links)), True)
+            self.tasks.bus.send(task.id, dict(channel=delivery, message={'type': delivery}))
+        self.assertEqual([m['type'] for m in send('take_task_events')['messages']], ['immediate'])
+        self.assertNotIn('messages', send('take_task_events'))
+        self.assertEqual([m['type'] for m in send('task_receive')['messages']], ['inbox'])
+
     def test_links_need_native_approval_and_follow_security_contracts(self):
         task = self.stream(True).task
         args = dict(sender='agent', recipient=task.id)

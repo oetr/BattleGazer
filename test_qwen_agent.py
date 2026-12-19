@@ -45,7 +45,8 @@ class QwenAgentTests(unittest.TestCase):
 
         for profile, expected in (
             (ToolProfile.COMPANION, {"listen", "thinking_about", "mute_microphone", "draw_overlay",
-                                     "clear_overlays", "set_status", "task_start", "task_list", "task_update"}),
+                                     "clear_overlays", "set_status", "task_start", "task_list", "task_update",
+                                     "task_link", "task_send", "task_receive"}),
             (ToolProfile.CHAT, {"listen"}),
         ):
             expected.update({'request_permissions', 'permission_status', 'restrict_permission'})
@@ -138,6 +139,23 @@ class QwenAgentTests(unittest.TestCase):
         self.assertNotIn('windows', tools['task_list'])
         self.assertNotIn('monitors', tools['task_start']['spec']['properties'])
         self.assertNotIn('live', tools['task_start']['spec']['properties']['kind']['enum'])
+
+    def test_addressed_mail_only_reaches_the_next_inference(self):
+        packet = dict(type='task_events', events=[], dropped=0, messages=[dict(sender='note', data='private-wake')])
+        seen, history = [], []
+        call = dict(id='inbox', function=dict(name='run_tools', arguments=json.dumps(dict(
+            mode='sequential', calls=[dict(name='task_receive', arguments={})]))))
+
+        def ask(messages, tools):
+            seen.append(json.dumps(messages))
+            return {'tool_calls': [call]} if len(seen) == 1 else {'content': 'Done.'}
+
+        run_turn(history, ask, lambda name, args: dict(ok=True, messages=[dict(data='private-inbox')]),
+                 task_packet=packet)
+        self.assertIn('private-wake', seen[0])
+        self.assertNotIn('private-wake', seen[1])
+        self.assertIn('private-inbox', seen[1])
+        self.assertNotIn('private-', json.dumps(history))
 
     def test_idle_task_event_wakes_one_normal_turn_without_faking_typed_input(self):
         seen, published = [], []

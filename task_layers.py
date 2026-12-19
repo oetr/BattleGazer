@@ -16,8 +16,9 @@ import numpy as np
 from PySide6.QtCore import QPoint, QRect, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QImage, QImageReader, QPainter, QRegion
 
-from desktop_control import CANVAS_Z, DRAWINGS, checked_screens
-from local_tasks import TaskManager, VISUAL
+from desktop_control import CANVAS_Z, DRAWINGS, MESSAGE_TOOLS, checked_screens
+from local_tasks import TaskManager, VISUAL, validate_command
+from permissions import AGENT
 from live_capture import list_windows
 from live_tasks import LiveEngine, validate_geometry
 from task_callbacks import TaskCallback
@@ -186,6 +187,14 @@ class LayerTasks(TaskAccess, TaskManager):
         return compact
 
     def execute(self, name, args):
+        if name in MESSAGE_TOOLS:
+            validate_command(name, args, self.profile, self.python_enabled)
+            self.permissions.expire()
+            if name == 'task_link':
+                return self.request_link(args)
+            if name == 'task_receive':
+                return dict(messages=self.read_mail(AGENT))
+            return self.bus.send(AGENT, args)
         # A source edit can advance a consumer's contract independently of its task revision.
         previous = {key: t.contract_revision for key, t in self.tasks.items()}
         result = super().execute(name, args)
@@ -203,6 +212,12 @@ class LayerTasks(TaskAccess, TaskManager):
         if name != 'task_list' and (request := self.permissions.pending.get(result['id'])):
             result['pending'] = request.id
         if name == "task_list":
+            result['links'] = [dict(vars(route), active=active) for route, active in self.links.items()]
+            for item in result['tasks']:
+                owner = item['id']
+                item['message_types'] = self.tasks[owner].message_types
+                if owner in self.bus.boxes:
+                    item['mailbox'] = self.bus.boxes[owner].stats(self.clock())
             result["restore_errors"] = self.restore_errors
             if args.get("windows"):
                 result["windows"] = list_windows()

@@ -14,6 +14,7 @@ from screen_tools import TaskDetector, WATCHERS, validate_watcher
 from live_spec import validate_live
 from python_sandbox import validate_script
 from task_callbacks import HOOKS, validate_state
+from task_messages import Route, validate_send
 
 
 VISUAL = ("clock", "countdown", "stopwatch", "drawing", "picture")
@@ -107,6 +108,14 @@ def validate_spec(spec, profile, python_enabled=False):
 def validate_command(name, args, profile, python_enabled=False):
     if not isinstance(args, dict) or not profile.allows_action(name):
         raise ValueError("Invalid or disabled task command")
+    if name == 'task_link':
+        Route.parse(args)
+        return
+    if name == 'task_send':
+        validate_send(args, agent=True)
+        return
+    if name == 'task_receive' and not args:
+        return
     if name == "task_list" and (not args or (profile is ToolProfile.DESKTOP and set(args) == {"windows"}
                                              and type(args["windows"]) is bool)):
         return
@@ -391,10 +400,12 @@ class TaskManager:
             return dict(tasks=[t.describe(self.clock()) for t in self.tasks.values()], dropped=self.events.dropped)
         if name == "task_start":
             task = self.start(**args)
-        else:
+        elif name == 'task_update':
             task = self.update(args["id"], args["revision"], args["change"])
             if task is None:
                 return dict(id=args["id"], removed=True)
+        else:
+            raise ValueError('Messaging requires the desktop task runtime')
         return task.describe(self.clock())
 
     def suspend(self):
