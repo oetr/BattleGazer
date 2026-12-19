@@ -81,6 +81,8 @@ def isolated_process(seconds, *, output=subprocess.PIPE):
 
 
 class SandboxJob(DesktopJob):
+    request_limit = MAX_REQUEST
+
     def __init__(self, code: str, timeout: int = DEFAULT_SECONDS) -> None:
         validate_script(code, timeout)
         super().__init__("Python", timeout)
@@ -156,7 +158,7 @@ class SandboxJob(DesktopJob):
                     pending = memoryview(b"")
             if channel in readable:
                 try:
-                    chunk = channel.recv(MAX_REQUEST + 1)
+                    chunk = channel.recv(self.request_limit + 1)
                 except ConnectionResetError:
                     chunk = b""
                 if not chunk:
@@ -164,7 +166,7 @@ class SandboxJob(DesktopJob):
                     pending = memoryview(b"")
                     continue
                 request.extend(chunk)
-                if pending or len(request) > MAX_REQUEST:
+                if pending or len(request) > self.request_limit:
                     raise ValueError("Invalid or oversized Python request")
                 if b"\n" in request:
                     message = json.loads(request)

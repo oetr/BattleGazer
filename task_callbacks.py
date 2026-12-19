@@ -3,18 +3,22 @@
 import json
 import re
 
-from python_sandbox import SandboxJob, validate_script
+from python_sandbox import MAX_REQUEST, SandboxJob, validate_script
+from task_messages import validate_outbox
 
 
-HOOKS = ("on_tick", "on_frame", "on_event")
+HOOKS = ("on_tick", "on_frame", "on_event", "on_message")
 DRIVER = """
 packet = bg.call('task_data')
 scope = {'__name__': '__task__'}
 exec(compile(packet['code'], '<task>', 'exec'), scope)
-context = packet['context']
+context = bg._TaskContext(packet['context'])
 if 'image' in packet:
     context['frame'] = packet['image']
-bg.call('task_result', value=scope[packet['hook']](context))
+result = scope[packet['hook']](context)
+if context._outbox:
+    result['outbox'] = context._outbox
+bg.call('task_result', value=result)
 """
 
 
@@ -24,8 +28,9 @@ def validate_state(state):
 
 
 def validate_result(result):
-    if not isinstance(result, dict) or set(result) - {"state", "elements", "event"}:
-        raise ValueError("Expected callback result with optional state, elements and event")
+    if not isinstance(result, dict) or set(result) - {"state", "elements", "event", "outbox"}:
+        raise ValueError("Expected callback result with optional state, elements, event and outbox")
+    validate_outbox(result.get('outbox', []))
     validate_state(result.get("state", {}))
     if "event" in result and (not isinstance(result["event"], str)
                               or not re.fullmatch("[a-z][a-z0-9_]{0,31}", result["event"])):
@@ -38,6 +43,9 @@ def validate_result(result):
 
 
 class TaskCallback(SandboxJob):
+    # Up to 16 messages with routing metadata, in addition to the drawing result.
+    request_limit = MAX_REQUEST + 72 * 1024
+
     def __init__(self, code, hook, context, frame=None):
         validate_script(code, 1)
         if hook not in HOOKS or (hook == "on_frame") != (frame is not None):

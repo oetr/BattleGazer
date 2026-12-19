@@ -57,7 +57,7 @@ def validate_spec(spec, profile, python_enabled=False):
         integer(spec.get("fps", 2), "fps", 1, 2)
         integer(spec.get("monitor", 0), "monitor", 0, 65535)
         if spec.get("hook") not in HOOKS:
-            raise ValueError("Expected on_tick, on_frame or on_event")
+            raise ValueError("Expected on_tick, on_frame, on_event or on_message")
         if spec["hook"] == "on_frame":
             validate_watcher({**spec, "kind": "region_watcher"})
             allowed.update(("region", *CAPTURE_FIELDS))

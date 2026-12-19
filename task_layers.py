@@ -464,6 +464,11 @@ class LayerTasks(TaskAccess, TaskManager):
             self.captures[key] = result
         return None if cancelled() else self.captures[key]
 
+    def mail_ready(self, owner):
+        task = self.tasks.get(owner)
+        if task and task.spec.get('hook') == 'on_message' and task.next_tick == math.inf:
+            task.next_tick = 0
+
     def schedule_callback(self, task, now):
         if task.id in self.inflight or len(self.inflight) >= 2:
             return
@@ -488,12 +493,21 @@ class LayerTasks(TaskAccess, TaskManager):
                     or source.last_event["revision"] != source.revision):
                 return
             context["event"] = source.last_event
+        on_delivery = []
+        if mail := self.read_mail(task.id, on_delivery):
+            context['messages'] = mail
+        elif spec['hook'] == 'on_message':
+            task.next_tick = math.inf
+            return
         if not self.reserve(task, 'python'):
             return
         if source:
             task.source_sequence = source.sequence
         job = TaskCallback(spec["code"], spec["hook"], context, frame)
+        job.mail_version = self.bus.versions[task.id]
         self.inflight[task.id] = task, job, self.pool.submit(job.invoke), token, source
+        for commit in on_delivery:
+            commit()
 
     def collect_callbacks(self):
         for identifier, (task, job, future, token, source) in list(self.inflight.items()):
@@ -518,6 +532,7 @@ class LayerTasks(TaskAccess, TaskManager):
                     self.refresh(task)
                 if "event" in result:
                     self.emit(task, result["event"])
+                self.send_outbox(task, job.mail_version, result.get('outbox'))
             except Exception as exc:
                 self.fail(task, exc)
 

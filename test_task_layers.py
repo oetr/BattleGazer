@@ -348,6 +348,45 @@ class LayerTests(unittest.TestCase):
         self.assertEqual((event["event"], event["count"]), ("lost_tracking", 1))
 
     @unittest.skipUnless(Path("/usr/bin/bwrap").exists(), "needs Bubblewrap")
+    def test_on_message_sleeps_and_publishes_to_authorized_peer_only(self):
+        self.desktop.control_bridge = SimpleNamespace(stopped=False, cancelled=Event(),
+            profile=ToolProfile.DESKTOP, python_mode='observe')
+        tasks = LayerTasks(self.desktop, paint_annotation, clock=lambda: self.now)
+        self.addCleanup(tasks.close)
+        receiver = tasks.start(dict(kind='custom_python', hook='on_message', code='''
+def on_message(ctx):
+    assert ctx.messages[0].sender == 'agent'
+    ctx.publish('alerts', {'type': 'updated', 'n': len(ctx.messages)})
+    return {'state': {'n': len(ctx.messages)}}
+'''))
+        peer = tasks.start(dict(kind='custom_python', hook='on_message', code='''
+def on_message(ctx):
+    return {'state': ctx.messages[0].data}
+'''))
+        for args in [dict(sender='agent', recipient=receiver.id),
+                     dict(sender=receiver.id, recipient=peer.id, channel='alerts')]:
+            tasks.request_link(args)
+            tasks.decide_link(next(reversed(tasks.links)), True)
+        tasks.frame(QPoint())
+        self.assertFalse(tasks.inflight)
+        for i in range(2):
+            tasks.bus.send('agent', dict(id=receiver.id, message={'number': i}))
+        for current in (receiver, peer):
+            tasks.frame(QPoint())
+            self.assertEqual(list(tasks.inflight), [current.id])
+            tasks.inflight[current.id][2].result(timeout=3)
+        tasks.frame(QPoint())
+        self.assertEqual(peer.state, {'n': 2})
+        self.assertFalse(tasks.events.take(self.now)['events'])
+        self.assertFalse(tasks.read_mail('agent'))
+        tasks.bus.send('agent', dict(id=receiver.id, message={}))
+        tasks.frame(QPoint())
+        self.assertFalse(tasks.inflight)
+        self.now = .5
+        tasks.frame(QPoint())
+        self.assertIn(receiver.id, tasks.inflight)
+
+    @unittest.skipUnless(Path("/usr/bin/bwrap").exists(), "needs Bubblewrap")
     def test_isolated_callbacks_keep_state_and_discard_superseded_results(self):
         spec = dict(kind="custom_python", hook="on_tick", code="""
 def on_tick(ctx):

@@ -52,7 +52,8 @@ def _restrict(seconds):
 
 def call(name, **arguments):
     """Call one permitted desktop tool with its normal keyword arguments."""
-    _channel.write(json.dumps({"name": name, "arguments": arguments}).encode() + b"\n")
+    _channel.write(json.dumps({"name": name, "arguments": arguments}, ensure_ascii=False,
+                              separators=(',', ':')).encode() + b"\n")
     _channel.flush()
     result = json.loads(_channel.readline())
     if not result.get("ok"):
@@ -178,6 +179,12 @@ class _Messaging:
         if latest is not None:
             item['latest'] = latest
         self._outbox.append(item)
+
+
+class _TaskContext(dict, _Messaging):
+    def __init__(self, packet):
+        super().__init__(packet)
+        self._receive(packet)
 
 
 class _Context(_Messaging):

@@ -172,7 +172,8 @@ class Rate:
 
 
 class MessageBus:
-    def __init__(self, clock=time.monotonic):
+    def __init__(self, clock=time.monotonic, on_ready=None):
+        self.on_ready = on_ready
         self.clock = clock
         self.boxes = defaultdict(Inbox)
         self.routes = {}
@@ -251,8 +252,13 @@ class MessageBus:
                            channel=channel, reply_to=item.get('reply_to')))
         queued = 0
         for route in targets:
-            if self.rates[route].allow(now, 360):
-                queued += self.boxes[route.recipient].push(Letter(route, now, body, hops), item.get('latest'))
+            if not self.rates[route].allow(now, 360):
+                continue
+            box = self.boxes[route.recipient]
+            if box.push(Letter(route, now, body, hops), item.get('latest')):
+                queued += 1
+                if self.on_ready and len(box.pending) == 1:
+                    self.on_ready(route.recipient)
         if not queued:
             raise ValueError('Mailbox full or route rate limited')
         result = dict(message_id=mid, queued=queued, rejected=len(targets) - queued)

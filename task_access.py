@@ -57,7 +57,7 @@ def contracts(task):
 class TaskAccess:
     def bind_permissions(self):
         bridge = self.desktop.control_bridge
-        self.bus = MessageBus(self.clock)
+        self.bus = MessageBus(self.clock, self.mail_ready)
         self.links = {}
         self.permissions = bridge.permissions
         self.permissions.current = self.current_request
@@ -110,7 +110,7 @@ class TaskAccess:
             if owner is None or owner in (route.sender, route.recipient):
                 self.decide_link(route, False)
         if owner is None:
-            self.bus = MessageBus(self.clock)
+            self.bus = MessageBus(self.clock, self.mail_ready)
 
     def apply_saved_access(self):
         for task in self.tasks.values():
