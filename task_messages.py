@@ -1,6 +1,7 @@
 """Desktop-thread messaging. Only the host owns routes and chooses the sender and inbox."""
 
 from collections import Counter, OrderedDict, defaultdict, deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
 import hashlib
@@ -127,14 +128,24 @@ class Dispatch:
 @dataclass(frozen=True)
 class Letter:
     route: Route
+    reverse: Route | None
     at: float
     since: float
     body: bytes
     hops: int
 
 
+@dataclass
+class ReplyWait:
+    forward: Route
+    reverse: Route
+    callback: Callable[[str, dict | None, bool], None]
+    delivered: bool = False
+
+
 class Inbox:
-    def __init__(self):
+    def __init__(self, waiters):
+        self.waiters = waiters
         # A replaceable slot moves to the tail, keeping expiry and delivery in arrival order.
         self.pending = OrderedDict()
         self.size = 0
@@ -152,7 +163,7 @@ class Inbox:
                 break
             self.remove(first, 'expired')
 
-    def push(self, route, now, body, hops, latest):
+    def push(self, route, reverse, now, body, hops, latest):
         self.expire(now)
         slot = (route, latest) if latest else object()
         prior = self.pending.get(slot)
@@ -163,14 +174,14 @@ class Inbox:
         if prior:
             self.remove(slot, 'replaced')
         # Replacing a value refreshes expiry, but must not postpone a batched wake forever.
-        self.pending[slot] = Letter(route, now, prior.since if prior else now, body, hops)
+        self.pending[slot] = Letter(route, reverse, now, prior.since if prior else now, body, hops)
         self.size += len(body)
         self.counts['accepted'] += 1
         return True
 
     def cancel(self, route):
         for slot, letter in list(self.pending.items()):
-            if letter.route is route:
+            if letter.route is route or letter.reverse is route:
                 self.remove(slot, 'cancelled')
         for mid, (source, _, _) in list(self.receipts.items()):
             if source is route:
@@ -180,6 +191,10 @@ class Inbox:
         for slot, letter, message in batch:
             if self.pending.get(slot) is letter:
                 self.remove(slot, 'delivered')
+                # Receipts can be evicted or revoked while the caller still awaits a reply.
+                waiter = self.waiters.get(message['id'])
+                if waiter and waiter.forward is letter.route:
+                    waiter.delivered = True
                 self.receipts[message['id']] = letter.route, letter.hops, now
                 if len(self.receipts) > MAX_PENDING:
                     self.receipts.popitem(last=False)
@@ -226,14 +241,14 @@ class MessageBus:
     def __init__(self, clock=time.monotonic, on_ready=None):
         self.on_ready = on_ready
         self.clock = clock
-        self.boxes = defaultdict(Inbox)
+        self.waiters = {}
+        self.boxes = defaultdict(partial(Inbox, self.waiters))
         self.routes = {}
         self.aliases = {}
         self.rates = defaultdict(Rate)
         self.epoch = 0
         self.approved = {}
         self.retries = OrderedDict()
-        self.waiters = {}
 
     def reserve_alias(self, route):
         if not route.alias:
@@ -278,19 +293,23 @@ class MessageBus:
         if not targets:
             del self.routes[key]
         self.rates.pop(route, None)
-        self.boxes[route.recipient].cancel(route)
+        if box := self.boxes.get(route.recipient):
+            box.cancel(route)
+        # Undelivered requests still require the reply route, even after a timeout.
+        if route.recipient == AGENT and not route.channel and (box := self.boxes.get(route.sender)):
+            box.cancel(route)
         del self.approved[route]
-        for mid, (forward, reverse, _) in list(self.waiters.items()):
-            if route in (forward, reverse):
+        for mid, waiter in list(self.waiters.items()):
+            if route in (waiter.forward, waiter.reverse):
                 self.complete(mid, 'blocked')
 
     def wait(self, mid, recipient, callback):
-        self.waiters[mid] = (self.routes[AGENT, None][recipient], self.routes[recipient, None][AGENT], callback)
+        self.waiters[mid] = ReplyWait(self.routes[AGENT, None][recipient], self.routes[recipient, None][AGENT], callback)
 
     def complete(self, mid, status, reply=None):
         waiter = self.waiters.pop(mid, None)
         if waiter:
-            waiter[2](status, reply)
+            waiter.callback(status, reply, waiter.delivered)
 
     def forget(self, owner):
         self.boxes.pop(owner, None)
@@ -337,16 +356,18 @@ class MessageBus:
             hops = max(hops, dispatch.hops)
         if not targets:
             raise ValueError('No approved message route')
+        reverse = None
+        if item.get('wait_for_reply'):
+            reverse = self.routes.get((target, None), {}).get(sender)
+            if not reverse:
+                raise ValueError('No approved reply route')
         key = item.get('key')
         if key:
             # Bind retries to the actual approvals, not just a reusable alias or channel name.
             digest = hashlib.sha256(encode(item, sort_keys=True))
             for route in targets:
                 digest.update(self.approved[route].to_bytes(8, 'big'))
-            if item.get('wait_for_reply'):
-                reverse = self.routes.get((target, None), {}).get(sender)
-                if not reverse:
-                    raise ValueError('No approved reply route')
+            if reverse:
                 digest.update(self.approved[reverse].to_bytes(8, 'big'))
             signature = digest.digest()
             if self.has_retry(key):
@@ -365,7 +386,7 @@ class MessageBus:
         mid = uuid.uuid4().hex
         message = dict(id=mid, sender=sender, type=data.pop('type', 'message'), data=data,
                        channel=channel, reply_to=item.get('reply_to'))
-        if item.get('wait_for_reply'):
+        if reverse:
             message['reply_requested'] = True
         body = encode(message)
         queued = 0
@@ -373,10 +394,10 @@ class MessageBus:
             if not self.rates[route].allow(now, 360):
                 continue
             box = self.boxes[route.recipient]
-            if box.push(route, now, body, hops, item.get('latest')):
+            if box.push(route, reverse, now, body, hops, item.get('latest')):
                 queued += 1
                 waiter = self.waiters.get(message['reply_to'])
-                if waiter and waiter[1] is route:
+                if waiter and waiter.reverse is route:
                     # The exact slot just appended, not any other mail or agent wake.
                     slot = next(reversed(box.pending))
                     box._commit([(slot, box.pending[slot], message)], now)

@@ -743,7 +743,7 @@ class DesktopControlBridge(QObject):
         timer.setSingleShot(True)
         timer.setTimerType(Qt.TimerType.PreciseTimer)
 
-        def finish(status, reply):
+        def finish(status, reply, delivered):
             timer.stop()
             timer.deleteLater()
             if (self.stopped or self.permissions.paused or envelope['generation'] != self.generation
@@ -756,8 +756,10 @@ class DesktopControlBridge(QObject):
                 response['reply'] = reply
                 if native and reply['type'] in ('applied', 'unsupported', 'blocked'):
                     status = reply['type']
-            response.update(status=status, delivered=mid in bus.boxes[target].receipts,
-                            ok=status in ('delivered', 'applied'))
+            elif status == 'blocked':
+                response['error'] = ('Link withdrawn after delivery; the operation may already have run'
+                                     if delivered else 'Link withdrawn before delivery')
+            response.update(status=status, delivered=delivered, ok=status in ('delivered', 'applied'))
             self.finish(envelope, response)
 
         bus.wait(mid, target, finish)

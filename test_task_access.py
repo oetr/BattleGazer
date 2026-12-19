@@ -1045,6 +1045,39 @@ class TaskContracts(unittest.TestCase):
         self.assertEqual([m['type'] for m in self.tasks.read_mail('agent')], ['applied'])
         self.assertIn(timer.id, self.tasks.tasks)
 
+    def test_withdrawing_forward_link_after_delivery_preserves_delivery_even_after_receipt_eviction(self):
+        from task_messages import MAX_PENDING
+        self.p.configure('custom', [Terms.unrestricted(k) for k in ('task', 'overlay', 'python')],
+                         messaging=['to_tasks', 'to_agent'])
+        tasks = self.tasks
+        task = tasks.start(dict(kind='custom_python', hook='on_message', code='def on_message(ctx): return {}'))
+        env = self.wait_send(task.id, 'trigger')
+        future = Future()
+        with patch.object(tasks.pool, 'submit', return_value=future):
+            tasks.schedule_callback(task, tasks.clock())
+        future.set_result({})
+        tasks.collect_callbacks()
+        for _ in range(MAX_PENDING):
+            tasks.send_agent(dict(id=task.id, message={}))
+            self.assertEqual(len(tasks.read_mail(task.id)), 1)
+        tasks.decide_link(tasks.routes['agent', task.id, None], False)
+        self.assertEqual(env['response']['status'], 'blocked')
+        self.assertTrue(env['response']['delivered'])
+
+    def test_revoking_reverse_link_before_delivery_cancels_only_dependent_requests(self):
+        self.p.configure('custom', [Terms('task'), Terms('overlay')], messaging=['to_tasks', 'to_agent'])
+        tasks = self.tasks
+        timer = tasks.start(dict(kind='stopwatch'))
+        timer.elapsed = 17
+        env = self.wait_send(timer.id, 'reset')
+        tasks.send_agent(dict(id=timer.id, message={'type': 'ping'}))
+        tasks.decide_link(tasks.routes[timer.id, 'agent', None], False)
+        self.assertEqual(env['response']['status'], 'blocked')
+        self.assertFalse(env['response']['delivered'])
+        tasks.native_messages()
+        self.assertEqual(timer.elapsed, 17)
+        self.assertEqual(tasks.bus.boxes[timer.id].counts['delivered'], 1)
+
     def test_script_wait_does_not_trust_claims_or_steal_mail_and_stop_finishes_wait(self):
         from PySide6.QtTest import QTest
         self.p.configure('custom', [Terms.unrestricted(k) for k in ('task', 'overlay', 'python')],
