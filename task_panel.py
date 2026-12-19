@@ -7,6 +7,7 @@ from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QListWidget, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
 from conversation_panel import CheckBox, ConversationPanel, card, label, line
+from permissions import AGENT
 from task_layers import PICTURES
 
 
@@ -40,6 +41,9 @@ class TaskPanel(ConversationPanel):
         self.rows.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         layout.addWidget(self.rows)
         self.controls = card(layout)
+        self.link_layout = QVBoxLayout()
+        layout.addLayout(self.link_layout)
+        self.link_rows = ()
         heading = line(self.controls)
         self.summary = label(heading, '', 'heading')
         heading.setStretch(0, 1)
@@ -95,6 +99,52 @@ class TaskPanel(ConversationPanel):
     def deactivate(self):
         super().deactivate()
         self.set_offer(None)
+
+        self.show_links(())
+
+    def endpoint(self, owner):
+        if owner == AGENT:
+            return 'Main agent'
+        task = self.tasks.tasks[owner]
+        return f"{task.spec.get('name', task.kind)} · {owner[:10]} · contract {task.contract_revision}"
+
+    def link_decision(self, route, allow):
+        try:
+            self.tasks.decide_link(route, allow)
+        except ValueError as exc:
+            self.show_notice(str(exc))
+            return
+        self.refresh()
+
+    def show_links(self, rows):
+        if rows == self.link_rows:
+            return
+        self.link_rows = rows
+        while self.link_layout.count():
+            widget = self.link_layout.takeAt(0).widget()
+            widget.setEnabled(False)
+            widget.hide()
+            widget.deleteLater()
+        for route, active in rows:
+            box = card(self.link_layout)
+            label(box, 'Message link' if active else 'Allow messages?', 'heading')
+            label(box, f'From: {self.endpoint(route.sender)}\nTo: {self.endpoint(route.recipient)}')
+            via = f'Channel: {route.channel}' if route.channel else 'Direct'
+            if route.alias:
+                via += f' · alias {route.alias}'
+            label(box, f'{via} · {route.delivery}', 'accent')
+            if not active:
+                label(box, 'The sender can share its observations with this recipient, which may act on or relay them.', 'warning')
+            actions = line(box)
+            deny = QPushButton('Revoke link' if active else 'Reject')
+            deny.clicked.connect(lambda _, r=route: self.link_decision(r, False))
+            actions.addWidget(deny)
+            actions.addStretch()
+            if not active:
+                approve = QPushButton('Allow link')
+                approve.setProperty('role', 'approve')
+                approve.clicked.connect(lambda _, r=route: self.link_decision(r, True))
+                actions.addWidget(approve)
 
     def select_row(self):
         self.refresh()
@@ -152,7 +202,8 @@ class TaskPanel(ConversationPanel):
 
     def refresh(self):
         tasks = self.tasks
-        self.set_badge(str(len(tasks.tasks)) if tasks.tasks else '')
+        pending = [r for r, active in tasks.links.items() if not active]
+        self.set_badge(f'{len(pending)}?' if pending else str(len(tasks.tasks)) if tasks.tasks else '')
         if not self.toggle.isChecked():
             self.set_offer(None)
             return
@@ -184,6 +235,10 @@ class TaskPanel(ConversationPanel):
         if not t or t['id'] != selected:
             self.more.setChecked(False)
         self.selection = (t["id"], t["revision"]) if t else None
+        rows = [(r, False) for r in pending]
+        rows.extend((r, True) for r, active in tasks.links.items()
+                    if active and t and t['id'] in (r.sender, r.recipient))
+        self.show_links(tuple(rows))
         enabled = bool(t) and not tasks.desktop.control_bridge.cancelled.is_set()
         self.remove.setEnabled(enabled)
         self.restore.setEnabled(enabled)

@@ -156,6 +156,7 @@ class LayerTasks(TaskAccess, TaskManager):
         self.next_save = self.clock() + 10
 
     def close(self):
+        self.drop_links()
         if self.live is not None:
             self.live.close()
         for _, job, _, _, _ in self.inflight.values():
@@ -351,8 +352,21 @@ class LayerTasks(TaskAccess, TaskManager):
         else:
             self.desktop.overlay.update()
 
+    def suspend(self):
+        self.drop_links()
+        super().suspend()
+
+    def fail(self, task, exc):
+        if self.tasks.get(task.id) is task:
+            self.drop_links(task.id)
+        super().fail(task, exc)
+
     def changed(self, old, new):
         self.update_authority(old, new)
+        if old and (not new or new.status != 'running' or new.kind == 'live' and not new.visible):
+            self.drop_links(old.id)
+            if not new:
+                self.bus.forget(old.id)
         if old is not None and old.id in self.inflight:
             self.inflight[old.id][1].cancelled.set()
         super().changed(old, new)

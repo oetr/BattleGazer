@@ -8,6 +8,7 @@ from threading import Event
 
 from desktop_control import capture_options
 from permissions import AGENT, WRITES, Terms
+from task_messages import MessageBus, Route
 
 
 def security_spec(spec):
@@ -24,7 +25,7 @@ def source_scope(s):
 def contracts(task):
     s = task.spec
     delivery = s.get('delivery', 'local')
-    destination = 'local events only' if delivery == 'local' else f'events and measurements to main agent: {delivery}'
+    destination = 'local events unless separately linked' if delivery == 'local' else f'events and measurements to main agent: {delivery}'
     description = f'{task.kind} · {destination}'
     if 'source_id' in s:
         description += f" · consumes events from {s['source_id']} · source contract {task.source_revision}"
@@ -56,10 +57,60 @@ def contracts(task):
 class TaskAccess:
     def bind_permissions(self):
         bridge = self.desktop.control_bridge
+        self.bus = MessageBus(self.clock)
+        self.links = {}
         self.permissions = bridge.permissions
         self.permissions.current = self.current_request
         self.permissions.refresh_tasks = self.apply_saved_access
         bridge.tasks = self
+
+    def check_endpoints(self, route):
+        bridge = self.desktop.control_bridge
+        if self.permissions.paused or bridge.stopped or bridge.cancelled.is_set():
+            raise ValueError('Messaging is stopped')
+        for owner in (route.sender, route.recipient):
+            if owner == AGENT:
+                continue
+            task = self.tasks.get(owner)
+            if (not task or task.display_status != 'running' or not self.permitted(task)
+                    or task.kind == 'live' and not task.visible):
+                raise ValueError('Message links require running, authorized tasks')
+
+    def request_link(self, args):
+        route = Route.parse(args)
+        self.check_endpoints(route)
+        for other, active in self.links.items():
+            if other.sender != route.sender:
+                continue
+            if other.recipient == route.recipient and other.channel == route.channel:
+                if (other.delivery, other.alias) != (route.delivery, route.alias):
+                    raise ValueError('Revoke the existing link in Tasks first')
+                return dict(active=active, pending=not active)
+            if route.alias and route.alias == other.alias:
+                raise ValueError('Alias already requested by this sender')
+        if len(self.links) >= 512 or list(self.links.values()).count(False) >= 32:
+            raise ValueError('Message link limit reached')
+        # A saved permission to run a task never authorizes a new information flow.
+        self.links[route] = False
+        return dict(active=False, pending=True)
+
+    def decide_link(self, route, allow):
+        if route not in self.links:
+            raise ValueError('Message link no longer current')
+        if allow:
+            self.check_endpoints(route)
+            self.bus.connect(route)
+            self.links[route] = True
+        else:
+            self.bus.disconnect(route)
+            del self.links[route]
+
+    def drop_links(self, owner=None):
+        for route in list(self.links):
+            if owner is None or owner in (route.sender, route.recipient):
+                self.decide_link(route, False)
+        if owner is None:
+            self.bus = MessageBus(self.clock)
 
     def apply_saved_access(self):
         for task in self.tasks.values():
@@ -221,6 +272,8 @@ class TaskAccess:
         task = self.tasks.get(owner)
         if not task or event == 'Pending' or event == 'Rejected':
             return
+        if event not in ('Granted', 'Partially granted', 'Started', 'Automatic', 'Allowed'):
+            self.drop_links(owner)
         if task.detector and kind == 'keyboard_write':
             task.approved_at = None
             return
@@ -235,6 +288,7 @@ class TaskAccess:
 
     def refresh_consumers(self, source):
         for consumer in self.consumers(source):
+            self.drop_links(consumer.id)
             # Callback state, drawings and undelivered results belong to the old observation lifetime.
             consumer.state = {}
             consumer.asset = consumer.last_event = None
@@ -270,12 +324,14 @@ class TaskAccess:
         if old:
             self.release_task(old)
             if not new or security_spec(old.spec) != security_spec(new.spec):
+                self.drop_links(old.id)
                 if new:
                     new.contract_revision = new.revision
                     new.usage = {}
                     new.last_event = None
                 self.permissions.invalidate(old.id)
                 for consumer in self.consumers(old):
+                    self.drop_links(consumer.id)
                     self.permissions.invalidate(consumer.id)
                     consumer.contract_revision += 1
                     consumer.source_revision = new.contract_revision if new else None

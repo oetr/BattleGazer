@@ -57,6 +57,23 @@ class Route:
     alias: str | None = None
     delivery: str = 'local'
 
+    @classmethod
+    def parse(cls, args):
+        if (not isinstance(args, dict) or not {'sender', 'recipient'} <= set(args) <= set(cls.__annotations__)
+                or not all(map(identifier, args.values()))):
+            raise ValueError('Specify sender and recipient IDs and optional channel, alias or delivery')
+        route = cls(**args)
+        if route.sender == route.recipient:
+            raise ValueError('Choose two different endpoints')
+        if route.alias and (route.channel or route.alias == AGENT or re.fullmatch('[a-f0-9]{32}', route.alias)):
+            raise ValueError('Only direct routes may use an alias distinct from endpoint IDs')
+        if route.recipient == AGENT:
+            if route.delivery not in WAKE:
+                raise ValueError('To agent, specify inbox, batched or immediate delivery')
+        elif route.delivery != 'local':
+            raise ValueError('Task recipients use local delivery')
+        return route
+
 
 @dataclass(frozen=True)
 class Letter:

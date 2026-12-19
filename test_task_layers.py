@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 from PySide6.QtCore import QPoint, QSettings, Qt
 from PySide6.QtGui import QColor
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QHBoxLayout, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QApplication, QHBoxLayout, QPushButton, QVBoxLayout, QWidget
 
 from conversation_panel import PanelOverlay
 from desktop_control import LAYER_PRESETS, ToolProfile, monitor_layout
@@ -246,6 +246,28 @@ class LayerTests(unittest.TestCase):
         panel.refresh()
         QTest.mouseRelease(panel.approve, left)
         self.assertEqual(watcher.approved_at, self.now)
+
+    def test_only_current_native_link_offer_can_be_approved_or_revoked(self):
+        bridge = self.desktop.control_bridge
+        bridge.stopped, bridge.cancelled = False, Event()
+        task = self.manager.start(dict(kind='clock'))
+        args = dict(sender='agent', recipient=task.id)
+        self.manager.request_link(args)
+        panel = self.open_task_panel()
+
+        def button(text):
+            return next(b for b in panel.findChildren(QPushButton) if b.text() == text and b.isEnabled())
+
+        stale = button('Allow link')
+        button('Reject').click()
+        self.manager.request_link(args)
+        panel.refresh()
+        stale.click()
+        self.assertTrue(self.manager.request_link(args)['pending'])
+        button('Allow link').click()
+        self.manager.bus.send('agent', dict(id=task.id, message={}))
+        button('Revoke link').click()
+        self.assertFalse(self.manager.bus.read(task.id))
 
     def test_only_local_approval_can_arm_one_fresh_match(self):
         target = (123, 456, "Player")

@@ -969,6 +969,39 @@ class TaskContracts(unittest.TestCase):
         self.p.invalidate(owner)
         self.assertFalse(self.tasks.live.streams)
 
+    def test_links_need_native_approval_and_follow_security_contracts(self):
+        task = self.stream(True).task
+        args = dict(sender='agent', recipient=task.id)
+        item = dict(id=task.id, message={'private': True})
+        self.assertTrue(self.tasks.request_link(args)['pending'])
+        route, = self.tasks.links
+        with self.assertRaises(ValueError):
+            self.tasks.bus.send('agent', item)
+        self.tasks.decide_link(route, True)
+        self.tasks.bus.send('agent', item)
+        self.tasks.update(task.id, 1, dict(z_index=44))
+        self.assertTrue(self.tasks.request_link(args)['active'])
+        self.tasks.update(task.id, 2, dict(action='configure', code='def on_frame(ctx): return None'))
+        self.assertFalse(self.tasks.bus.read(task.id))
+        with self.assertRaises(ValueError):
+            self.tasks.decide_link(route, True)
+
+    def test_permission_revocation_and_stop_clear_agent_mail_and_link_offers(self):
+        task = self.stream(True).task
+        args = dict(sender=task.id, recipient='agent', delivery='inbox')
+        self.tasks.request_link(args)
+        route, = self.tasks.links
+        self.tasks.decide_link(route, True)
+        self.tasks.bus.send(task.id, dict(id='agent', message=dict(type='secret')))
+        self.p.revoke(task.id, 'python')
+        self.assertFalse(self.tasks.bus.read('agent'))
+        self.assertFalse(self.tasks.links)
+        req = self.tasks.request_access(task.id, [])
+        self.p.decide(req, req.terms)
+        self.tasks.request_link(args)
+        self.tasks.suspend()
+        self.assertFalse(self.tasks.links)
+
     def event_consumer(self, source):
         return self.tasks.start(dict(kind='custom_python', source_id=source.id, hook='on_event',
                                      delivery='immediate', code='def on_event(ctx): return {}'))
