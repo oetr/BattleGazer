@@ -107,6 +107,26 @@ class Contracts(unittest.TestCase):
         self.assertTrue(self.p.require(AGENT, 'gaze').automatic)
         self.assertIs(self.p.propose([gaze, overlay]), pending)
 
+    def test_late_activation_conflict_withdraws_only_new_grants(self):
+        mic, gaze, windows = Terms('microphone'), Terms('gaze'), Terms('windows')
+        self.p.configure('custom', [mic, gaze, windows])
+        existing = self.p.require(AGENT, 'windows')
+        offer = self.p.propose([Terms('overlay')])
+
+        def changed(owner, kind, event):
+            if event == 'Automatic':
+                self.p.revoke(owner, 'microphone', 'Device unavailable')
+
+        self.p.changed = changed
+        with self.assertRaisesRegex(ValueError, 'already pending'):
+            self.p.propose([windows, gaze, mic])
+        self.assertIs(self.p.pending[AGENT], offer)
+        self.assertIs(self.p.require(AGENT, 'windows'), existing)
+        self.assertIsNone(self.p.get(AGENT, 'microphone'))
+        self.assertIsNone(self.p.get(AGENT, 'gaze'))
+        self.assertIsNone(self.p.propose([gaze]))
+        self.assertTrue(self.p.require(AGENT, 'gaze').automatic)
+
     def test_offline_retry_preserves_history_until_saved_devices_recover(self):
         keyboard = Terms('keyboard_read', keys=('left',))
         mouse = Terms('mouse_read', operations=('scroll',))

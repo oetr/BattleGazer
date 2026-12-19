@@ -328,7 +328,8 @@ class Permissions:
         self.cover([t for k, t in self.rules.items() if k not in ('microphone', 'gaze', 'task')])
         for owner, req in list(self.pending.items()):
             remaining = self.cover(req.terms, owner, req.revision, req.label)
-            self._resolve_pending(req, set(req.terms) - set(remaining))
+            if self.pending.get(owner) is req:
+                self._resolve_pending(req, set(req.terms) - set(remaining))
         self.refresh_tasks()
 
     def _resolve_pending(self, request, covered):
@@ -369,10 +370,11 @@ class Permissions:
                 selected[t.kind] = replace(t, rate=self._cap(t.rate, rule.rate), total=self._cap(t.total, rule.total))
         return covered, selected
 
-    @staticmethod
-    def _check_pending(previous, requested, missing):
+    def _check_pending(self, previous, requested, missing):
         if not previous:
             return
+        if self.pending.get(previous.owner) is not previous:
+            raise ValueError('Stale permission request')
         if not missing and {t.kind for t in previous.terms}.isdisjoint(t.kind for t in requested):
             return  # Unrelated saved access needs no change to the open offer.
         # A retry must include the complete offer. Some of it may be covered by
@@ -385,7 +387,7 @@ class Permissions:
         req = Request(uuid.uuid4().hex, owner, revision, label, tuple(terms))
         covered, candidates = self._coverage(req, native_watcher)
 
-        def missing(preparing):
+        def missing(preparing=()):
             return tuple(t for t in req.terms if t.kind not in preparing
                          and (t.kind not in covered or not self.active(covered[t.kind])))
 
@@ -408,17 +410,29 @@ class Permissions:
             for kind, t in candidates.items():
                 if kind not in selected:
                     self._record(replace(req, terms=(t,)), 'Unavailable')
-        if candidates and not selected:
-            # No grant notification will reconcile a partially opened backend.
-            self.discard_preparation()
-        for t in selected.values():
-            self._grant(req, t, automatic=True)
+        if not selected:
+            if candidates:
+                # No grant notification will reconcile a partially opened backend.
+                self.discard_preparation()
+            return remaining
+        for kind, t in selected.items():
+            covered[kind] = self._grant(req, t, automatic=True)
         if owner != AGENT and selected.keys() <= WRITES:
             # Device-only changes leave the worker's observations valid.
             for kind in selected:
                 self.changed(owner, kind, 'Automatic')
-        elif selected:
+        else:
             self.changed(owner, None, 'Automatic')
+        # Native device activation can synchronously revoke a grant.
+        remaining = missing()
+        try:
+            self._check_pending(pending, req.terms, remaining)
+        except ValueError:
+            # A rejected request must not leave unreported new access behind.
+            for kind in selected:
+                if self.grants.get((owner, kind)) is covered[kind]:
+                    self.revoke(owner, kind, 'Invalidated')
+            raise
         return remaining
 
     @staticmethod
@@ -509,6 +523,7 @@ class Permissions:
         grant = Grant(uuid.uuid4().hex, request, terms, self.clock(), automatic or not terms.continuous, automatic)
         self.grants[key] = grant
         self._record(request, 'Automatic' if automatic else 'Allowed' if grant.enabled else 'Ready', grant)
+        return grant
 
     def enable_microphone(self):
         """The native Unmute button consents to audio, never to the rest of a request."""

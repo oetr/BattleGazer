@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 from PySide6.QtWidgets import QApplication
 from PySide6.QtCore import QRect
 from desktop_control import CANVAS_Z, monitor_layout
-from gaze_overlay import DesktopController, DesktopControlBridge, paint_annotation
+from gaze_overlay import DesktopController, DesktopControlBridge, OverlayApplication, paint_annotation
 from task_layers import LayerTasks
 from permissions import Permissions, Terms
 
@@ -341,6 +341,48 @@ class TaskContracts(unittest.TestCase):
         self.assertIs(self.p.grants['agent', 'keyboard_read'], grant)
         self.assertFalse(grant.enabled)
         self.assertEqual((self.p.version, list(self.p.history), self.p.cutoff), before)
+
+    def test_failed_microphone_activation_stays_pending_until_real_recovery(self):
+        d = self.desktop
+        d.active_devices = {}
+        d.voice = None
+        d.gaze_enabled = True
+        access = d.control_bridge.access
+        access.updated = lambda *args: OverlayApplication.permissions_changed(d, *args)
+        mic, gaze = Terms('microphone'), Terms('gaze')
+        self.p.configure('custom', [mic])
+        self.p.propose([mic])
+        grant = self.p.require('agent', 'microphone')
+        self.p.manage(grant, enabled=False)
+        offer = self.p.propose([mic, gaze])
+
+        def offline(muted):
+            if not muted:
+                raise RuntimeError('Microphone disconnected')
+
+        d.set_microphone_muted.side_effect = offline
+        self.p.decision = Mock()
+        self.p.manage(grant, enabled=True)
+        self.p.configure('custom', [mic, gaze])
+        partial = self.p.pending['agent']
+        self.assertEqual((partial.id, partial.terms), (offer.id, (mic,)))
+        self.assertTrue(self.p.require('agent', 'gaze').automatic)
+        with self.assertRaises(ValueError):
+            self.p.decide(offer, offer.terms)
+
+        args = dict(permissions=[mic.rule_data()])
+        retry = access.command('request_permissions', args)
+        self.assertEqual((retry['pending'], retry['activated']), (offer.id, []))
+        self.assertIs(self.p.pending['agent'], partial)
+        self.assertIsNone(self.p.get('agent', 'microphone'))
+        self.assertEqual(self.p.history[-1]['event'], 'Device unavailable')
+        self.p.decision.assert_not_called()
+
+        d.set_microphone_muted.side_effect = None
+        recovered = access.command('request_permissions', args)
+        self.assertEqual((recovered['pending'], recovered['activated']), (None, ['microphone']))
+        self.assertNotIn('agent', self.p.pending)
+        self.p.decision.assert_called_once_with('agent', 'Granted')
 
     def test_saving_access_notifies_only_outstanding_requests_and_starts_once(self):
         workers = self.enterContext(patch('live_tasks.LiveWorker'))
