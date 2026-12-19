@@ -263,7 +263,7 @@ class ConversationWindowTests(unittest.TestCase):
         )
         self.addCleanup(window.close)
         store = Permissions(ToolProfile.DESKTOP)
-        window.install_tasks(SimpleNamespace(tasks={}, restore_errors=[]))
+        window.install_tasks(SimpleNamespace(tasks={}, links={}, restore_errors=[]))
         window.install_permissions(SimpleNamespace(permissions=store, stopped=False))
         tasks, permissions = window.task_panel, window.permission_panel
         window.resize(480, 400)
