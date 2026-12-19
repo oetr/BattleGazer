@@ -108,6 +108,15 @@ class Messaging(unittest.TestCase):
         self.assertEqual(len(self.bus.read('agent', waking=True)), 10)
         self.assertEqual([m['sender'] for m in self.bus.read('agent')], ['other'])
 
+    def test_latest_value_keeps_the_first_batched_wake_deadline(self):
+        self.bus.connect(Route('meter', 'agent', delivery='batched'))
+        for self.now in range(5):
+            self.bus.send('meter', dict(id='agent', message={'value': self.now}, latest='reading'))
+            self.assertFalse(self.bus.read('agent', waking=True))
+        self.now = 5
+        wake, = self.bus.read('agent', waking=True)
+        self.assertEqual(wake['data'], {'value': 4})
+
     def test_flood_isolated_to_route_and_sender(self):
         self.bus.connect(Route('agent', 'other'))
         for i in range(360):

@@ -79,6 +79,7 @@ class Route:
 class Letter:
     route: Route
     at: float
+    since: float
     body: bytes
     hops: int
 
@@ -102,18 +103,19 @@ class Inbox:
                 break
             self.remove(first, 'expired')
 
-    def push(self, letter, latest):
-        self.expire(letter.at)
-        slot = (letter.route, latest) if latest else object()
+    def push(self, route, now, body, hops, latest):
+        self.expire(now)
+        slot = (route, latest) if latest else object()
         prior = self.pending.get(slot)
         if (not prior and len(self.pending) >= MAX_PENDING or
-                self.size + len(letter.body) - (len(prior.body) if prior else 0) > MAX_BYTES):
+                self.size + len(body) - (len(prior.body) if prior else 0) > MAX_BYTES):
             self.counts['rejected'] += 1
             return False
         if prior:
             self.remove(slot, 'replaced')
-        self.pending[slot] = letter
-        self.size += len(letter.body)
+        # Replacing a value refreshes expiry, but must not postpone a batched wake forever.
+        self.pending[slot] = Letter(route, now, prior.since if prior else now, body, hops)
+        self.size += len(body)
         self.counts['accepted'] += 1
         return True
 
@@ -138,7 +140,7 @@ class Inbox:
         items = self.pending.items()
         if waking:
             batched = [v for v in self.pending.values() if v.route.delivery == 'batched']
-            ready = len(batched) >= 10 or batched and now - batched[0].at >= 5
+            ready = len(batched) >= 10 or any(now - v.since >= 5 for v in batched)
             items = ((k, v) for k, v in items if v.route.delivery == 'immediate'
                      or ready and v.route.delivery == 'batched')
         batch = [(k, v, json.loads(v.body)) for k, v in islice(items, MAX_BATCH)]
@@ -262,7 +264,7 @@ class MessageBus:
             if not self.rates[route].allow(now, 360):
                 continue
             box = self.boxes[route.recipient]
-            if box.push(Letter(route, now, body, hops), item.get('latest')):
+            if box.push(route, now, body, hops, item.get('latest')):
                 queued += 1
                 if self.on_ready and len(box.pending) == 1:
                     self.on_ready(route.recipient)
