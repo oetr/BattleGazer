@@ -1,6 +1,7 @@
 """Desktop-thread input state. Raw events never leave the process unfiltered."""
 
 from collections import deque
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import partial
 import os
@@ -279,18 +280,39 @@ class InputMonitor(QObject):
             self.reader.deleteLater()
             self.reader = None
         d, self.display = self.display, None
+        delivery, self.delivery = self.delivery, None
         self._pending_subscriptions = None
         self.readers.clear()
         self.windows.clear()
-        if self.delivery:
-            self.delivery.close()
-            self.delivery = None
         self.destroyed.clear()
         self.contacts.clear()
         for held in self.down.values():
             held.clear()
-        if d:
-            d.close()
+        try:
+            if delivery:
+                delivery.close()
+        finally:
+            if d:
+                d.close()
+
+    def _fail(self):
+        try:
+            self.close()
+        finally:
+            self.failed()
+
+    @contextmanager
+    def connection(self):
+        """Treat X11 transport loss outside the event drain as a shared failure too."""
+        display = self.display
+        try:
+            yield display
+        except PermissionError:
+            raise  # A rejected window or PID does not invalidate other devices.
+        except (error.ConnectionClosedError, error.DisplayConnectionError, OSError):
+            if display is not None and self.display is display:
+                self._fail()
+            raise
 
     def sync(self):
         if not self.display:
@@ -354,10 +376,7 @@ class InputMonitor(QObject):
                     else:
                         self.record('mouse', button_name(code), e.evtype == xi.RawButtonPress, (source, code))
         except Exception:
-            try:
-                self.close()
-            finally:
-                self.failed()
+            self._fail()
 
     def boundary(self, window=None, *, pointer=False, mode=None):
         for reader in self.readers.values():
@@ -437,7 +456,8 @@ class InputMonitor(QObject):
         try:
             while self._pending_subscriptions is not None:
                 active, frozen = self._pending_subscriptions
-                self._sync_subscriptions(active, frozen)
+                with self.connection():
+                    self._sync_subscriptions(active, frozen)
                 if self._pending_subscriptions == (active, frozen):
                     for key, g in active.items():
                         if key not in self.readers:

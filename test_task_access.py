@@ -228,18 +228,61 @@ class TaskContracts(unittest.TestCase):
         self.assertEqual(self.p.require(task.id, 'python').terms.total, 2)
         workers.assert_called_once()
 
-    def disconnect_on_second_sync(self):
-        from Xlib.ext import ge, xinput as xi
-
+    def connect_input(self):
         monitor = self.desktop.control_bridge.access.monitor
         monitor.display = display = Mock()
+        display.display.info.resource_id_mask = 0x1fffff
+        display.display.info.resource_id_base = 0x200000
+        display.pending_events.return_value = 0
         monitor.errors = Mock()
         monitor.errors.get_error.return_value = None
         monitor.opcode = 123
+        return display
+
+    def disconnect_on_second_sync(self):
+        from Xlib.ext import ge, xinput as xi
+
+        display = self.connect_input()
         display.pending_events.side_effect = [0, 1]
         display.next_event.return_value = Mock(type=ge.GenericEventCode, send_event=False,
-                                               extension=monitor.opcode, evtype=xi.HierarchyChanged)
+                                               extension=self.desktop.control_bridge.access.monitor.opcode,
+                                               evtype=xi.HierarchyChanged)
         return display
+
+    def offline_input_task(self, mouse):
+        self.enterContext(patch('live_tasks.LiveWorker'))
+        keyboard = Terms('keyboard_read', keys=('left',))
+        scoped = dict(keyboard.rule_data(), window=0x400001, pid=os.getpid() + 1)
+        spec = dict(kind='live', sources=[], monitor=0, code='def on_frame(ctx): pass',
+                    inputs=[mouse.rule_data(), scoped])
+        with patch.object(self.desktop.control_bridge.access.monitor, 'open', side_effect=ConnectionError('offline')):
+            self.p.configure('custom', [Terms('task'), Terms('overlay'), Terms('python'), mouse, keyboard])
+            owner = self.tasks.execute('task_start', dict(spec=spec))['id']
+        return self.p.pending[owner]
+
+    def test_scoped_pid_transport_failure_invalidates_mouse_but_wrong_pid_does_not(self):
+        from Xlib.error import ConnectionClosedError
+
+        access = self.desktop.control_bridge.access
+        mouse = Terms.parse(dict(kind='mouse_write', operations=['click']))
+        offer = self.offline_input_task(mouse)
+        args = dict(recipient=offer.owner, permissions=[])
+        before = self.p.version, list(self.p.history), self.p.cutoff.copy()
+        display = self.connect_input()
+        with patch('input_monitor._pid', side_effect=ConnectionClosedError('server')):
+            retry = access.command('request_permissions', args)
+        display.close.assert_called_once()
+        self.assertIsNone(access.monitor.display)
+        self.assertEqual((retry['pending'], retry['activated']), (offer.id, []))
+        self.assertIs(self.p.pending[offer.owner], offer)
+        self.assertEqual((self.p.version, list(self.p.history), self.p.cutoff), before)
+
+        display = self.connect_input()
+        with patch('input_monitor._pid', return_value=0):
+            partial = access.command('request_permissions', args)
+        display.close.assert_not_called()
+        self.assertEqual((partial['pending'], partial['activated']), (offer.id, ['mouse_write']))
+        self.assertEqual(self.p.pending[offer.owner].terms, (offer.terms[1],))
 
     def test_input_recovery_requires_a_live_monitor_after_both_preparations(self):
         access = self.desktop.control_bridge.access
@@ -259,8 +302,7 @@ class TaskContracts(unittest.TestCase):
         self.assertFalse(self.p.grants)
         self.assertEqual((self.p.version, list(self.p.history), self.p.cutoff), before)
 
-        monitor.display = Mock()
-        monitor.display.pending_events.return_value = 0
+        self.connect_input()
         recovered = access.command('request_permissions', args)
         self.assertIsNone(recovered['pending'])
         self.assertCountEqual(recovered['activated'], ['keyboard_read', 'mouse_read'])
@@ -286,8 +328,7 @@ class TaskContracts(unittest.TestCase):
         self.assertIsNone(access.monitor.display)
         d.set_microphone_muted.assert_not_called()
 
-        access.monitor.display = Mock()
-        access.monitor.display.pending_events.return_value = 0
+        self.connect_input()
         retry = access.command('request_permissions', args)
         self.assertCountEqual(retry['activated'], ['keyboard_read', 'microphone'])
         self.assertIs(self.p.pending['agent'], offer)
