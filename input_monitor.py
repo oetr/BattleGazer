@@ -1,7 +1,7 @@
 """Desktop-thread input state. Raw events never leave the process unfiltered."""
 
 from collections import deque
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from functools import partial
 import os
@@ -18,6 +18,9 @@ from desktop_control import key_identity
 from live_capture import _pid
 from mouse_buttons import pointer_sources, MOUSE_BUTTONS
 from permissions import Grant
+
+
+TRANSPORT_ERRORS = (error.ConnectionClosedError, error.DisplayConnectionError, OSError)
 
 
 def key_name(symbol):
@@ -115,8 +118,6 @@ class KeyDelivery:
             raise PermissionError('Keyboard window unavailable') from exc
 
     def __init__(self, display, windows):
-        from Xlib.display import Display
-
         for window, pid in windows.items():
             self.validate(display, window, pid)
         self.windows = windows
@@ -126,8 +127,7 @@ class KeyDelivery:
         self.active = False
         self.raw = self.mirrored = self.pending = None
         self.confirmed = deque(maxlen=64)
-        self.stream = Display(display.get_display_name())
-        self.context = None
+        self.stream = self.context = None
         try:
             # Only the approved client connections, never an all-clients context.
             self.context = display.record_create_context(0, list(windows), _delivered(X.KeyPress, X.KeyRelease))
@@ -135,17 +135,27 @@ class KeyDelivery:
             display.record_register_clients(self.context, 0, [display.display.info.resource_id_base],
                                             _delivered(ge.GenericEventCode, ge.GenericEventCode))
             display.sync()
+            self._start_stream(display.get_display_name())
+        except Exception:
+            self.close()
+            raise
+
+    def _start_stream(self, name):
+        from Xlib.display import Display
+
+        # A separate RECORD client can be refused while the shared display is healthy.
+        try:
+            self.stream = Display(name)
             data = self.stream.display
             record.EnableContext(self.receive, display=data, opcode=data.get_extension_major(record.extname),
                                  context=self.context, defer=True)
             self.stream.flush()
             if select.select([self.stream], [], [], .25)[0]:
                 self.stream.pending_events()
-            if not self.active:
-                raise PermissionError('Keyboard delivery verification unavailable')
-        except Exception:
-            self.close()
-            raise
+        except TRANSPORT_ERRORS as exc:
+            raise PermissionError('Keyboard delivery verification unavailable') from exc
+        if not self.active:
+            raise PermissionError('Keyboard delivery verification unavailable')
 
     def close(self):
         try:
@@ -153,7 +163,9 @@ class KeyDelivery:
                 self.control.record_free_context(self.context)
                 self.control.flush()
         finally:
-            self.stream.close()
+            if self.stream is not None:
+                with suppress(*TRANSPORT_ERRORS):
+                    self.stream.close()
 
     def receive(self, packet):
         if packet.category != record.FromServer:
@@ -309,7 +321,7 @@ class InputMonitor(QObject):
             yield display
         except PermissionError:
             raise  # A rejected window or PID does not invalidate other devices.
-        except (error.ConnectionClosedError, error.DisplayConnectionError, OSError):
+        except TRANSPORT_ERRORS:
             if display is not None and self.display is display:
                 self._fail()
             raise
@@ -439,6 +451,7 @@ class InputMonitor(QObject):
         return True
 
     def subscribe(self, grants, *, frozen=()):
+        """Return automatic grants that cannot start a verified reader."""
         active = {g.id: g for g in grants if g.enabled and g.terms.kind in ('keyboard_read', 'mouse_read')}
         for key in frozen:
             if reader := self.readers.get(key):
@@ -452,7 +465,8 @@ class InputMonitor(QObject):
         nested = self._pending_subscriptions is not None
         self._pending_subscriptions = active, frozen
         if nested:
-            return
+            return []
+        unavailable = []
         try:
             while self._pending_subscriptions is not None:
                 active, frozen = self._pending_subscriptions
@@ -460,12 +474,23 @@ class InputMonitor(QObject):
                     self._sync_subscriptions(active, frozen)
                 if self._pending_subscriptions == (active, frozen):
                     for key, g in active.items():
+                        if g.automatic and key not in frozen and not self._verified(g.terms):
+                            self.readers.pop(key, None)
+                            unavailable.append(g)
+                            continue
                         if key not in self.readers:
                             self.readers[key] = Subscription(g)
                         self.readers[key].frozen = key in frozen
-                    return
+                    break
         finally:
             self._pending_subscriptions = None
+        return unavailable
+
+    def _verified(self, t):
+        if t.kind != 'keyboard_read' or not t.window:
+            return True
+        return (t.window not in self.destroyed and self.delivery is not None and self.delivery.active
+                and self.delivery.windows.get(t.window) == t.pid)
 
     def _sync_subscriptions(self, active, frozen):
         resuming = any(r.frozen and key not in frozen for key, r in self.readers.items())
@@ -474,7 +499,8 @@ class InputMonitor(QObject):
                 if g.terms.window and g.terms.window not in self.destroyed and g.terms.kind == 'keyboard_read'}
         d = self.display
         changed = windows ^ self.windows
-        if self.delivery and self.delivery.windows != keys:
+        # Keep a working subset on extension failure, never a withdrawn scope.
+        if self.delivery and (not self.delivery.active or not self.delivery.windows.items() <= keys.items()):
             self.delivery.close()
             self.delivery = None
         if d and changed:
@@ -490,11 +516,15 @@ class InputMonitor(QObject):
                 w.xinput_select_events([(xi.AllMasterDevices, xi.EnterMask | xi.LeaveMask if enabled else 0)])
             self.windows = windows
             self.destroyed.intersection_update(windows)
-        if d and keys and not self.delivery:
+        if d and keys and (not self.delivery or self.delivery.windows != keys):
+            previous = self.delivery
             try:
                 self.delivery = KeyDelivery(d, keys)
             except (PermissionError, error.XError):
                 pass  # Only scoped keyboard reads require this verification.
+            else:
+                if previous:
+                    previous.close()
         if d and (changed or resuming or active.keys() - self.readers.keys()):
             self.sync()
 
@@ -569,8 +599,7 @@ class InputMonitor(QObject):
         reader = self.readers.get(g.id)
         if reader is None or reader.frozen:
             g.deny('input subscription inactive')
-        if (t.window and device == 'keyboard' and (not self.delivery or not self.delivery.active
-                                                  or self.delivery.windows.get(t.window) != t.pid)):
+        if not self._verified(t):
             g.deny('cannot verify keyboard delivery to approved window')
         epoch = reader.epoch
         held = set(reader.contacts.values()) if t.window else self.down[device]

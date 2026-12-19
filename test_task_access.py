@@ -285,12 +285,57 @@ class TaskContracts(unittest.TestCase):
             self.assertIs(self.tasks.request_access(offer.owner, []), partial)
             self.p.decision.assert_not_called()
 
-        with patch('input_monitor._pid', return_value=partial.terms[0].pid), patch('input_monitor.KeyDelivery'):
+        key = partial.terms[0]
+        delivery = Mock(active=True, windows={key.window: key.pid})
+        with patch('input_monitor._pid', return_value=key.pid), patch('input_monitor.KeyDelivery', return_value=delivery):
             self.p.apply_rules()
             self.p.apply_rules()
         self.assertNotIn(offer.owner, self.p.pending)
         self.assertTrue(self.p.require(offer.owner, 'keyboard_read').automatic)
         self.p.decision.assert_called_once_with(offer.owner, 'Granted')
+
+    def test_pid_change_at_subscription_keeps_keyboard_pending_on_refresh_and_retry(self):
+        access = self.desktop.control_bridge.access
+        offer = self.offline_input_task(Terms('mouse_read', operations=('scroll',)))
+        self.p.revoke_group('agent')
+        self.connect_input()
+        self.p.decision = Mock()
+        key = offer.terms[1]
+        # The first attempt misses; refresh passes preparation but loses the PID at subscription.
+        with patch('input_monitor._pid', side_effect=[0, key.pid, 0]):
+            self.p.apply_rules()
+        partial = self.p.pending[offer.owner]
+        self.assertEqual((partial.id, partial.terms), (offer.id, (key,)))
+        self.assertIsNone(self.p.get(offer.owner, 'keyboard_read'))
+        with patch('input_monitor._pid', side_effect=[key.pid, 0]):
+            reply = access.command('request_permissions', dict(recipient=offer.owner, permissions=[]))
+        self.assertEqual((reply['pending'], reply['activated']), (offer.id, []))
+        self.assertIs(self.p.pending[offer.owner], partial)
+        self.p.decision.assert_not_called()
+        access.monitor.record('mouse', 'scroll', 4)
+        self.assertEqual(access.read(offer.owner, 'mouse')['events'], [('scroll', 4)])
+
+    def test_record_client_refusal_preserves_unrelated_mouse_reader_and_queued_scroll(self):
+        from Xlib.error import DisplayConnectionError
+
+        access = self.desktop.control_bridge.access
+        mouse = Terms('mouse_read', operations=('scroll',))
+        offer = self.offline_input_task(mouse)
+        self.p.revoke_group('agent')
+        request = self.p.propose([mouse])
+        display = self.connect_input()
+        self.p.decide(request, request.terms)
+        original = self.p.require('agent', 'mouse_read')
+        access.monitor.record('mouse', 'scroll', 3)
+        key = offer.terms[1]
+        with patch('input_monitor._pid', return_value=key.pid), \
+                patch('Xlib.display.Display', side_effect=DisplayConnectionError('secondary', 'refused')):
+            reply = access.command('request_permissions', dict(recipient=offer.owner, permissions=[]))
+        self.assertEqual((reply['pending'], reply['activated']), (offer.id, ['mouse_read']))
+        self.assertEqual(self.p.pending[offer.owner].terms, (key,))
+        display.close.assert_not_called()
+        self.assertIs(self.p.require('agent', 'mouse_read'), original)
+        self.assertEqual(access.read('agent', 'mouse')['events'], [('scroll', 3)])
 
     def test_implicit_retry_and_refresh_preserve_narrow_offer(self):
         self.enterContext(patch('live_tasks.LiveWorker'))

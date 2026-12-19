@@ -124,7 +124,9 @@ class DesktopAccess:
                 task = tasks.tasks.get(owner)
                 if task and task.status == 'failed' and task.visible and not task.waiting:
                     frozen.add(g.id)
-        self.monitor.subscribe(active, frozen=frozen)
+        unavailable = self.monitor.subscribe(active, frozen=frozen)
+        if unavailable:
+            p.withdraw(unavailable, 'Unavailable')
 
     def decision(self, owner, event):
         b = self.bridge
