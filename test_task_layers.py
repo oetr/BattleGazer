@@ -331,6 +331,33 @@ class LayerTests(unittest.TestCase):
         self.assertIn('1 cancelled', panel.details.text())
         self.assertFalse(self.manager.bus.read(task.id))
 
+    def test_bulk_revoke_links_cancels_mail_and_offers_without_retargeting(self):
+        from conversation_panel import SelectionList
+        from permission_panel import PermissionPanel
+        bridge = self.desktop.control_bridge
+        bridge.stopped, bridge.cancelled = False, Event()
+        tasks = self.manager
+        task = tasks.start(dict(kind='clock'))
+        tasks.permissions.configure('custom', [], messaging=['to_tasks'])
+        tasks.execute('task_send', dict(id=task.id, message={}))
+        reverse = dict(sender=task.id, recipient='agent', delivery='inbox')
+        tasks.request_link(reverse)
+        panel = PermissionPanel(bridge, self.open_task_panel().overlay)
+        panel.open()
+        def button(text):
+            return next(b for b in panel.findChildren(QPushButton) if b.text() == text and b.isEnabled())
+        button('Bulk revoke…').click()
+        rows = panel.findChild(SelectionList)
+        rows.item(rows.count() - 2).setSelected(True)
+        rows.item(rows.count() - 1).setSelected(True)
+        tasks.decide_link(next(reversed(tasks.links)), False)
+        tasks.request_link(reverse)
+        panel.refresh()
+        button('Revoke selected · 1').click()
+        self.assertFalse(tasks.read_mail(task.id))
+        self.assertEqual(list(tasks.links.values()), [False])
+        self.assertTrue(tasks.execute('task_send', dict(id=task.id, message={}))['pending'])
+
     def test_native_inboxes_accept_only_typed_operations_and_never_change_definitions(self):
         bridge = self.desktop.control_bridge
         bridge.stopped, bridge.cancelled = False, Event()

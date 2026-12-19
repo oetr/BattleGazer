@@ -51,7 +51,7 @@ class NativeConsent(unittest.TestCase):
         p.configure('custom', [Terms('overlay'), Terms('windows'), Terms('capture')])
         p.propose([Terms('gaze')])
         self.panel.open()
-        self.button('Select…').click()
+        self.button('Bulk revoke…').click()
         self.app.processEvents()
         rows = self.panel.findChild(SelectionList)
         for i, modifier in enumerate((Qt.KeyboardModifier.NoModifier, Qt.KeyboardModifier.ShiftModifier,

@@ -493,7 +493,9 @@ class PermissionPanel(ConversationPanel):
 
     def refresh(self, force=False):
         p = self.store
-        version = (p.version, self.bridge.stopped)
+        tasks = getattr(self.bridge, 'tasks', None)
+        links = tuple(tasks.links.items()) if tasks and self.page == 'Revoke' else ()
+        version = (p.version, self.bridge.stopped, links)
         if not force and version == self.version:
             for widget, grant in self.stats:
                 widget.setText(grant_usage(p, grant))
@@ -577,7 +579,7 @@ class PermissionPanel(ConversationPanel):
         elif page == 'History':
             self.history(layout)
         elif page == 'Revoke':
-            self.revoke_selection(layout)
+            self.revoke_selection(layout, tasks, links)
         elif ready:
             box = card(layout)
             label(box, permission_name(ready.terms.kind), 'title')
@@ -620,14 +622,14 @@ class PermissionPanel(ConversationPanel):
             p.invalidate()
             self.show_page('Overview')
 
-        if not paused and self.page != 'Revoke' and (p.grants or p.pending):
-            self.button(row, 'Select…', lambda: self.show_page('Revoke')).setToolTip(
-                'Select permissions and requests to revoke together')
         revoke = self.button(row, 'Revoke all', clear, 'danger')
         revoke.setEnabled(bool(p.pending or p.grants or p.rules or p.messaging or p.settings is not None))
         revoke.setToolTip('Clear saved access in every profile, active grants and pending requests')
+        if not paused and self.page != 'Revoke' and (p.grants or p.pending):
+            self.button(layout, 'Bulk revoke…', lambda: self.show_page('Revoke'), 'disclosure').setToolTip(
+                'Select permissions, requests and message links to revoke together')
 
-    def revoke_selection(self, layout):
+    def revoke_selection(self, layout, tasks, links):
         p = self.store
         label(layout, 'Select permissions to revoke', 'heading')
         label(layout, SelectionList.hint + ' Selected requests will be rejected. Saved rules stay in place; '
@@ -637,18 +639,31 @@ class PermissionPanel(ConversationPanel):
         grants = tuple(p.grants.values())
         requests = tuple(p.pending.values())
         entries = [(g.id, f'{permission_name(g.terms.kind)} · {recipient(g.request)}') for g in grants]
-        entries.extend((r.id, f'Pending: {recipient(r)} · ' + ', '.join(permission_name(t.kind) for t in r.terms))
+        entries.extend(((r.id, r.terms), f'Pending: {recipient(r)} · ' + ', '.join(permission_name(t.kind) for t in r.terms))
                        for r in requests)
+        def endpoint(owner):
+            if owner == AGENT:
+                return 'Main agent'
+            task = tasks.tasks[owner]
+            return f"{task.spec.get('name', task.kind)} · {owner[:10]}"
+        for route, active in links:
+            state = 'Link' if active else 'Pending link'
+            text = f'{state}: {endpoint(route.sender)} → {endpoint(route.recipient)}'
+            entries.append(((route, active), f"{text} · {route.channel or 'direct'} · {route.delivery}"))
         for i, (key, text) in enumerate(entries):
             rows.addItem(text)
             item = rows.item(i)
-            item.setData(Qt.ItemDataRole.UserRole, key)
+            item.setToolTip(text)
             item.setSelected(key in self.marked)
 
         def apply():
-            p.withdraw([g for g in grants if g.id in self.marked], 'Revoked')
+            marked = self.marked.copy()
+            for route, active in links:
+                if (route, active) in marked and tasks.links.get(route) is active:
+                    tasks.decide_link(route, False)
+            p.withdraw([g for g in grants if g.id in marked], 'Revoked')
             for req in requests:
-                if req.id in self.marked and p.pending.get(req.owner) is req:
+                if (req.id, req.terms) in marked and p.pending.get(req.owner) is req:
                     p.decide(req, [])
             self.show_page('Overview')
 
@@ -657,7 +672,7 @@ class PermissionPanel(ConversationPanel):
         bar.addStretch()
         revoke = self.button(bar, 'Revoke selected', apply, 'danger')
         def selection():
-            self.marked = {item.data(Qt.ItemDataRole.UserRole) for item in rows.selectedItems()}
+            self.marked = {entries[rows.row(item)][0] for item in rows.selectedItems()}
             revoke.setEnabled(bool(self.marked))
             revoke.setText(f'Revoke selected · {len(self.marked)}')
         rows.itemSelectionChanged.connect(selection)
