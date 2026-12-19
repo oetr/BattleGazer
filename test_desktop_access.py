@@ -121,6 +121,25 @@ class Access(unittest.TestCase):
         self.assertFalse(self.call('keys', keys=['x'])['ok'])
         self.assertTrue(self.p.get(AGENT, 'mouse_write'))
 
+    def test_click_and_scroll_during_mouse_motion_until_priority_is_restored(self):
+        authorize(self.b, [dict(kind='mouse_write', operations=['click', 'scroll'], total=20, rate=5,
+                                simultaneous=True)])
+        self.desktop.click.return_value = self.desktop.scroll.return_value = {}
+        mouse = self.p.require(AGENT, 'mouse_write')
+        monitor = self.b.access.monitor
+        monitor.clock = lambda: 10
+        monitor.record('mouse', 'motion', (1, 0))
+        self.assertTrue(self.call('click', button='left')['ok'])
+        self.assertTrue(self.call('scroll', dy=120)['ok'])
+
+        self.p.manage(mouse, priority=True)
+        monitor.record('mouse', 'motion', (1, 0))
+        self.assertFalse(self.call('click', button='left')['ok'])
+        self.assertFalse(self.call('scroll', dy=120)['ok'])
+        self.assertEqual(mouse.blocked['user priority'], 2)
+        self.desktop.click.assert_called_once()
+        self.desktop.scroll.assert_called_once()
+
     def test_scoped_capture_refuses_reordered_or_replaced_screens(self):
         screens = self.desktop.application.screens.return_value
         term = Terms.parse(dict(kind='capture', monitor=0, region=[1, 2, 3, 4]))

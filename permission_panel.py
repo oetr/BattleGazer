@@ -40,7 +40,7 @@ def access_text(terms):
     if terms.hold_ms:
         parts.append(f'hold up to {terms.hold_ms:,} ms')
     if terms.kind in WRITES:
-        parts.append('simultaneous input' if terms.simultaneous else 'your input takes priority + 1 s')
+        parts.append('alongside you' if terms.simultaneous else 'your input takes priority + 1 s')
     return ' · '.join(parts)
 
 
@@ -183,7 +183,17 @@ class LimitDraft:
             edit.setSelection(anchor, length)
 
 
-def limits(layout, terms, draft, *, managing=False):
+def alongside_choice(layout, terms, draft, *, checked):
+    if not terms.simultaneous:
+        return None
+    check = CheckBox(f'{NAMES[terms.kind]} alongside you')
+    check.setChecked(checked)
+    draft.bind('simultaneous', check)
+    layout.addWidget(check)
+    return check
+
+
+def limits(layout, terms, draft, alongside):
     form = QFormLayout()
     form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.FieldsStayAtSizeHint)
     form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
@@ -218,11 +228,6 @@ def limits(layout, terms, draft, *, managing=False):
         if 'hold_ms' in fields:
             fields['hold_ms'].setEnabled(operations['hold'].isChecked())
             operations['hold'].toggled.connect(fields['hold_ms'].setEnabled)
-    if terms.simultaneous:
-        priority = CheckBox('Prioritise my input + 1 s')
-        priority.setChecked(not managing)
-        draft.bind('priority', priority)
-        layout.addWidget(priority)
 
     def selected():
         values = {k: w.value() for k, w in fields.items()}
@@ -237,7 +242,9 @@ def limits(layout, terms, draft, *, managing=False):
             values['operations'] = chosen
             if 'hold' not in chosen:
                 values['hold_ms'] = 0
-        result = replace(terms, **values, simultaneous=terms.simultaneous and not priority.isChecked())
+        if alongside is not None:
+            values['simultaneous'] = alongside.isChecked()
+        result = replace(terms, **values)
         if not terms.permits(result):
             raise ValueError('Choose only the requested keys and actions.')
         return result
@@ -264,6 +271,8 @@ class PermissionChoice:
         draft.bind('expanded', self.edit)
         row.addWidget(self.edit)
         self.scope = label(box, '')
+        # Show the requested mouse mode outside Limits. Keyboard sharing stays opt-in.
+        self.alongside = alongside_choice(box, terms, draft, checked=terms.kind == 'mouse_write')
         self.summary = label(box, '', 'accent')
         self.problem = label(box, '', 'warning')
         self.form = QWidget()
@@ -271,7 +280,7 @@ class PermissionChoice:
         box.addWidget(self.form)
         content = QVBoxLayout(self.form)
         content.setContentsMargins(0, 4, 0, 4)
-        self.read = limits(content, terms, draft)
+        self.read = limits(content, terms, draft, self.alongside)
         label(content, 'Requested: ' + terms.describe(), 'muted')
 
     def preview(self):
@@ -279,6 +288,8 @@ class PermissionChoice:
         expanded = selected and self.edit.isChecked()
         self.edit.setEnabled(selected)
         self.edit.setText('Limits ▴' if expanded else 'Limits ▾')
+        if self.alongside is not None:
+            self.alongside.setVisible(selected)
         self.form.setVisible(expanded)
         self.problem.setVisible(False)
         if not selected:
@@ -751,7 +762,9 @@ class PermissionPanel(ConversationPanel):
             chosen = [t for option in options if (t := option.preview()) is not None]
             count = sum(o.check.isChecked() for o in options)
             approve.setEnabled(count > 0 and count == len(chosen) and not self.bridge.stopped)
-            if count == len(chosen) == 1 and chosen[0].kind == 'capture' and chosen[0].total == 1:
+            if any(t.simultaneous for t in chosen):
+                approve.setText('Allow alongside you' if count == 1 else f'Allow {count} · alongside you')
+            elif count == len(chosen) == 1 and chosen[0].kind == 'capture' and chosen[0].total == 1:
                 approve.setText('Allow one screenshot')
             else:
                 approve.setText('Allow 1 permission' if count == 1 else f'Allow {count} permissions')
@@ -791,7 +804,8 @@ class PermissionPanel(ConversationPanel):
             return
         if managing:
             draft = self.drafts.setdefault((g.id, g.terms), LimitDraft())
-            get = limits(box, g.terms, draft, managing=True)
+            alongside = alongside_choice(box, g.terms, draft, checked=True)
+            get = limits(box, g.terms, draft, alongside)
             problem = label(box, '', 'warning')
             apply = self.button(box, 'Tighten limits', lambda: self.store.manage(g, terms=get()), 'approve')
 

@@ -471,7 +471,10 @@ def permission_schema(kinds):
             'monitor': MONITOR_SCHEMA, 'region': REGION_SCHEMA, 'window': positive, 'pid': positive,
             'keys': {'type': 'array', 'items': {'type': 'string'}, 'maxItems': 64},
             'operations': {'type': 'array', 'items': {'type': 'string', 'enum': sorted(set.union(*OPERATIONS.values()))}},
-            'hold_ms': {**positive, 'maximum': 1000}, 'simultaneous': {'type': 'boolean', 'default': False},
+            'hold_ms': {**positive, 'maximum': 1000},
+            'simultaneous': {'type': 'boolean', 'default': False,
+                             'description': 'Writes only. True requests "alongside you" instead of yielding during '
+                                            'user input and for 1s afterwards. Only if explicitly requested.'},
             'total': {'type': 'integer', 'minimum': 0, 'description': '0 = unlimited uses'},
             'rate': {'type': 'integer', 'minimum': 0, 'maximum': 360, 'description': '0 = unlimited rate'}}}}
 
@@ -489,7 +492,9 @@ def permission_tools(profile):
                       'keyboard_write: tap, hold, chord (combinations), type (all keys); mouse_write: click, hold, '
                       'move (desktop scope), scroll; mouse_read: position, motion, buttons, scroll. hold requires '
                       'hold_ms. Writes, capture and python default to rate=1/s total=1. Count individual presses. '
-                      'Never request simultaneous control unless explicitly asked.')
+                      'Approval replaces the previous grant of that kind; combine needed operations in one entry. '
+                      'When explicitly asked to click or scroll while the user moves the mouse, set simultaneous=true '
+                      'on the mouse_write entry. Verify the enabled grant says "alongside you" in permission_status.')
     return [tool('request_permissions', help_text, {**who, 'permissions': permission_schema(kinds)}, ['permissions']),
             tool('permission_status', 'Inspect recipient grants, pending requests, decisions and task health.', who),
             tool('restrict_permission', 'Lower a grant rate or total, or restore user priority. Cannot grant or start.',

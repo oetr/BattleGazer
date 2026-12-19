@@ -369,6 +369,36 @@ class NativeConsent(unittest.TestCase):
         self.button('History').click()
         self.assertEqual(self.p.history[-1]['event'], 'Revoked')
 
+    def test_mouse_alongside_is_visible_and_survives_approval_and_start(self):
+        mouse = Terms.parse(dict(kind='mouse_write', operations=['click', 'scroll'], total=20, rate=5,
+                                 simultaneous=True))
+        self.p.propose([mouse])
+        self.panel.refresh()
+        self.app.processEvents()
+        alongside = next(c for c in self.panel.findChildren(QCheckBox) if 'alongside you' in c.text())
+        self.assertTrue(alongside.isVisible())
+        self.assertTrue(alongside.isChecked())
+        self.assertFalse(self.editor(QSpinBox, 'total').isVisible())
+        self.button('Allow alongside you').click()
+        self.assertIsNone(self.p.get(AGENT, 'mouse_write'))
+        self.button('Start mouse control').click()
+        self.assertEqual(self.p.require(AGENT, 'mouse_write').terms, mouse)
+        self.assertIn('alongside you', self.p.health(AGENT)['grants'][0]['terms'])
+
+    def test_narrowed_mouse_priority_survives_refresh_and_cannot_be_widened_in_manage(self):
+        mouse = Terms.parse(dict(kind='mouse_write', operations=['click'], total=20, simultaneous=True))
+        self.p.propose([mouse])
+        self.panel.refresh()
+        next(c for c in self.panel.findChildren(QCheckBox) if 'alongside you' in c.text()).click()
+        self.panel.refresh(force=True)
+        self.assertNotIn('alongside', self.approval().text())
+        self.approval().click()
+        self.button('Start mouse control').click()
+        self.assertFalse(self.p.require(AGENT, 'mouse_write').terms.simultaneous)
+        self.panel.toggle.click()
+        self.button('Manage').click()
+        self.assertFalse(any('alongside' in c.text() for c in self.panel.findChildren(QCheckBox)))
+
     def test_overview_starts_and_pauses_with_live_quota_and_expiry(self):
         now = 0
         self.p.clock = lambda: now
