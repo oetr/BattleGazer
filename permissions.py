@@ -62,6 +62,7 @@ class Terms:
     hold_ms: int = 0
     simultaneous: bool = False
     detail: str = ''  # Computed locally for a fixed task revision, never request prose.
+    messaging: frozenset[str] = frozenset()  # Event flows intrinsic to this task contract.
     monitors: tuple[int, ...] | None = None  # Derived from a live task, not a standalone grant request.
 
     @classmethod
@@ -325,8 +326,8 @@ class Permissions:
         if mode == 'full' and rules != {k: Terms.unrestricted(k) for k in self.available}:
             raise ValueError('Full access requires all available capabilities')
         changed = {k for k in rules.keys() | self.rules.keys() if rules.get(k) != self.rules.get(k)}
-        for owner, kind in list(self.grants):
-            if kind in changed:
+        for (owner, kind), grant in list(self.grants.items()):
+            if kind in changed or grant.automatic and not grant.terms.messaging <= choices:
                 if kind == 'microphone' and kind not in self.rules:
                     # Saving access is neither a mute nor an unmute command.
                     continue
@@ -382,7 +383,7 @@ class Permissions:
             key = owner, t.kind
             rule = self.rules.get(t.kind)
             existing = self.grants.get(key)
-            if (not rule or not rule.covers(t) or key in self.excluded
+            if (not rule or not rule.covers(t) or not t.messaging <= self.messaging or key in self.excluded
                     or owner == AGENT and t.kind == 'task'
                     or owner != AGENT and t.kind in WRITES and self.python_mode != 'control' and not native_watcher
                     or rule.total and self.budgets[t.kind].count >= rule.total):

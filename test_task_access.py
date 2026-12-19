@@ -82,7 +82,8 @@ class TaskContracts(unittest.TestCase):
         bridge = self.desktop.control_bridge
         bridge.access.monitor.open = bridge.access.monitor.sync = Mock()
         rule = Terms.parse(dict(kind='mouse_write', operations=['click'], rate=0, total=0))
-        self.p.configure('custom', [Terms('task'), Terms('overlay'), Terms('python'), rule])
+        self.p.configure('custom', [Terms('task'), Terms('overlay'), Terms('python'), rule],
+                         messaging=['to_agent', 'wake', 'between_tasks'])
         spec = dict(kind='live', sources=[], monitor=0, code='def on_frame(ctx): pass',
                     inputs=[rule.rule_data(), dict(kind='keyboard_read', keys=['left'])])
         result = self.tasks.execute('task_start', dict(spec=spec))
@@ -938,7 +939,7 @@ class TaskContracts(unittest.TestCase):
         callback = worker.submit.return_value = Future()
         tap = Terms.parse(dict(kind='keyboard_write', operations=['tap'], keys=['x']))
         self.p.configure('custom', [Terms('task'), Terms('overlay'), Terms('python', total=1),
-                                    replace(tap, total=0, rate=0)])
+                                    replace(tap, total=0, rate=0)], messaging=['to_agent', 'wake'])
         task = self.tasks.start(dict(kind='live', sources=[], monitor=0, fps=1, inputs=[tap.rule_data()],
                                      delivery='immediate', code='def on_frame(ctx): pass'))
         engine = self.tasks.live
@@ -1205,9 +1206,25 @@ class TaskContracts(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.tasks.request_access(first.id, [])
 
+    def test_automatic_task_grants_cannot_bypass_event_sharing_or_wake_choices(self):
+        rules = [Terms('task'), Terms('overlay'), Terms('python')]
+        self.p.configure('custom', rules, messaging=['to_agent'])
+        timer = self.tasks.start(dict(kind='countdown', duration_ms=1, delivery='immediate'))
+        consumer = self.event_consumer(timer)
+        self.assertTrue(timer.waiting)
+        self.p.configure('custom', rules, messaging=['to_agent', 'wake'])
+        self.assertFalse(timer.waiting)
+        self.assertTrue(consumer.waiting)
+        self.p.configure('custom', rules, messaging=['to_agent', 'wake', 'between_tasks'])
+        self.assertFalse(consumer.waiting)
+        self.tasks.emit(timer, 'expired')
+        self.p.configure('custom', rules, messaging=['to_agent', 'between_tasks'])
+        self.assertTrue(timer.waiting)
+        self.assertFalse(self.tasks.events.take(time.monotonic())['events'])
+
     def test_source_edit_prompts_for_only_uncovered_consumer_permissions(self):
         self.enterContext(patch('live_tasks.LiveWorker'))
-        self.p.configure('custom', [Terms('task'), Terms('overlay')])
+        self.p.configure('custom', [Terms('task'), Terms('overlay')], messaging=['to_agent', 'wake', 'between_tasks'])
         source = self.tasks.start(dict(kind='live', sources=[], monitor=0, code='def on_frame(ctx): pass'))
         consumer = self.event_consumer(source)
         for task in (source, consumer):
@@ -1230,7 +1247,7 @@ class TaskContracts(unittest.TestCase):
 
     def test_agent_resume_does_not_repropose_a_consumers_narrowed_request(self):
         self.enterContext(patch('live_tasks.LiveWorker'))
-        self.p.configure('custom', [Terms('task'), Terms('overlay')])
+        self.p.configure('custom', [Terms('task'), Terms('overlay')], messaging=['to_agent', 'wake', 'between_tasks'])
         source = self.tasks.start(dict(kind='live', sources=[], monitor=0, code='def on_frame(ctx): pass'))
         owner = self.event_consumer(source).id
         paused = self.tasks.update(owner, 1, dict(action='pause'))

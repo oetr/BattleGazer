@@ -28,13 +28,15 @@ def contracts(task):
     delivery = s.get('delivery', 'local')
     destination = 'local events unless separately linked' if delivery == 'local' else f'events and measurements to main agent: {delivery}'
     description = f'{task.kind} · {destination}'
+    messaging = set() if delivery == 'local' else {'to_agent', 'wake'}
     if 'source_id' in s:
+        messaging.add('between_tasks')
         description += f" · consumes events from {s['source_id']} · source contract {task.source_revision}"
     if s.get('simulate'):
         description += ' · simulated input only'
     if 'press' in s:
         description += f" · on match: tap {s['press']} in the focused target if permitted"
-    yield Terms('task', detail=description)
+    yield Terms('task', detail=description, messaging=frozenset(messaging))
     follows = s.get('anchor') == 'pointer' or task.kind == 'pointer_trail'
     if 'monitors' in s:
         selection = s['monitors']
