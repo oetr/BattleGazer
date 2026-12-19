@@ -245,9 +245,59 @@ def on_frame(ctx):
         self.assertNotIn(task.id, self.manager.layers)
         self.desktop.overlay.update.assert_called_once_with(QRect(120, 0, 100, 100))
 
+    @unittest.skipUnless(Path('/usr/bin/bwrap').exists(), 'requires Bubblewrap')
+    def test_live_messages_update_text_and_reply_without_losing_animation_state(self):
+        manager = self.manager
+        task = manager.start(dict(kind='live', sources=[], monitor=1, fps=30, code='''
+frame = 0
+text = 'original'
+def on_frame(ctx):
+    global frame, text
+    frame += 1
+    for m in ctx.messages:
+        if m.type == 'set_text':
+            text = m.data['text']
+            ctx.reply(m, dict(type='displayed', frame=frame))
+    ctx.canvas.text(5, 24, text)
+'''))
+        stream = manager.live.streams[task.id]
+        self.wait(lambda: stream.callbacks >= 2)
+        process = stream.worker.process
+        for args in [dict(sender='agent', recipient=task.id),
+                     dict(sender=task.id, recipient='agent', delivery='inbox')]:
+            manager.request_link(args)
+            manager.decide_link(next(reversed(manager.links)), True)
+        sent = manager.bus.send('agent', dict(id=task.id, message=dict(type='set_text', text='updated')))
+        self.wait(lambda: stream.drawings and stream.drawings[0]['text'] == 'updated')
+        reply, = manager.read_mail('agent')
+        self.assertEqual((reply['sender'], reply['reply_to']), (task.id, sent['message_id']))
+        self.assertGreater(reply['data']['frame'], 2)
+        self.assertIs(stream.worker.process, process)
+        self.assertEqual(task.revision, 1)
+        self.assertFalse(manager.events.take(manager.clock())['events'])
+        self.backend.grab.assert_not_called()
+
+    def test_callback_cannot_send_through_replacement_link(self):
+        worker = self.enterContext(patch('live_tasks.LiveWorker')).return_value
+        future = worker.submit.return_value = Future()
+        manager = self.manager
+        task = manager.start(dict(self.spec, code='def on_frame(ctx): pass'))
+        args = dict(sender=task.id, recipient='agent', delivery='immediate')
+        manager.request_link(args)
+        link, = manager.links
+        manager.decide_link(link, True)
+        self.wait(lambda: worker.submit.called)
+        manager.decide_link(link, False)
+        manager.request_link(args)
+        manager.decide_link(next(iter(manager.links)), True)
+        worker.submit.return_value = Future()
+        future.set_result(([], None, [], [dict(id='agent', message={'private': True})]))
+        self.wait(lambda: manager.live.streams[task.id].callbacks)
+        self.assertFalse(manager.read_mail('agent'))
+
     def test_completed_event_precedes_failure_of_next_capture(self):
         finished = Future()
-        finished.set_result(([], 'finished', []))
+        finished.set_result(([], 'finished', [], []))
         worker = self.enterContext(patch('live_tasks.LiveWorker')).return_value
         worker.submit.return_value = finished
         source = dict(name='work', window=42, pid=80)
@@ -262,7 +312,7 @@ def on_frame(ctx):
     def test_slow_scripts_only_refresh_unsynchronized_source_views(self):
         def scripted(result):
             first = Future()
-            first.set_result((result, None, []))
+            first.set_result((result, None, [], []))
             return Mock(submit=Mock(side_effect=[first, Future()]))
 
         array = [{'array': canvas(10, 10)}]

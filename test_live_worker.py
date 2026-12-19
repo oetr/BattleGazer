@@ -32,8 +32,9 @@ def on_frame(ctx):
         frame = QImage(800, 600, QImage.Format.Format_RGB32)
         frame.fill(QColor('red'))
         for number in (1, 2):
-            views, event, intents = worker.submit({'video': frame}, (800, 600), 0, 0).result(4)
+            views, event, intents, outbox = worker.submit({'video': frame}, (800, 600), 0, 0).result(4)
             self.assertFalse(intents)
+            self.assertFalse(outbox)
             self.assertEqual(views[0], {'source': 'video', 'rect': [0, 0, 800, 600]})
             self.assertEqual(views[1]['array'].pixelColor(799, 599), QColor('blue'))
             self.assertEqual(views[2]['text'], str(number))
@@ -52,7 +53,7 @@ def on_frame(ctx):
     ctx.canvas.draw_image(np.array([[[0, 0, 255, 255]]], np.uint8))
 ''', monitors={0: (-40, 0, 40, 40), 2: (50, -5, 30, 20)}, origin=(-40, -5))
         frame = QImage(1, 1, QImage.Format.Format_RGB32)
-        views, _, _ = worker.submit({'video': frame}, (120, 45), 0, 0).result(4)
+        views, _, _, _ = worker.submit({'video': frame}, (120, 45), 0, 0).result(4)
         self.assertEqual([v.get('monitor') for v in views], [2, None, 0, None])
         self.assertEqual(views[0]['array'].pixelColor(0, 0), QColor('red'))
         self.assertEqual(views[1]['x'], -20)
@@ -73,6 +74,12 @@ def on_frame(ctx):
             with self.assertRaises(ValueError):
                 worker.submit({}, (1, 1), 0, 0).result(3)
 
+    def test_forged_sender_and_oversized_outbox_do_not_leave_sandbox(self):
+        for outbox in ("[dict(id='x', sender='agent', message={})]", "[dict(id='x', message={})] * 17"):
+            worker = self.launch('def on_frame(ctx): ctx._outbox = ' + outbox)
+            with self.assertRaises(ValueError):
+                worker.submit({}, (1, 1), 0, 0).result(3)
+
     def test_isolated_input_state_and_validated_actions(self):
         worker = self.launch('''
 def on_frame(ctx):
@@ -81,7 +88,7 @@ def on_frame(ctx):
         ctx.keyboard.tap('x')
         ctx.mouse.move(2, 1)
 ''')
-        _, _, actions = worker.submit({}, (1, 1), 0, 0, {'keyboard': {'pressed': ['right']}}).result(3)
+        _, _, actions, _ = worker.submit({}, (1, 1), 0, 0, {'keyboard': {'pressed': ['right']}}).result(3)
         self.assertEqual(actions, [['set_keys', ['right']], ['tap', ['x']], ['move', [2, 1]]])
         for forged in ("[['approve', 'task']]", "[['tap',['x']]] * 17", "[['move', [1, True]]]"):
             w = self.launch('def on_frame(ctx): ctx._intents = ' + forged)

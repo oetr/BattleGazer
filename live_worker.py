@@ -15,6 +15,7 @@ from PySide6.QtGui import QImage
 from live_spec import validate_views, validate_intents
 from python_sandbox import isolated_process, validate_script
 from task_callbacks import validate_result
+from task_messages import validate_outbox
 
 
 class LiveWorker:
@@ -67,7 +68,8 @@ class LiveWorker:
             if not chunk:
                 raise RuntimeError('Live Python process exited')
             self.buffer.extend(chunk)
-            if len(self.buffer) > 65536:
+            # Allow the bounded outbox in addition to the drawing request.
+            if len(self.buffer) > 144 * 1024:
                 raise ValueError('Oversized live canvas request')
         line, _, self.buffer = self.buffer.partition(b'\n')
         data = json.loads(line)
@@ -116,6 +118,8 @@ class LiveWorker:
                 rgba = frames[name].convertToFormat(QImage.Format.Format_RGBA8888)
                 self._deadline()
                 self.channel.sendall(rgba.constBits())
+            outbox = message.pop('outbox', [])
+            validate_outbox(outbox)
             if set(message) != {'views', 'event', 'intents'}:
                 raise ValueError('Unexpected live callback result')
             validate_intents(message['intents'])
@@ -129,7 +133,7 @@ class LiveWorker:
             self._deadline()
             # Even a malicious worker cannot keep computing between callbacks.
             os.killpg(self.process.pid, signal.SIGSTOP)
-            return views, event, message['intents']
+            return views, event, message['intents'], outbox
         except BaseException:
             self.resources.close()
             raise

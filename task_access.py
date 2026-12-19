@@ -201,6 +201,32 @@ class TaskAccess:
             if g.request.owner == task.id:
                 access.release(device)
 
+    def read_mail(self, owner, on_delivery=None, *, waking=False):
+        box = self.bus.boxes.get(owner)
+        if not box or not box.pending:
+            return []
+        self.permissions.expire()
+        return self.bus.read(owner, on_delivery=on_delivery, waking=waking)
+
+    def send_outbox(self, task, version, items):
+        if not items:
+            return
+        self.permissions.expire()
+        bridge = self.desktop.control_bridge
+        if (bridge.stopped or bridge.cancelled.is_set() or self.tasks.get(task.id) is not task
+                or self.bus.versions[task.id] != version or not self.permitted(task)):
+            return
+        counts = self.bus.boxes[task.id].counts
+        for item in items:
+            try:
+                result = self.bus.send(task.id, item)
+            except ValueError:
+                # A full inbox or unavailable link must not stop animation or reveal other recipients.
+                counts['blocked'] += 1
+            else:
+                counts['sent'] += result['queued']
+                counts['blocked'] += result['rejected']
+
     def observations(self, task, on_delivery):
         result = dict(simulate=task.spec.get('simulate', False))
         for device in ('keyboard', 'mouse'):
@@ -209,6 +235,8 @@ class TaskAccess:
                     result[device] = self.desktop.control_bridge.access.read(task.id, device, on_delivery=on_delivery)
                 except PermissionError:
                     pass
+        if messages := self.read_mail(task.id, on_delivery):
+            result['messages'] = messages
         return result
 
     def deliver(self, stream):

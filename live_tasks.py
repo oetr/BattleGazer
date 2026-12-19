@@ -133,7 +133,7 @@ class Stream:
         if self.pending is None or not self.pending.done():
             return False
         future, self.pending = self.pending, None
-        self.drawings, event, actions = future.result()
+        self.drawings, event, actions, self.outbox = future.result()
         self.intents = actions
         self.submitted = self.pending_at
         if self.task.spec.get('simulate') and actions:
@@ -412,6 +412,8 @@ class LiveEngine(QObject):
             try:
                 self._layout()
                 stream.finish_callback()
+                self.manager.send_outbox(task, stream.mail_version, stream.outbox)
+                stream.outbox = []
                 if stream.intents:
                     self.manager.deliver(stream)
                     stream.intents = []
@@ -526,6 +528,7 @@ class LiveEngine(QObject):
                     if stream.cancelled or token.is_set() or time.monotonic() >= stream.expires:
                         continue
                     python = store.require(task.id, 'python')
+                    stream.mail_version = self.manager.bus.versions[task.id]
                     stream.submit(*submission, inputs)
                     store.sent(python)
                     for commit in on_delivery:

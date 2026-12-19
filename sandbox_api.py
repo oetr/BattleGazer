@@ -8,6 +8,7 @@ import os
 import resource
 import sys
 import time
+from types import SimpleNamespace
 
 
 def _restrict(seconds):
@@ -158,7 +159,28 @@ class _Mouse(_Device):
         self._intents.append(['scroll', [dx, dy]])
 
 
-class _Context:
+class _Messaging:
+    def _receive(self, inputs):
+        self.messages = tuple(SimpleNamespace(**m) for m in inputs.get('messages', ()))
+        self._outbox = []
+
+    def send(self, recipient, message, *, latest=None):
+        item = dict(id=recipient, message=message)
+        if latest is not None:
+            item['latest'] = latest
+        self._outbox.append(item)
+
+    def reply(self, request, message):
+        self._outbox.append(dict(id=request.sender, reply_to=request.id, message=message))
+
+    def publish(self, channel, message, *, latest=None):
+        item = dict(channel=channel, message=message)
+        if latest is not None:
+            item['latest'] = latest
+        self._outbox.append(item)
+
+
+class _Context(_Messaging):
     def __init__(self, packet):
         self.sources = {name: _Source(name, size) for name, size in packet['sources'].items()}
         self.canvas = _Canvas(packet['size'], packet['origin'])
@@ -168,13 +190,14 @@ class _Context:
         self.captured_at = packet['captured_at']
         self._intents = []
         inputs = packet['inputs']
+        self._receive(inputs)
         self.keyboard = _Keyboard(inputs.get('keyboard', {}), self._intents)
         self.mouse = _Mouse(inputs.get('mouse', {}), self._intents)
         self.simulating = inputs.get('simulate', False)
 
 
 def _write(packet):
-    _channel.write(json.dumps(packet, allow_nan=False).encode() + b'\n')
+    _channel.write(json.dumps(packet, ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode() + b'\n')
     _channel.flush()
 
 
@@ -186,7 +209,10 @@ def _live():
         while line := _channel.readline():
             ctx = _Context(json.loads(line))
             event = callback(ctx)
-            _write({'views': ctx.canvas.views, 'event': event, 'intents': ctx._intents})
+            result = dict(views=ctx.canvas.views, event=event, intents=ctx._intents)
+            if ctx._outbox:
+                result['outbox'] = ctx._outbox
+            _write(result)
             for array in ctx.canvas.arrays:
                 _channel.write(memoryview(array).cast('B'))
             _channel.flush()
