@@ -157,6 +157,18 @@ class QwenAgentTests(unittest.TestCase):
         self.assertIn('private-inbox', seen[1])
         self.assertNotIn('private-', json.dumps(history))
 
+    def test_correlated_task_reply_is_not_retained_in_batch_history(self):
+        seen, history = [], []
+        arguments = dict(id='note', message=dict(type='get_status'), wait_for_reply=True, timeout_ms=1000)
+        call = dict(id='query', function=dict(name='run_tools', arguments=json.dumps(dict(
+            mode='sequential', calls=[dict(name='task_send', arguments=arguments)]))))
+        def ask(messages, tools):
+            seen.append(json.dumps(messages))
+            return {'tool_calls': [call]} if len(seen) == 1 else {'content': 'Done.'}
+        run_turn(history, ask, lambda name, args: dict(ok=True, status='delivered', reply={'data': 'private-result'}))
+        self.assertIn('private-result', seen[1])
+        self.assertNotIn('private-result', json.dumps(history))
+
     def test_idle_task_event_wakes_one_normal_turn_without_faking_typed_input(self):
         seen, published = [], []
 

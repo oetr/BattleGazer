@@ -195,6 +195,7 @@ class Task:
     requirements: tuple = ()
     waiting: bool = False
     usage: dict = field(default_factory=dict)
+    display_text: str | None = None
 
     @property
     def kind(self):

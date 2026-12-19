@@ -54,7 +54,7 @@ class Messaging(unittest.TestCase):
             self.send('b' * 4000)
 
     def test_untrusted_fields_size_and_retry(self):
-        for item in [dict(sender='agent'), dict(key='fake'), dict(channel='both'),
+        for item in [dict(sender='agent'), dict(key='fake'), dict(channel='both'), dict(wait_for_reply=True),
                      dict(message={'data': float('nan')}), dict(message={'text': 'é' * 2048})]:
             with self.assertRaises(ValueError):
                 validate_outbox([dict(id='paper', message={}) | item])

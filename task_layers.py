@@ -171,6 +171,14 @@ class LayerTasks(TaskAccess, TaskManager):
         # Shutdown also uses the Stop path; don't overwrite the user's running/paused choices.
         self.settings = None
 
+    def label_image(self, task, text):
+        elements = task.spec['elements']
+        if text is not None:
+            elements = elements.copy()
+            index = next(i for i, element in enumerate(elements) if element['type'] == 'text')
+            elements[index] = dict(elements[index], text=text)
+        return self.drawing(task, elements)
+
     def drawing(self, task, elements):
         screen = self.screens[task.spec.get("monitor", 0)]
         image = canvas(screen.width(), screen.height())
@@ -263,7 +271,7 @@ class LayerTasks(TaskAccess, TaskManager):
         if task.kind == "picture":
             task.asset = load_picture(spec["image"])
         elif task.kind == "drawing":
-            task.asset = self.drawing(task, spec["elements"])
+            task.asset = self.label_image(task, task.display_text)
         elif task.kind == "pointer_trail":
             size = spec.get("size", 10)
             task.asset = canvas(size, size)
@@ -530,7 +538,10 @@ class LayerTasks(TaskAccess, TaskManager):
                 self.native_ready.add(owner)
             operations = task.message_types
             replies = []
-            text = None
+            def acknowledge(request, status):
+                if request.get('reply_requested'):
+                    replies.append(dict(id=request['sender'], reply_to=request['id'], message=dict(type=status)))
+            label_request = None
             for msg in messages:
                 kind, data = msg['type'], msg['data']
                 if kind == 'ping' and not data:
@@ -541,23 +552,28 @@ class LayerTasks(TaskAccess, TaskManager):
                 elif kind == 'reset' and kind in operations and not data:
                     task.since, task.elapsed, task.next_tick = self.clock(), 0, 0
                     task.status, task.updated = 'running', self.wall()
+                    acknowledge(msg, 'applied')
                 elif (kind == 'set_text' and kind in operations and set(data) == {'text'}
                       and isinstance(data['text'], str) and 0 < len(data['text']) <= 512):
-                    text = data['text']
+                    if label_request:
+                        acknowledge(label_request, 'blocked')
+                    label_request = msg
                 else:
                     box.counts['unsupported'] += 1
-            if text is not None:
-                elements = task.spec['elements'].copy()
-                index = next(i for i, element in enumerate(elements) if element['type'] == 'text')
-                elements[index] = dict(elements[index], text=text)
+                    acknowledge(msg, 'unsupported')
+            if label_request:
+                text = label_request['data']['text']
                 try:
-                    image = self.drawing(task, elements)
+                    image = self.label_image(task, text)
                     self.check_budget(task, image)
                 except (ValueError, OSError):
                     box.counts['blocked'] += 1
+                    acknowledge(label_request, 'blocked')
                 else:
+                    task.display_text = text
                     task.asset, task.updated = image, self.wall()
                     self.refresh(task)
+                    acknowledge(label_request, 'applied')
             self.send_outbox(task, replies)
 
     def schedule_callback(self, task, now):

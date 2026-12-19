@@ -35,11 +35,17 @@ def encode(value, *, sort_keys=False):
 
 def validate_send(item, *, agent=False):
     fields = {'id', 'channel', 'message', 'latest', 'reply_to'}
-    if agent:
-        fields.add('key')
+    if agent and isinstance(item, dict):
+        fields.update(('key', 'wait_for_reply', 'timeout_ms'))
+        wait = item.get('wait_for_reply', False)
+        timeout = item.get('timeout_ms', 1000)
+        if (type(wait) is not bool or wait and 'channel' in item or not wait and 'timeout_ms' in item
+                or type(timeout) is not int or not 1 <= timeout <= 10000):
+            raise ValueError('Direct replies only; use wait_for_reply and timeout_ms 1..10000')
     if (not isinstance(item, dict) or set(item) - fields or ('id' in item) == ('channel' in item)
             or 'reply_to' in item and 'channel' in item
-            or not all(address(v) if k == 'id' else identifier(v) for k, v in item.items() if k != 'message')):
+            or not all(address(v) if k == 'id' else identifier(v) for k, v in item.items()
+                       if k not in ('message', 'wait_for_reply', 'timeout_ms'))):
         raise ValueError('Specify one id or channel, and optional short identifiers')
     msg = item.get('message')
     if not isinstance(msg, dict) or not identifier(msg.get('type', 'message')) or len(encode(msg)) > 4096:
@@ -203,6 +209,7 @@ class MessageBus:
         self.epoch = 0
         self.approved = {}
         self.retries = OrderedDict()
+        self.waiters = {}
 
     def connect(self, route):
         targets = self.routes.setdefault((route.sender, route.channel), {})
@@ -227,6 +234,17 @@ class MessageBus:
         self.rates.pop(route, None)
         self.boxes[route.recipient].cancel(route)
         del self.approved[route]
+        for mid, (forward, reverse, _) in list(self.waiters.items()):
+            if route in (forward, reverse):
+                self.complete(mid, 'blocked')
+
+    def wait(self, mid, recipient, callback):
+        self.waiters[mid] = (self.routes[AGENT, None][recipient], self.routes[recipient, None][AGENT], callback)
+
+    def complete(self, mid, status, reply=None):
+        waiter = self.waiters.pop(mid, None)
+        if waiter:
+            waiter[2](status, reply)
 
     def forget(self, owner):
         self.boxes.pop(owner, None)
@@ -284,8 +302,11 @@ class MessageBus:
             raise ValueError('Message rate or forwarding chain limit')
         data = item['message'].copy()
         mid = uuid.uuid4().hex
-        body = encode(dict(id=mid, sender=sender, type=data.pop('type', 'message'), data=data,
-                           channel=channel, reply_to=item.get('reply_to')))
+        message = dict(id=mid, sender=sender, type=data.pop('type', 'message'), data=data,
+                       channel=channel, reply_to=item.get('reply_to'))
+        if item.get('wait_for_reply'):
+            message['reply_requested'] = True
+        body = encode(message)
         queued = 0
         for route in targets:
             if not self.rates[route].allow(now, 360):
@@ -293,7 +314,13 @@ class MessageBus:
             box = self.boxes[route.recipient]
             if box.push(route, now, body, hops, item.get('latest')):
                 queued += 1
-                if self.on_ready and len(box.pending) == 1:
+                waiter = self.waiters.get(message['reply_to'])
+                if waiter and waiter[1] is route:
+                    # The exact slot just appended, not any other mail or agent wake.
+                    slot = next(reversed(box.pending))
+                    box._commit([(slot, box.pending[slot], message)], now)
+                    self.complete(message['reply_to'], 'delivered', message)
+                elif self.on_ready and len(box.pending) == 1:
                     self.on_ready(route.recipient)
         if not queued:
             raise ValueError('Mailbox full or route rate limited')

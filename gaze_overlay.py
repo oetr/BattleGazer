@@ -733,6 +733,37 @@ class DesktopControlBridge(QObject):
         envelope["response"] = response
         envelope["done"].set()
 
+    def wait_for_task_reply(self, envelope, response):
+        bus = self.tasks.bus
+        mid, target = response['message_id'], response['recipient']
+        native = 'code' not in self.tasks.tasks[target].spec
+        timeout = envelope['request']['arguments'].get('timeout_ms', 1000)
+        deadline = time.monotonic() + timeout / 1000
+        timer = QTimer(self)
+        timer.setSingleShot(True)
+        timer.setTimerType(Qt.TimerType.PreciseTimer)
+
+        def finish(status, reply):
+            timer.stop()
+            timer.deleteLater()
+            if (self.stopped or self.permissions.paused or envelope['generation'] != self.generation
+                    or envelope['cancelled'].is_set() or envelope['expired'].is_set()):
+                self.finish(envelope, dict(ok=False, status='blocked', cancelled=True))
+                return
+            if reply is not None and time.monotonic() > deadline:
+                status, reply = 'timeout', None
+            if reply is not None:
+                response['reply'] = reply
+                if native and reply['type'] in ('applied', 'unsupported', 'blocked'):
+                    status = reply['type']
+            response.update(status=status, delivered=mid in bus.boxes[target].receipts,
+                            ok=status in ('delivered', 'applied'))
+            self.finish(envelope, response)
+
+        bus.wait(mid, target, finish)
+        timer.timeout.connect(lambda: bus.complete(mid, 'timeout'))
+        timer.start(timeout)
+
     def finish_typing(self, response: dict[str, object]) -> None:
         self.type_timer.stop()
         envelope, self.typing = self.typing, None
@@ -903,6 +934,10 @@ class DesktopControlBridge(QObject):
                         response['messages'] = messages
                 else:
                     response = {"ok": True, **self.tasks.execute(command, request.get("arguments"))}
+                    if (command == 'task_send' and request['arguments'].get('wait_for_reply')
+                            and response.get('queued') and not response.get('duplicate')):
+                        self.wait_for_task_reply(envelope, response)
+                        return
             elif command == "finish_mouse_turn":
                 if turn is None:
                     raise ValueError("Missing mouse turn")
@@ -967,6 +1002,8 @@ class DesktopControlBridge(QObject):
                 response = self.dispatch_job(job, request) if job is not None else self.controller.dispatch(request)
         except Exception as exc:
             response = {"ok": False, "error": str(exc)}
+            if command == 'task_send':
+                response['status'] = 'blocked'
         self.finish(envelope, response)
 
 

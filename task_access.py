@@ -152,8 +152,10 @@ class TaskAccess:
             raise ValueError('Choose a task recipient')
         item = dict(args, id=target)
         routes = (self.ensure_route(Route(AGENT, target), implicit=True),)
+        if item.get('wait_for_reply'):
+            routes += (self.ensure_route(Route(target, AGENT, delivery='inbox'), implicit=True),)
         if all(self.links[r] for r in routes):
-            return self.bus.send(AGENT, item)
+            return dict(self.bus.send(AGENT, item), recipient=target)
         self.expire_deferred()
         body = encode(item, sort_keys=True)
         key = item.get('key')

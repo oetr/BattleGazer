@@ -350,6 +350,9 @@ class LayerTests(unittest.TestCase):
         self.assertEqual(timer.seconds(self.now), 0)
         self.assertGreater(note.asset.width(), before)
         self.assertEqual((note.revision, note.spec['elements'][0]['text']), (1, 'I'))
+        moved = tasks.update(note.id, note.revision, dict(offset=[2, 1]))
+        self.assertEqual(moved.asset, note.asset)
+        self.assertEqual(moved.spec['elements'][0]['text'], 'I')
         self.assertEqual(tasks.bus.boxes[note.id].counts['unsupported'], 1)
         self.now = 3
         query = tasks.bus.send('agent', dict(id=timer.id, message=dict(type='get_status')))

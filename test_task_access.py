@@ -996,6 +996,52 @@ class TaskContracts(unittest.TestCase):
         self.p.invalidate(owner)
         self.assertFalse(self.tasks.live.streams)
 
+    def wait_send(self, recipient, kind, timeout=1000):
+        bridge = self.desktop.control_bridge
+        request = dict(command='task_send', generation=bridge.generation, arguments=dict(
+            id=recipient, message=dict(type=kind), wait_for_reply=True, timeout_ms=timeout))
+        env = dict(request=request, done=Event(), expired=Event(), generation=bridge.generation,
+                   cancelled=bridge.cancelled)
+        bridge.execute(env)
+        return env
+
+    def test_native_wait_uses_reverse_consent_and_reports_actual_application(self):
+        self.p.configure('custom', [Terms('task'), Terms('overlay')], messaging=['to_tasks'])
+        timer = self.tasks.start(dict(kind='stopwatch', name='watch'))
+        pending = self.wait_send('watch', 'reset')['response']
+        self.assertTrue(pending['pending'])
+        self.assertFalse(self.tasks.read_mail(timer.id))
+        self.p.configure('custom', list(self.p.rules.values()), messaging=['to_tasks', 'to_agent'])
+        self.tasks.native_messages()
+        for kind, expected in [('reset', 'applied'), ('remove', 'unsupported'), ('ping', 'delivered')]:
+            env = self.wait_send('watch', kind)
+            self.assertFalse(env['done'].is_set())
+            self.tasks.native_messages()
+            self.assertEqual(env['response']['status'], expected)
+            self.assertEqual(env['response']['reply']['reply_to'], env['response']['message_id'])
+        self.assertEqual([m['type'] for m in self.tasks.read_mail('agent')], ['applied'])
+        self.assertIn(timer.id, self.tasks.tasks)
+
+    def test_script_wait_does_not_trust_claims_or_steal_mail_and_stop_finishes_wait(self):
+        from PySide6.QtTest import QTest
+        self.p.configure('custom', [Terms.unrestricted(k) for k in ('task', 'overlay', 'python')],
+                         messaging=['to_tasks', 'to_agent'])
+        owner = self.tasks.start(dict(kind='custom_python', hook='on_message', code='def on_message(ctx): return {}')).id
+        env = self.wait_send(owner, 'trigger')
+        request, = self.tasks.read_mail(owner)
+        self.tasks.bus.send(owner, dict(id='agent', message={'type': 'unrelated'}))
+        self.tasks.bus.send(owner, dict(id='agent', reply_to=request['id'], message={'type': 'applied'}))
+        self.assertEqual(env['response']['status'], 'delivered')
+        self.assertEqual([m['type'] for m in self.tasks.read_mail('agent')], ['unrelated'])
+        env = self.wait_send(owner, 'trigger', 10)
+        self.tasks.read_mail(owner)
+        QTest.qWait(40)
+        self.assertEqual(env['response']['status'], 'timeout')
+        self.assertTrue(env['response']['delivered'])
+        env = self.wait_send(owner, 'trigger')
+        self.desktop.control_bridge.stop_tools()
+        self.assertTrue(env['response']['cancelled'])
+
     def test_agent_bridge_never_accepts_an_inbox_selector_or_forged_sender(self):
         bridge = self.desktop.control_bridge
         task = self.stream(True).task
