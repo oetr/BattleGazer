@@ -412,7 +412,7 @@ class LiveEngine(QObject):
             try:
                 self._layout()
                 stream.finish_callback()
-                self.manager.send_outbox(task, stream.mail_version, stream.outbox)
+                self.manager.send_outbox(task, stream.mail_version, stream.outbox, hops=stream.mail_hops)
                 stream.outbox = []
                 if stream.intents:
                     self.manager.deliver(stream)
@@ -533,6 +533,7 @@ class LiveEngine(QObject):
                     store.sent(python)
                     for commit in on_delivery:
                         commit()
+                    stream.mail_hops = self.manager.bus.forward_hops(task.id, inputs.get('messages'))
                 except Exception as exc:
                     self._failed(stream, exc)
                     continue

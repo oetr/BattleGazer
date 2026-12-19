@@ -588,6 +588,7 @@ class LayerTasks(TaskAccess, TaskManager):
         self.inflight[task.id] = task, job, self.pool.submit(job.invoke), token, source
         for commit in on_delivery:
             commit()
+        job.mail_hops = self.bus.forward_hops(task.id, mail)
 
     def collect_callbacks(self):
         for identifier, (task, job, future, token, source) in list(self.inflight.items()):
@@ -612,7 +613,7 @@ class LayerTasks(TaskAccess, TaskManager):
                     self.refresh(task)
                 if "event" in result:
                     self.emit(task, result["event"])
-                self.send_outbox(task, job.mail_version, result.get('outbox'))
+                self.send_outbox(task, job.mail_version, result.get('outbox'), hops=job.mail_hops)
             except Exception as exc:
                 self.fail(task, exc)
 

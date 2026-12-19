@@ -217,12 +217,18 @@ class MessageBus:
             return []
         return box.read(self.clock(), on_delivery, waking)
 
-    def send(self, sender, item):
+    def forward_hops(self, owner, messages):
+        if not messages:
+            return 0
+        # A worker can forward a batch with send/publish instead of explicitly replying.
+        receipts = self.boxes[owner].receipts
+        return 1 + max(receipts[m['id']][1] for m in messages)
+
+    def send(self, sender, item, *, hops=0):
         validate_send(item, agent=sender == AGENT)
         now = self.clock()
         channel = item.get('channel')
         targets = self.routes.get((sender, channel), {})
-        hops = 0
         if not channel:
             target = self.aliases.get((sender, item['id']), item['id'])
             targets = (targets[target],) if target in targets else ()
@@ -246,7 +252,7 @@ class MessageBus:
                         raise ValueError('Message key already used; choose a fresh key')
                     return dict(result, duplicate=True)
         if hops > MAX_HOPS or not self.rates[sender].allow(now, 720):
-            raise ValueError('Message rate or reply chain limit')
+            raise ValueError('Message rate or forwarding chain limit')
         data = item['message'].copy()
         mid = uuid.uuid4().hex
         body = encode(dict(id=mid, sender=sender, type=data.pop('type', 'message'), data=data,

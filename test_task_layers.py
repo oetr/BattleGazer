@@ -410,6 +410,35 @@ class LayerTests(unittest.TestCase):
         self.assertEqual((event["event"], event["count"]), ("lost_tracking", 1))
 
     @unittest.skipUnless(Path("/usr/bin/bwrap").exists(), "needs Bubblewrap")
+    def test_on_message_forwarding_loop_stops_even_at_low_rates(self):
+        self.desktop.control_bridge = SimpleNamespace(stopped=False, cancelled=Event(),
+            profile=ToolProfile.DESKTOP, python_mode='observe')
+        tasks = LayerTasks(self.desktop, paint_annotation, clock=lambda: self.now)
+        self.addCleanup(tasks.close)
+        first, second = [tasks.start(dict(kind='custom_python', hook='on_message', code='''
+def on_message(ctx):
+    ctx.publish('echo', {})
+    return {}
+''')) for _ in range(2)]
+        for args in [dict(sender='agent', recipient=first.id),
+                     dict(sender=first.id, recipient=second.id, channel='echo'),
+                     dict(sender=second.id, recipient=first.id, channel='echo')]:
+            tasks.request_link(args)
+            tasks.decide_link(next(reversed(tasks.links)), True)
+        tasks.execute('task_send', dict(id=first.id, message={}))
+        for self.now in range(9):
+            tasks.frame(QPoint())
+            current = (first, second)[self.now % 2]
+            tasks.inflight[current.id][2].result(timeout=3)
+        self.now += 1
+        tasks.frame(QPoint())
+        self.assertFalse(tasks.inflight)
+        self.assertEqual(tasks.bus.boxes[first.id].counts['blocked'], 1)
+        tasks.execute('task_send', dict(id=first.id, message={}))
+        tasks.frame(QPoint())
+        self.assertIn(first.id, tasks.inflight)
+
+    @unittest.skipUnless(Path("/usr/bin/bwrap").exists(), "needs Bubblewrap")
     def test_on_message_sleeps_and_publishes_to_authorized_peer_only(self):
         self.desktop.control_bridge = SimpleNamespace(stopped=False, cancelled=Event(),
             profile=ToolProfile.DESKTOP, python_mode='observe')
