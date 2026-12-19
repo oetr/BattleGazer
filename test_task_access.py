@@ -1027,8 +1027,15 @@ class TaskContracts(unittest.TestCase):
         req = self.tasks.request_access(task.id, [])
         self.p.decide(req, req.terms)
         self.tasks.request_link(args)
-        self.tasks.suspend()
+        route, = self.tasks.links
+        self.tasks.decide_link(route, True)
+        self.tasks.bus.send(task.id, dict(id='agent', message=dict(type='secret')))
+        self.tasks.request_link(dict(sender='agent', recipient=task.id))
+        self.desktop.control_bridge.stop_tools()
         self.assertFalse(self.tasks.links)
+        self.assertFalse(self.tasks.read_mail('agent'))
+        with self.assertRaises(ValueError):
+            self.tasks.decide_link(route, True)
 
     def event_consumer(self, source):
         return self.tasks.start(dict(kind='custom_python', source_id=source.id, hook='on_event',

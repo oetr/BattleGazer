@@ -82,6 +82,37 @@ class LayerTests(unittest.TestCase):
         restored.update(blue.id, restored.tasks[blue.id].revision, {"action": "hide"})
         self.assertEqual(top_color(), QColor("red"))
 
+    def test_reload_restores_the_definition_but_not_mail_or_links(self):
+        path = str(Path(self.enterContext(TemporaryDirectory())) / 'settings.ini')
+        bridge = self.desktop.control_bridge
+        bridge.stopped, bridge.cancelled = False, Event()
+        tasks = self.manager
+        tasks.open_store(QSettings(path, QSettings.Format.IniFormat), ['display'])
+        task = tasks.start(dict(kind='clock', restore=True))
+        tasks.request_link(dict(sender='agent', recipient=task.id, alias='private-alias'))
+        route, = tasks.links
+        tasks.decide_link(route, True)
+        tasks.request_link(dict(sender=task.id, recipient='agent', delivery='inbox', channel='private-offer'))
+        item = dict(id=task.id, key='private-retry', message={'text': 'private-message'})
+        tasks.execute('task_send', item)
+        tasks.save()
+        tasks.settings.sync()
+        self.assertNotIn('private-', tasks.settings.value(tasks.store_key))
+        tasks.close()
+        self.desktop.overlay.task_layers.clear()
+        restored = LayerTasks(self.desktop, paint_annotation)
+        self.addCleanup(restored.close)
+        restored.open_store(QSettings(path, QSettings.Format.IniFormat), ['display'])
+        saved = restored.tasks[task.id]
+        self.assertEqual(saved.status, 'suspended')
+        restored.update(saved.id, saved.revision, dict(action='resume'))
+        self.assertFalse(restored.links)
+        self.assertEqual(restored.read_mail(task.id), [])
+        with self.assertRaises(ValueError):
+            restored.decide_link(route, True)
+        with self.assertRaisesRegex(ValueError, 'No approved'):
+            restored.execute('task_send', item)
+
     def test_delayed_trail_across_monitors_and_pause(self):
         trail = self.manager.start(dict(kind="pointer_trail"))
         self.manager.frame(QPoint(-10, 50))
