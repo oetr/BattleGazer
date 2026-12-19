@@ -126,6 +126,8 @@ class TaskPanel(ConversationPanel):
             via = f'Channel: {route.channel}' if route.channel else 'Direct'
             if route.alias:
                 via += f' · alias {route.alias}'
+            if route.event:
+                via += f" · {route.event} → {route.describe(active)['operation']}"
             label(box, f'{via} · {route.delivery}', 'accent')
             if not active:
                 label(box, 'The sender can share its observations with this recipient, which may act on or relay them.', 'warning')

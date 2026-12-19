@@ -9,7 +9,7 @@ from threading import Event
 
 from desktop_control import capture_options
 from permissions import AGENT, WRITES, Terms
-from task_messages import MAX_BYTES, MAX_PENDING, TTL, Deferred, MessageBus, Route, encode
+from task_messages import MAX_BYTES, MAX_PENDING, NATIVE_EVENTS, TTL, Deferred, MessageBus, Route, encode
 
 
 def security_spec(spec):
@@ -121,6 +121,8 @@ class TaskAccess:
     def request_link(self, args):
         sender = self.resolve(args['sender'])
         route = Route.parse(dict(args, sender=sender, recipient=self.resolve(args['recipient'], sender)))
+        if route.event and route.event not in NATIVE_EVENTS.get(self.tasks[sender].kind, ()):
+            raise ValueError('Choose an event from the sending task’s event_types')
         route = self.ensure_route(route)
         return dict(active=self.links[route], pending=not self.links[route])
 
@@ -131,7 +133,7 @@ class TaskAccess:
             return other
         self.check_endpoints(route)
         if other:
-            if (other.delivery, other.alias) != (route.delivery, route.alias):
+            if vars(other) != vars(route):
                 raise ValueError('Revoke the existing link in Tasks first')
             return other
         if route.alias:

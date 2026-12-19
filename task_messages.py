@@ -19,6 +19,8 @@ MAX_BATCH = 16
 TTL = 60
 MAX_HOPS = 8
 WAKE = ('inbox', 'batched', 'immediate')
+NATIVE_EVENTS = dict(countdown=('expired',), region_watcher=('changed',), color_watcher=('matched', 'unmatched'),
+                     progress_watcher=('completed', 'stalled', 'lost_tracking'))
 
 
 def identifier(value):
@@ -66,12 +68,29 @@ class Route:
     channel: str | None = None
     alias: str | None = None
     delivery: str = 'local'
+    event: str | None = None
+    message: bytes | None = None
+
+    def describe(self, active):
+        info = dict(sender=self.sender, recipient=self.recipient, channel=self.channel, alias=self.alias,
+                    delivery=self.delivery, active=active)
+        if self.event:
+            info.update(event=self.event, operation=json.loads(self.message)['type'])
+        return info
 
     @classmethod
     def parse(cls, args):
         if (not isinstance(args, dict) or not {'sender', 'recipient'} <= set(args) <= set(cls.__annotations__)
-                or not all(address(v) if k in ('sender', 'recipient') else identifier(v) for k, v in args.items())):
+                or not all(address(v) if k in ('sender', 'recipient') else identifier(v)
+                           for k, v in args.items() if k != 'message')):
             raise ValueError('Specify sender and recipient IDs and optional channel, alias or delivery')
+        if 'event' in args or 'message' in args:
+            message = args.get('message')
+            validate_send(dict(id=args['recipient'], message=message))
+            if ('event' not in args or 'type' not in message or 'channel' in args
+                    or AGENT in (args['sender'], args['recipient'])):
+                raise ValueError('Specify event and typed message on a direct task-to-task link')
+            args = dict(args, message=encode(message, sort_keys=True))
         route = cls(**args)
         if route.sender == route.recipient:
             raise ValueError('Choose two different endpoints')
@@ -301,6 +320,11 @@ class MessageBus:
         if hops > MAX_HOPS or not self.rates[sender].allow(now, 720):
             raise ValueError('Message rate or forwarding chain limit')
         data = item['message'].copy()
+        if not channel and targets[0].event:
+            route = targets[0]
+            if 'reply_to' in item or data.get('type') != route.event:
+                raise ValueError('Link allows only the configured event')
+            data = json.loads(route.message)
         mid = uuid.uuid4().hex
         message = dict(id=mid, sender=sender, type=data.pop('type', 'message'), data=data,
                        channel=channel, reply_to=item.get('reply_to'))

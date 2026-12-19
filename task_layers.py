@@ -226,7 +226,7 @@ class LayerTasks(TaskAccess, TaskManager):
         if name == "task_list":
             if 'links' in include:
                 owners = {item['id'] for item in result['tasks']}
-                result['links'] = [dict(vars(r), active=active) for r, active in self.links.items()
+                result['links'] = [r.describe(active) for r, active in self.links.items()
                                    if r.sender in owners or r.recipient in owners]
             if 'messages' in include:
                 for item in result['tasks']:
@@ -520,8 +520,9 @@ class LayerTasks(TaskAccess, TaskManager):
                 if channel:
                     items.append(dict(channel=channel, message=payload))
                 else:
-                    items.extend(dict(id=target, message=payload) for target in targets)
-        self.send_outbox(task, items)
+                    items.extend(dict(id=target, message=payload) for target, route in targets.items()
+                                 if not route.event or route.event == event)
+        self.send_outbox(task, items, hops=task.event_hops)
 
     def native_messages(self):
         # Never call another handler from send(). Limit redraws to one per batch.
@@ -550,6 +551,7 @@ class LayerTasks(TaskAccess, TaskManager):
                     status = dict(type='status', status=task.display_status, elapsed_ms=round(task.seconds(self.clock()) * 1000))
                     replies.append(dict(id=msg['sender'], reply_to=msg['id'], message=status))
                 elif kind == 'reset' and kind in operations and not data:
+                    task.event_hops = box.receipts[msg['id']][1] + 1
                     task.since, task.elapsed, task.next_tick = self.clock(), 0, 0
                     task.status, task.updated = 'running', self.wall()
                     acknowledge(msg, 'applied')
@@ -618,6 +620,7 @@ class LayerTasks(TaskAccess, TaskManager):
         for commit in on_delivery:
             commit()
         job.dispatch = self.bus.dispatch(task.id, mail)
+        job.source_hops = source.event_hops + 1 if source else 0
 
     def collect_callbacks(self):
         for identifier, (task, job, future, token, source) in list(self.inflight.items()):
@@ -642,7 +645,7 @@ class LayerTasks(TaskAccess, TaskManager):
                     self.refresh(task)
                 if "event" in result:
                     self.emit(task, result["event"])
-                self.send_outbox(task, result.get('outbox'), dispatch=job.dispatch)
+                self.send_outbox(task, result.get('outbox'), dispatch=job.dispatch, hops=job.source_hops)
             except Exception as exc:
                 self.fail(task, exc)
             finally:

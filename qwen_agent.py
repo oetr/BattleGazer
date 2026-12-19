@@ -631,9 +631,12 @@ def task_tools(profile, python_enabled=False):
                  'messaging choices apply; otherwise approve in Tasks. '
                  'Omit channel for direct delivery, optionally naming recipient by sender-local alias. For broadcast '
                  'link each subscriber to the same sender and channel. Countdown and watcher events publish '
-                 'automatically to their links. To agent specify delivery: inbox (silent), batched (10 or 5s) or '
+                 'automatically to their links. For a direct task-to-task link, optionally translate one event '
+                 'from event_types to a fixed typed message, e.g. event="expired", message={"type":"set_text",'
+                 '"text":"Time is up!"}. To agent specify delivery: inbox (silent), batched (10 or 5s) or '
                  'immediate (next idle turn). Pause, code edits or revocation break links. Check task_list.',
                  dict(sender=label, recipient=label, alias=identifier, channel=identifier,
+                      event=identifier, message=dict(type='object'),
                       delivery=dict(type='string', enum=['local', 'inbox', 'batched', 'immediate'])),
                  ['sender', 'recipient']),
             tool('task_send', 'Send up to 4096 JSON bytes by id (auto-link or pending approval) or approved channel. Optional '

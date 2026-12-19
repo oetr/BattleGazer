@@ -360,6 +360,41 @@ class LayerTests(unittest.TestCase):
         answer, = tasks.read_mail('agent')
         self.assertEqual((answer['reply_to'], answer['data']['elapsed_ms']), (query['message_id'], 1000))
 
+    def test_countdown_translation_uses_exact_approval_and_never_asks_agent(self):
+        bridge = self.desktop.control_bridge
+        bridge.stopped, bridge.cancelled = False, Event()
+        tasks = self.manager
+        timer = tasks.start(dict(kind='countdown', duration_ms=1000))
+        paper = tasks.start(dict(kind='drawing', name='Paper Post', elements=[dict(type='text', x=1, y=50, text='I')]))
+        args = dict(sender=timer.id, recipient='paper post', event='expired',
+                    message=dict(type='set_text', text='Time is up!'))
+        self.assertTrue(tasks.execute('task_link', args)['pending'])
+        self.assertNotIn('Time is up!', str(tasks.execute('task_list', {})))
+        args['message']['text'] = 'changed'
+        with self.assertRaisesRegex(ValueError, 'Revoke'):
+            tasks.execute('task_link', args)
+        tasks.decide_link(next(iter(tasks.links)), True)
+        self.now = 1
+        tasks.frame(QPoint())
+        tasks.frame(QPoint())
+        self.assertEqual(paper.display_text, 'Time is up!')
+        self.assertFalse(tasks.events.take(self.now)['events'])
+        self.assertFalse(tasks.read_mail('agent'))
+
+    def test_translated_expiration_reset_cycle_cannot_restart_forwarding_depth(self):
+        bridge = self.desktop.control_bridge
+        bridge.stopped, bridge.cancelled = False, Event()
+        tasks = self.manager
+        tasks.permissions.configure('custom', [], messaging=['between_tasks'])
+        first, second = [tasks.start(dict(kind='countdown', duration_ms=1000)) for _ in range(2)]
+        for sender, recipient in [(first, second), (second, first)]:
+            tasks.request_link(dict(sender=sender.id, recipient=recipient.id, event='expired', message=dict(type='reset')))
+        for self.now in range(30):
+            tasks.frame(QPoint())
+        for task in first, second:
+            self.assertEqual(task.status, 'finished')
+            self.assertEqual(tasks.bus.boxes[task.id].counts['blocked'], 1)
+
     def test_only_local_approval_can_arm_one_fresh_match(self):
         target = (123, 456, "Player")
         self.desktop.control_bridge.cancelled = Event()

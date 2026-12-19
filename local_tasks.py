@@ -14,7 +14,7 @@ from screen_tools import TaskDetector, WATCHERS, validate_watcher
 from live_spec import validate_live
 from python_sandbox import validate_script
 from task_callbacks import HOOKS, validate_state
-from task_messages import Route, address, encode, identifier, validate_send
+from task_messages import NATIVE_EVENTS, Route, address, encode, identifier, validate_send
 
 
 VISUAL = ("clock", "countdown", "stopwatch", "drawing", "picture")
@@ -196,6 +196,7 @@ class Task:
     waiting: bool = False
     usage: dict = field(default_factory=dict)
     display_text: str | None = None
+    event_hops: int = 0
 
     @property
     def kind(self):
@@ -434,6 +435,8 @@ class TaskManager:
                     item['metrics'] = task.metrics.copy()
             if 'messages' in include:
                 item['message_types'] = task.message_types
+                if task.kind in NATIVE_EVENTS:
+                    item['event_types'] = list(NATIVE_EVENTS[task.kind])
                 if 'interface' in task.spec:
                     item['untrusted_interface'] = task.spec['interface']
             items.append(item)
