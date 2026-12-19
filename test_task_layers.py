@@ -239,9 +239,15 @@ class LayerTests(unittest.TestCase):
         QTest.mousePress(panel.remove, left)
         self.manager.update(tasks[1].id, 1, dict(action='hide'))
         panel.refresh()
+        QTest.mouseMove(panel.remove, QPoint(-5, -5))
+        QTest.mouseMove(panel.remove, panel.remove.rect().center())
         QTest.mouseRelease(panel.remove, left)
         self.assertEqual(len(self.manager.tasks), 5)
-        panel.remove.click()
+        QTest.mousePress(panel.remove, left)
+        panel.refresh()
+        QTest.mouseMove(panel.remove, QPoint(-5, -5))
+        QTest.mouseMove(panel.remove, panel.remove.rect().center())
+        QTest.mouseRelease(panel.remove, left)
         self.assertEqual(list(self.manager.tasks), [tasks[4].id])
 
     def test_stale_bulk_removal_leaves_every_task_until_reconfirmed(self):

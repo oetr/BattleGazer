@@ -51,17 +51,16 @@ class TaskPanel(ConversationPanel):
         self.more.toggled.connect(self.details.setVisible)
         self.pause = QPushButton()
         self.visibility = QPushButton()
-        self.remove = QPushButton("Remove")
-        self.remove.setProperty('role', 'danger')
+        self.remove = None
+        self.marked = None
         self.restore = CheckBox("Restore on launch")
         self.restore.setToolTip('Restore the task definition. Resume it individually after launch.')
         self.pictures = QPushButton("Pictures…")
-        actions = line(self.controls)
-        actions.addWidget(self.pause)
-        actions.addWidget(self.visibility)
-        actions.addWidget(self.more)
-        actions.addStretch()
-        actions.addWidget(self.remove)
+        self.task_actions = line(self.controls)
+        self.task_actions.addWidget(self.pause)
+        self.task_actions.addWidget(self.visibility)
+        self.task_actions.addWidget(self.more)
+        self.task_actions.addStretch()
         settings = line(self.controls)
         settings.addWidget(self.restore)
         settings.addStretch()
@@ -73,8 +72,6 @@ class TaskPanel(ConversationPanel):
         self.selection = None
         self.pause.clicked.connect(lambda: self.change(action=self.pause.text().lower()))
         self.visibility.clicked.connect(lambda: self.change(action=self.visibility.text().lower()))
-        self.marked = ()
-        self.remove.clicked.connect(self.remove_selected)
         self.restore.clicked.connect(lambda checked: self.change(restore=checked))
         self.pictures.setToolTip("Put PNG files in the local task pictures folder")
         self.pictures.clicked.connect(self.open_pictures)
@@ -93,7 +90,7 @@ class TaskPanel(ConversationPanel):
     def deactivate(self):
         super().deactivate()
         self.set_offer(None)
-
+        self.set_removal(())
         self.show_links(())
 
     def endpoint(self, owner):
@@ -189,11 +186,28 @@ class TaskPanel(ConversationPanel):
         self.notice.setText(message)
         self.notice.setVisible(bool(message))
 
-    def remove_selected(self):
-        if self.tasks.desktop.control_bridge.cancelled.is_set():
+    def set_removal(self, targets):
+        if targets == self.marked:
+            return
+        # Like an approval, a held Remove press belongs to one exact set of revisions.
+        if self.remove is not None:
+            self.remove.setEnabled(False)
+            self.remove.hide()
+            self.task_actions.removeWidget(self.remove)
+            self.remove.deleteLater()
+        self.marked = targets
+        count = len(targets)
+        self.remove = QPushButton(f'Remove {count}' if count > 1 else 'Remove')
+        self.remove.setProperty('role', 'danger')
+        self.remove.clicked.connect(lambda: self.remove_selected(targets))
+        self.task_actions.addWidget(self.remove)
+        self.remove.setVisible(bool(count))
+
+    def remove_selected(self, targets):
+        if targets is not self.marked or self.tasks.desktop.control_bridge.cancelled.is_set():
             return
         try:
-            self.tasks.remove_selected(self.marked)
+            self.tasks.remove_selected(targets)
         except ValueError as exc:
             self.refresh()
             self.show_notice(str(exc))
@@ -245,14 +259,11 @@ class TaskPanel(ConversationPanel):
         # Ctrl-click can leave keyboard focus on an unselected row.
         chosen = [t for t in entries if t['id'] in marked]
         targets = tuple((t['id'], t['revision']) for t in chosen)
-        if targets != self.marked:
-            self.remove.setDown(False)
-            self.marked = targets
+        self.set_removal(targets)
         count = len(chosen)
         t = chosen[0] if count == 1 else None
         self.hint.setVisible(len(entries) > 1)
         self.rows.setVisible(bool(entries))
-        self.remove.setVisible(bool(count))
         for widget in (self.status, self.pause, self.visibility, self.restore, self.more):
             widget.setVisible(bool(t))
         if t:
@@ -276,7 +287,6 @@ class TaskPanel(ConversationPanel):
                     if active and t and t['id'] in (r.sender, r.recipient))
         self.show_links(tuple(rows))
         enabled = not tasks.desktop.control_bridge.cancelled.is_set()
-        self.remove.setText(f'Remove {count}' if count > 1 else 'Remove')
         self.remove.setEnabled(enabled and bool(count))
         enabled = enabled and bool(t)
         self.restore.setEnabled(enabled)
