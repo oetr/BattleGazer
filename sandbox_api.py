@@ -1,5 +1,6 @@
 """Python entry point mounted read-only inside the isolated runtime."""
 
+from copy import deepcopy
 import ctypes
 import errno
 import io
@@ -165,20 +166,20 @@ class _Messaging:
         self.messages = tuple(SimpleNamespace(**m) for m in inputs.get('messages', ()))
         self._outbox = []
 
-    def send(self, recipient, message, *, latest=None):
-        item = dict(id=recipient, message=message)
+    def _queue(self, message, *, latest=None, **address):
+        # The callback can reuse and mutate its data before the outbox is serialized.
         if latest is not None:
-            item['latest'] = latest
-        self._outbox.append(item)
+            address['latest'] = latest
+        self._outbox.append(dict(address, message=deepcopy(message)))
+
+    def send(self, recipient, message, *, latest=None):
+        self._queue(message, id=recipient, latest=latest)
 
     def reply(self, request, message):
-        self._outbox.append(dict(id=request.sender, reply_to=request.id, message=message))
+        self._queue(message, id=request.sender, reply_to=request.id)
 
     def publish(self, channel, message, *, latest=None):
-        item = dict(channel=channel, message=message)
-        if latest is not None:
-            item['latest'] = latest
-        self._outbox.append(item)
+        self._queue(message, channel=channel, latest=latest)
 
 
 class _TaskContext(dict, _Messaging):

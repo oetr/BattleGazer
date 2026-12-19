@@ -74,6 +74,18 @@ def on_frame(ctx):
             with self.assertRaises(ValueError):
                 worker.submit({}, (1, 1), 0, 0).result(3)
 
+    def test_each_outgoing_message_captures_the_value_at_send_time(self):
+        worker = self.launch('''
+def on_frame(ctx):
+    report = {'values': [1]}
+    ctx.send('agent', report)
+    report['values'].append(2)
+    ctx.publish('meter', report)
+    report['values'].clear()
+''')
+        _, _, _, outbox = worker.submit({}, (1, 1), 0, 0).result(3)
+        self.assertEqual([item['message']['values'] for item in outbox], [[1], [1, 2]])
+
     def test_forged_sender_and_oversized_outbox_do_not_leave_sandbox(self):
         for outbox in ("[dict(id='x', sender='agent', message={})]", "[dict(id='x', message={})] * 17"):
             worker = self.launch('def on_frame(ctx): ctx._outbox = ' + outbox)
