@@ -23,6 +23,20 @@ class TaskTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.manager.execute("task_start", start)
 
+    def test_active_start_keys_survive_churn_and_restore(self):
+        spec = dict(kind='clock', restore=True)
+        first = self.manager.start(spec, 'first')
+        for i in range(300):
+            task = self.manager.start(spec, str(i))
+            if i % 2:
+                self.manager.update(task.id, 1, dict(action='remove'))
+        self.assertIs(self.manager.start(spec, 'first'), first)
+        restored = TaskManager(ToolProfile.DESKTOP)
+        for record in self.manager.snapshot():
+            restored.restore(record)
+        self.assertEqual(len(restored.tasks), 151)
+        self.assertEqual(restored.start(spec, 'first').id, first.id)
+
     def test_hidden_time_advances_paused_and_suspended_time_does_not(self):
         timer = self.manager.start(dict(kind="countdown", duration_ms=5000, delivery="immediate"))
         self.manager.update(timer.id, 1, {"action": "hide"})

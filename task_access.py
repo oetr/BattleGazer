@@ -88,8 +88,6 @@ class TaskAccess:
                 return dict(active=active, pending=not active)
             if route.alias and route.alias == other.alias:
                 raise ValueError('Alias already requested by this sender')
-        if len(self.links) >= 512 or list(self.links.values()).count(False) >= 32:
-            raise ValueError('Message link limit reached')
         # A saved permission to run a task never authorizes a new information flow.
         self.links[route] = False
         return dict(active=False, pending=True)

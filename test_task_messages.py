@@ -50,6 +50,12 @@ class Messaging(unittest.TestCase):
             self.send('different', key='once')
         self.assertEqual(len(self.bus.read('paper')), 1)
 
+    def test_busy_sender_keeps_retry_protection_until_expiry(self):
+        first = self.send('one', key='first')
+        for i in range(200):
+            self.send(i, key=str(i), latest='counter')
+        self.assertEqual(self.send('one', key='first'), dict(first, duplicate=True))
+
     def test_retry_ignores_json_order_but_never_retargets_a_new_approval(self):
         first = self.send('hi', key='once')
         retry = dict(message=dict(text='hi', type='text'), key='once', id='note')

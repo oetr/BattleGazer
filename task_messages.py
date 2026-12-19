@@ -245,14 +245,15 @@ class MessageBus:
             raise ValueError('No approved message route')
         key = item.get('key')
         if key:
+            while self.retries and now - next(iter(self.retries.values()))[0] >= TTL:
+                self.retries.popitem(last=False)
             # Bind retries to the actual approvals, not just a reusable alias or channel name.
             signature = hashlib.sha256(encode(item, sort_keys=True)).digest(), tuple(targets)
             if key in self.retries:
-                at, original, result = self.retries[key]
-                if now - at < TTL:
-                    if original != signature:
-                        raise ValueError('Message key already used; choose a fresh key')
-                    return dict(result, duplicate=True)
+                _, original, result = self.retries[key]
+                if original != signature:
+                    raise ValueError('Message key already used; choose a fresh key')
+                return dict(result, duplicate=True)
         if hops > MAX_HOPS or not self.rates[sender].allow(now, 720):
             raise ValueError('Message rate or forwarding chain limit')
         data = item['message'].copy()
@@ -273,7 +274,4 @@ class MessageBus:
         result = dict(message_id=mid, queued=queued, rejected=len(targets) - queued)
         if key:
             self.retries[key] = now, signature, result.copy()
-            self.retries.move_to_end(key)
-            if len(self.retries) > 128:
-                self.retries.popitem(last=False)
         return result

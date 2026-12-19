@@ -22,7 +22,6 @@ PLACEMENT = {"monitor", "anchor", "offset", "z_index"}
 LIVE_CHANGE = {"monitor", "monitors", "output", "sources", "views", "code", "sync", "fps", "z_index", "inputs", "simulate"}
 ANCHORS = ("top_left", "top_right", "bottom_left", "bottom_right", "center", "pointer")
 DELIVERY = ("local", "immediate", "batched")
-MAX_TASKS = 16
 MAX_EVENTS = 128
 EVENT_TTL = 60
 
@@ -297,22 +296,18 @@ class TaskManager:
         self.tasks = {}
         self.events = EventQueue()
         self.keys = {}
+        self.retired_keys = deque(maxlen=128)
 
     def prepare(self, task):
         validate_spec(task.spec, self.profile, self.python_enabled)
         if "press" in task.spec and any("press" in t.spec and t.id != task.id for t in self.tasks.values()):
             raise ValueError("Only one watcher may request input at a time")
-        if task.kind == "live" and sum(t.kind == "live" and t.id != task.id for t in self.tasks.values()) >= 4:
-            raise ValueError("Live task limit reached; combine views on one canvas")
-        if task.kind == "custom_python":
-            if sum(t.kind == task.kind and t.id != task.id for t in self.tasks.values()) >= 4:
-                raise ValueError("Custom task limit reached")
-            if task.spec["hook"] == "on_event":
-                source = self.tasks.get(task.spec["source_id"])
-                if source is None or source.kind == "custom_python":
-                    raise ValueError("Choose a built-in task as the event source")
-                task.source_sequence = source.sequence
-                task.source_revision = source.contract_revision
+        if task.kind == "custom_python" and task.spec["hook"] == "on_event":
+            source = self.tasks.get(task.spec["source_id"])
+            if source is None or source.kind == "custom_python":
+                raise ValueError("Choose a built-in task as the event source")
+            task.source_sequence = source.sequence
+            task.source_revision = source.contract_revision
         if task.kind in WATCHERS and task.detector is None:
             task.detector = TaskDetector(task.spec)
 
@@ -321,26 +316,26 @@ class TaskManager:
             self.events.cancel(old.id)
             if new is None:
                 del self.tasks[old.id]
+                if old.key is not None:
+                    del self.keys[old.key]
+                    self.retired_keys.append(old.key)
         if new is not None:
             self.tasks[new.id] = new
 
     def start(self, spec, key=None):
         if key is not None:
             label(key, "key")
+            if key in self.retired_keys:
+                raise ValueError("Start key already used; choose a fresh key")
             if key in self.keys:
                 identifier, original = self.keys[key]
-                if spec != original or identifier not in self.tasks:
+                if spec != original:
                     raise ValueError("Start key already used; choose a fresh key")
                 return self.tasks[identifier]
-        if len(self.tasks) >= MAX_TASKS:
-            raise ValueError("Task limit reached")
         task = Task(uuid.uuid4().hex, spec, key, self.clock(), self.wall())
         self.prepare(task)
         if key is not None:
             self.keys[key] = (task.id, spec)
-            if len(self.keys) > 128:
-                expired = next(k for k, (i, _) in self.keys.items() if i not in self.tasks and k != key)
-                del self.keys[expired]
         self.changed(None, task)
         return task
 
@@ -424,13 +419,13 @@ class TaskManager:
 
     def restore(self, record):
         spec = record["spec"]
-        if not isinstance(spec, dict) or spec.get("restore") is not True or len(self.tasks) >= MAX_TASKS:
+        if not isinstance(spec, dict) or spec.get("restore") is not True:
             raise ValueError("Invalid restore request")
         identifier = uuid.UUID(record["id"]).hex
         key = record["key"]
         if key is not None:
             label(key, "key")
-        if identifier in self.tasks or key in self.keys:
+        if identifier in self.tasks or key in self.keys or key in self.retired_keys:
             raise ValueError("Duplicate restored task")
         integer(record["revision"], "revision", 1, 2**53 - 1)
         integer(record["sequence"], "sequence", 0, 2**53 - 1)
