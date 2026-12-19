@@ -338,6 +338,56 @@ class TaskContracts(unittest.TestCase):
         self.assertIs(self.p.require('agent', 'mouse_read'), original)
         self.assertEqual(access.read('agent', 'mouse')['events'], [('scroll', 3)])
 
+    @contextmanager
+    def record_client(self, client):
+        from Xlib.ext import record
+
+        def enable(receive, **kwargs):
+            receive(Mock(category=record.StartOfData))
+
+        with patch('Xlib.display.Display', return_value=client), patch('input_monitor.record.EnableContext', enable), \
+                patch('input_monitor.select.select', return_value=([client], [], [])):
+            yield
+
+    def test_record_disconnect_after_handshake_keeps_mouse_and_keyboard_offer(self):
+        from Xlib.error import ConnectionClosedError
+
+        access = self.desktop.control_bridge.access
+        mouse = Terms('mouse_read', operations=('scroll',))
+        offer = self.offline_input_task(mouse)
+        self.p.revoke_group('agent')
+        request = self.p.propose([mouse])
+        display = self.connect_input()
+        self.p.decide(request, request.terms)
+        access.monitor.record('mouse', 'scroll', 3)
+        client = Mock()
+        client.pending_events.side_effect = [0, ConnectionClosedError('secondary')]
+        key = offer.terms[1]
+        with patch('input_monitor._pid', return_value=key.pid), self.record_client(client):
+            reply = access.command('request_permissions', dict(recipient=offer.owner, permissions=[]))
+        self.assertEqual((reply['pending'], reply['activated']), (offer.id, ['mouse_read']))
+        self.assertEqual(self.p.pending[offer.owner].terms, (key,))
+        client.close.assert_called_once()
+        display.close.assert_not_called()
+        self.assertEqual(access.read('agent', 'mouse')['events'], [('scroll', 3)])
+
+    def test_running_record_disconnect_withdraws_only_scoped_keyboard(self):
+        from Xlib.error import ConnectionClosedError
+
+        access = self.desktop.control_bridge.access
+        offer = self.offline_input_task(Terms('mouse_read', operations=('scroll',)))
+        self.p.revoke_group('agent')
+        display = self.connect_input()
+        client = Mock()
+        with patch('input_monitor._pid', return_value=offer.terms[1].pid), self.record_client(client):
+            self.assertIsNone(self.tasks.request_access(offer.owner, []))
+        access.monitor.record('mouse', 'scroll', 4)
+        client.pending_events.side_effect = ConnectionClosedError('secondary')
+        self.assertEqual(access.read(offer.owner, 'mouse')['events'], [('scroll', 4)])
+        self.assertIsNone(self.p.get(offer.owner, 'keyboard_read'))
+        self.assertIs(access.monitor.display, display)
+        client.close.assert_called_once()
+
     def test_implicit_retry_and_refresh_preserve_narrow_offer(self):
         self.enterContext(patch('live_tasks.LiveWorker'))
         rules = [Terms('task'), Terms('overlay')]

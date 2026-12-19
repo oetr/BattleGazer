@@ -192,10 +192,17 @@ class KeyDelivery:
                     self.confirmed.append((self.pending, window))
                     self.pending = None
 
+    def poll(self):
+        if self.active:
+            try:
+                self.stream.pending_events()
+            except TRANSPORT_ERRORS:
+                self.active = False
+
     def window_for(self, event):
         current = _key_tag(event, self.raw)
         self.raw = current[:2]
-        self.stream.pending_events()
+        self.poll()
         if self.pending == current:
             self.pending = None
         if self.active:
@@ -338,13 +345,14 @@ class InputMonitor(QObject):
         d = self.display
         if not d:
             return
+        lost = []
         try:
             if sync:
                 d.sync()
             if self.errors.get_error():
                 raise self.errors.get_error()
             if self.delivery:
-                self.delivery.stream.pending_events()
+                self.delivery.poll()
             while self.display and d.pending_events():
                 e = d.next_event()
                 if e.type == X.MappingNotify and not e.send_event:
@@ -388,8 +396,15 @@ class InputMonitor(QObject):
                             self.record('mouse', 'scroll', code)
                     else:
                         self.record('mouse', button_name(code), e.evtype == xi.RawButtonPress, (source, code))
+            # A subscription in progress can still fall back to its previous verifier.
+            if self.delivery and not self.delivery.active and self._pending_subscriptions is None:
+                delivery, self.delivery = self.delivery, None
+                delivery.close()
+                lost = [r.grant for r in self.readers.values() if not self._verified(r.grant.terms)]
         except Exception:
             self._fail()
+        if lost:
+            self.failed(lost)
 
     def boundary(self, window=None, *, pointer=False, mode=None):
         for reader in self.readers.values():
@@ -521,17 +536,22 @@ class InputMonitor(QObject):
                 w.xinput_select_events([(xi.AllMasterDevices, xi.EnterMask | xi.LeaveMask if enabled else 0)])
             self.windows = windows
             self.destroyed.intersection_update(windows)
+        previous = None
         if d and keys and (not self.delivery or self.delivery.windows != keys):
-            previous = self.delivery
             try:
-                self.delivery = KeyDelivery(d, keys)
+                delivery = KeyDelivery(d, keys)
             except (PermissionError, error.XError):
                 pass  # Only scoped keyboard reads require this verification.
             else:
-                if previous:
-                    previous.close()
-        if d and (changed or resuming or active.keys() - self.readers.keys()):
-            self.sync()
+                previous, self.delivery = self.delivery, delivery
+        try:
+            if d and (changed or resuming or active.keys() - self.readers.keys()):
+                self.sync()
+        finally:
+            if previous:
+                if self.delivery and not self.delivery.active:
+                    self.delivery, previous = previous, self.delivery
+                previous.close()
 
     @staticmethod
     def allowed(t, name):

@@ -46,8 +46,9 @@ class DesktopAccess:
         if t.kind == 'gaze' and not getattr(self.desktop, 'gaze_enabled', False):
             raise ValueError('Gaze tracking is not configured')
 
-    def lost(self):
-        inputs = (g for (_, kind), g in self.store.grants.items() if kind in INPUT)
+    def lost(self, inputs=None):
+        if inputs is None:
+            inputs = (g for (_, kind), g in self.store.grants.items() if kind in INPUT)
         self.store.withdraw(inputs, 'Monitoring lost')
 
     def release(self, device):
