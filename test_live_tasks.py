@@ -277,6 +277,29 @@ def on_frame(ctx):
         self.assertFalse(manager.events.take(manager.clock())['events'])
         self.backend.grab.assert_not_called()
 
+    @unittest.skipUnless(Path('/usr/bin/bwrap').exists(), 'requires Bubblewrap')
+    def test_countdown_notifies_live_overlay_once_without_agent_wake(self):
+        manager = self.manager
+        timer = manager.start(dict(kind='countdown', duration_ms=1000))
+        paper = manager.start(dict(kind='live', sources=[], monitor=1, fps=30, code='''
+text = 'waiting'
+def on_frame(ctx):
+    global text
+    for msg in ctx.messages:
+        if msg.type == 'expired':
+            text = 'Time is up'
+    ctx.canvas.text(10, 30, text)
+'''))
+        manager.request_link(dict(sender=timer.id, recipient=paper.id))
+        manager.decide_link(next(iter(manager.links)), True)
+        manager.tick(timer, timer.since + 1)
+        stream = manager.live.streams[paper.id]
+        self.wait(lambda: stream.drawings and stream.drawings[0]['text'] == 'Time is up')
+        self.assertEqual(timer.status, 'finished')
+        self.assertEqual(manager.bus.boxes[paper.id].counts['delivered'], 1)
+        self.assertFalse(manager.events.take(manager.clock())['events'])
+        self.assertFalse(manager.read_mail('agent'))
+
     def test_callback_cannot_send_through_replacement_link(self):
         worker = self.enterContext(patch('live_tasks.LiveWorker')).return_value
         future = worker.submit.return_value = Future()

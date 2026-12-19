@@ -269,6 +269,32 @@ class LayerTests(unittest.TestCase):
         button('Revoke link').click()
         self.assertFalse(self.manager.bus.read(task.id))
 
+    def test_native_inboxes_accept_only_typed_operations_and_never_change_definitions(self):
+        bridge = self.desktop.control_bridge
+        bridge.stopped, bridge.cancelled = False, Event()
+        tasks = self.manager
+        note = tasks.start(dict(kind='drawing', elements=[dict(type='text', x=1, y=50, text='I')]))
+        timer = tasks.start(dict(kind='stopwatch'))
+        for sender, recipient in [('agent', note.id), ('agent', timer.id), (timer.id, 'agent')]:
+            tasks.request_link(dict(sender=sender, recipient=recipient, delivery='inbox' if recipient == 'agent' else 'local'))
+            tasks.decide_link(next(reversed(tasks.links)), True)
+        before = note.asset.width()
+        self.now = 2
+        for message in [dict(type='set_text', text='A longer note'), dict(type='remove')]:
+            tasks.bus.send('agent', dict(id=note.id, message=message))
+        tasks.bus.send('agent', dict(id=timer.id, message=dict(type='reset')))
+        self.assertEqual(timer.seconds(self.now), 2)
+        tasks.frame(QPoint())
+        self.assertEqual(timer.seconds(self.now), 0)
+        self.assertGreater(note.asset.width(), before)
+        self.assertEqual((note.revision, note.spec['elements'][0]['text']), (1, 'I'))
+        self.assertEqual(tasks.bus.boxes[note.id].counts['unsupported'], 1)
+        self.now = 3
+        query = tasks.bus.send('agent', dict(id=timer.id, message=dict(type='get_status')))
+        tasks.frame(QPoint())
+        answer, = tasks.read_mail('agent')
+        self.assertEqual((answer['reply_to'], answer['data']['elapsed_ms']), (query['message_id'], 1000))
+
     def test_only_local_approval_can_arm_one_fresh_match(self):
         target = (123, 456, "Player")
         self.desktop.control_bridge.cancelled = Event()

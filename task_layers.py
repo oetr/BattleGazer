@@ -115,6 +115,7 @@ class LayerTasks(TaskAccess, TaskManager):
         self.restore_errors = []
         self.pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="task-callback") if enabled else None
         self.inflight = {}
+        self.native_ready = set()
         self.live = None
         self.bind_permissions()
 
@@ -157,6 +158,7 @@ class LayerTasks(TaskAccess, TaskManager):
 
     def close(self):
         self.drop_links()
+        self.native_ready.clear()
         if self.live is not None:
             self.live.close()
         for _, job, _, _, _ in self.inflight.values():
@@ -354,6 +356,7 @@ class LayerTasks(TaskAccess, TaskManager):
 
     def suspend(self):
         self.drop_links()
+        self.native_ready.clear()
         super().suspend()
 
     def fail(self, task, exc):
@@ -367,6 +370,7 @@ class LayerTasks(TaskAccess, TaskManager):
             self.drop_links(old.id)
             if not new:
                 self.bus.forget(old.id)
+                self.native_ready.discard(old.id)
         if old is not None and old.id in self.inflight:
             self.inflight[old.id][1].cancelled.set()
         super().changed(old, new)
@@ -412,6 +416,8 @@ class LayerTasks(TaskAccess, TaskManager):
         self.captures = {}
         try:
             self.collect_callbacks()
+            if self.native_ready:
+                self.native_messages()
             self.advance()
             if self.settings is not None and self.clock() >= self.next_save:
                 self.save()
@@ -466,8 +472,67 @@ class LayerTasks(TaskAccess, TaskManager):
 
     def mail_ready(self, owner):
         task = self.tasks.get(owner)
-        if task and task.spec.get('hook') == 'on_message' and task.next_tick == math.inf:
+        if task and 'code' not in task.spec:
+            self.native_ready.add(owner)
+        elif task and task.spec.get('hook') == 'on_message' and task.next_tick == math.inf:
             task.next_tick = 0
+
+    def emit(self, task, event, **measurements):
+        super().emit(task, event, **measurements)
+        if not (task.detector or task.kind == 'countdown') or event == 'failed' or not self.links:
+            return
+        payload = dict(type=event, **task.last_event)
+        items = []
+        for (sender, channel), targets in self.bus.routes.items():
+            if sender == task.id:
+                if channel:
+                    items.append(dict(channel=channel, message=payload))
+                else:
+                    items.extend(dict(id=target, message=payload) for target in targets)
+        self.send_outbox(task, self.bus.versions[task.id], items)
+
+    def native_messages(self):
+        # Never call another handler from send(). Limit redraws to one per batch.
+        ready, self.native_ready = self.native_ready, set()
+        for owner in ready:
+            task = self.tasks.get(owner)
+            if not task or not self.permitted(task) or task.status not in ('running', 'finished'):
+                continue
+            messages = self.read_mail(owner)
+            if not messages:
+                continue
+            box = self.bus.boxes[owner]
+            if box.pending:
+                self.native_ready.add(owner)
+            operations = task.message_types
+            replies = []
+            text = None
+            for msg in messages:
+                kind, data = msg['type'], msg['data']
+                if kind == 'get_status' and not data:
+                    status = dict(type='status', status=task.display_status, elapsed_ms=round(task.seconds(self.clock()) * 1000))
+                    replies.append(dict(id=msg['sender'], reply_to=msg['id'], message=status))
+                elif kind == 'reset' and kind in operations and not data:
+                    task.since, task.elapsed, task.next_tick = self.clock(), 0, 0
+                    task.status, task.updated = 'running', self.wall()
+                elif (kind == 'set_text' and kind in operations and set(data) == {'text'}
+                      and isinstance(data['text'], str) and 0 < len(data['text']) <= 512):
+                    text = data['text']
+                else:
+                    box.counts['unsupported'] += 1
+            if text is not None:
+                elements = task.spec['elements'].copy()
+                index = next(i for i, element in enumerate(elements) if element['type'] == 'text')
+                elements[index] = dict(elements[index], text=text)
+                try:
+                    image = self.drawing(task, elements)
+                    self.check_budget(task, image)
+                except (ValueError, OSError):
+                    box.counts['blocked'] += 1
+                else:
+                    task.asset, task.updated = image, self.wall()
+                    self.refresh(task)
+            self.send_outbox(task, self.bus.versions[owner], replies)
 
     def schedule_callback(self, task, now):
         if task.id in self.inflight or len(self.inflight) >= 2:

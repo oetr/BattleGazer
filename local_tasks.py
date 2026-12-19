@@ -182,6 +182,17 @@ class Task:
     def display_status(self):
         return 'waiting' if self.waiting and self.status == 'running' else self.status
 
+    @property
+    def message_types(self):
+        if 'code' in self.spec:
+            return ['script']
+        operations = ['get_status']
+        if self.kind in ('stopwatch', 'countdown'):
+            operations.append('reset')
+        if self.kind == 'drawing' and any(e['type'] == 'text' for e in self.spec['elements']):
+            operations.append('set_text')
+        return operations
+
     def describe(self, now, *, native=False):
         spec = self.spec
         permissions = ["crop"] if self.detector else ["draw"]
