@@ -143,12 +143,14 @@ class Stream:
                 label['monitor'] = next(iter(self.outputs))
             self.drawings.append(label)
         self.callbacks += 1
-        if event:
-            self.events.append(event)
+        if event and self.dispatch is not None:
+            # The next frame can replace the dispatch before this event is published.
+            self.events.append((event, self.dispatch.hops))
         return True
 
     def submit(self, frames, elapsed, captured_at, inputs):
         self.pending_at = self.observed_at
+        self.dispatch = None
         self.pending = self.worker.submit(frames, self.size, elapsed, captured_at, inputs)
         self.pending.add_done_callback(lambda _: self.callback_ready.emit())
         if self.task.spec.get('sync'):
@@ -366,11 +368,12 @@ class LiveEngine(QObject):
             self.timer.start(max(0, math.ceil(1000 * delay)))
 
     def _deliver_events(self, stream):
-        for event in stream.events:
+        for event, hops in stream.events:
+            stream.task.event_hops = hops
             self.manager.emit(stream.task, event)
         stream.events.clear()
 
-    def _failed(self, stream, exc):
+    def _failed(self, stream, exc, *, hops=0):
         task = stream.task
         self.manager.release_task(task)
         # A failed acquisition can bypass render even though the previous frame finished.
@@ -378,6 +381,7 @@ class LiveEngine(QObject):
         if future and future.done() and not future.cancelled() and future.exception() is None:
             stream.finish_callback()
         self._deliver_events(stream)
+        task.event_hops = hops
         self.manager.fail(task, exc)
         task.asset = None
         self.manager.refresh(task)
@@ -425,7 +429,7 @@ class LiveEngine(QObject):
                         self._deliver_events(stream)
                         self.manager.permissions.finish(g)
             except Exception as exc:
-                self._failed(stream, exc)
+                self._failed(stream, exc, hops=stream.dispatch.hops)
 
     @Slot()
     def advance(self):

@@ -16,6 +16,7 @@ from desktop_control import CANVAS_Z, ToolProfile, monitor_layout
 from permissions import AGENT, Terms
 from gaze_overlay import OverlayApplication, paint_annotation, screenshot_image
 from task_layers import canvas
+from task_messages import MAX_HOPS
 from test_task_access import GrantedTasks as LayerTasks
 
 
@@ -317,6 +318,47 @@ def on_frame(ctx):
         future.set_result(([], None, [], [dict(id='agent', message={'private': True})]))
         self.wait(lambda: manager.live.streams[task.id].callbacks)
         self.assertFalse(manager.read_mail('agent'))
+
+    def test_live_event_retains_its_own_forwarding_depth_across_frame_submission(self):
+        worker = self.enterContext(patch('live_tasks.LiveWorker')).return_value
+        manager = self.manager
+        live = manager.start(dict(kind='live', sources=[], monitor=1, code='def on_frame(ctx): pass'))
+        consumer = manager.start(dict(kind='custom_python', hook='on_event', source_id=live.id,
+                                      code='def on_event(ctx): return {}'))
+        manager.request_link(dict(sender=consumer.id, recipient=live.id))
+        route, = manager.links
+        manager.decide_link(route, True)
+        message = dict(id=live.id, message=dict(type='echo'))
+        engine = manager.live
+
+        def frame():
+            callback = worker.submit.return_value = Future()
+            engine.streams[live.id].due = 0
+            engine.advance()
+            engine.pending[0].result(timeout=2)
+            engine.collect()
+            return callback
+
+        def forward_event():
+            reply = Future()
+            with patch.object(manager.pool, 'submit', return_value=reply):
+                manager.schedule_callback(consumer, manager.clock())
+            reply.set_result(dict(outbox=[message]))
+            manager.collect_callbacks()
+
+        manager.bus.send(consumer.id, message, hops=MAX_HOPS - 1)
+        frame().set_result(([], 'pulse', [], []))
+        independent = frame()
+        forward_event()
+        self.assertEqual(live.event_hops, MAX_HOPS)
+        self.assertEqual(manager.bus.boxes[consumer.id].counts['blocked'], 1)
+        self.assertFalse(manager.read_mail(live.id))
+
+        independent.set_result(([], 'pulse', [], []))
+        frame()
+        forward_event()
+        self.assertEqual(live.event_hops, 0)
+        self.assertEqual([m['type'] for m in manager.read_mail(live.id)], ['echo'])
 
     def test_completed_event_precedes_failure_of_next_capture(self):
         finished = Future()
