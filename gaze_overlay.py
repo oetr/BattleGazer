@@ -1884,6 +1884,9 @@ class OverlayApplication:
             grant = p.get(AGENT, device)
             if self.active_devices.get(device) is grant:
                 continue
+            # A nested input-loss notification must not start a still-unconfirmed device.
+            if grant and kind is not None and kind != device:
+                continue
             self.active_devices[device] = grant
             try:
                 if device == 'gaze':

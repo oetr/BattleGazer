@@ -127,6 +127,23 @@ class Contracts(unittest.TestCase):
         self.assertIsNone(self.p.propose([gaze]))
         self.assertTrue(self.p.require(AGENT, 'gaze').automatic)
 
+    def test_activation_error_withdraws_entire_batch_even_if_cleanup_raises(self):
+        devices = [Terms('microphone'), Terms('gaze')]
+        self.p.configure('custom', devices)
+        withdrawals = {}
+
+        def changed(owner, kind, event):
+            if event == 'Automatic':
+                raise ConnectionError('activation failed')
+            withdrawals[kind] = list(self.p.grants)
+            raise RuntimeError('cleanup failed')
+
+        self.p.changed = changed
+        with self.assertRaisesRegex(ConnectionError, 'activation failed'):
+            self.p.propose(devices)
+        self.assertEqual(withdrawals, {'microphone': [], 'gaze': []})
+        self.assertFalse(self.p.grants)
+
     def test_offline_retry_preserves_history_until_saved_devices_recover(self):
         keyboard = Terms('keyboard_read', keys=('left',))
         mouse = Terms('mouse_read', operations=('scroll',))

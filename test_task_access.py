@@ -228,9 +228,20 @@ class TaskContracts(unittest.TestCase):
         self.assertEqual(self.p.require(task.id, 'python').terms.total, 2)
         workers.assert_called_once()
 
-    def test_input_recovery_requires_a_live_monitor_after_both_preparations(self):
+    def disconnect_on_second_sync(self):
         from Xlib.ext import ge, xinput as xi
 
+        monitor = self.desktop.control_bridge.access.monitor
+        monitor.display = display = Mock()
+        monitor.errors = Mock()
+        monitor.errors.get_error.return_value = None
+        monitor.opcode = 123
+        display.pending_events.side_effect = [0, 1]
+        display.next_event.return_value = Mock(type=ge.GenericEventCode, send_event=False,
+                                               extension=monitor.opcode, evtype=xi.HierarchyChanged)
+        return display
+
+    def test_input_recovery_requires_a_live_monitor_after_both_preparations(self):
         access = self.desktop.control_bridge.access
         monitor = access.monitor
         terms = [Terms('keyboard_read', keys=('left',)), Terms('mouse_read', operations=('scroll',))]
@@ -240,13 +251,7 @@ class TaskContracts(unittest.TestCase):
             offer = self.p.propose(terms)
         before = self.p.version, list(self.p.history), self.p.cutoff.copy()
 
-        monitor.display = display = Mock()
-        monitor.errors = Mock()
-        monitor.errors.get_error.return_value = None
-        monitor.opcode = 123
-        display.pending_events.side_effect = [0, 1]
-        display.next_event.return_value = Mock(type=ge.GenericEventCode, send_event=False,
-                                               extension=monitor.opcode, evtype=xi.HierarchyChanged)
+        display = self.disconnect_on_second_sync()
         reply = access.command('request_permissions', args)
         display.close.assert_called_once()
         self.assertEqual((reply['pending'], reply['activated'], reply['active']), (offer.id, [], []))
@@ -261,6 +266,32 @@ class TaskContracts(unittest.TestCase):
         self.assertCountEqual(recovered['activated'], ['keyboard_read', 'mouse_read'])
         monitor.record('keyboard', 'left', True)
         self.assertEqual(access.read('agent', 'keyboard')['events'], [('left', True)])
+
+    def test_failed_input_subscription_cannot_start_or_leave_microphone_access(self):
+        d = self.desktop
+        d.active_devices = {}
+        d.voice = None
+        access = d.control_bridge.access
+        access.updated = lambda *args: OverlayApplication.permissions_changed(d, *args)
+        read, mic = Terms('keyboard_read', keys=('left',)), Terms('microphone')
+        args = dict(permissions=[read.rule_data(), mic.rule_data()])
+        with patch.object(access.monitor, 'open', side_effect=ConnectionError('offline')):
+            self.p.configure('custom', [read, mic])
+        offer = self.p.propose([Terms('overlay')])
+        self.disconnect_on_second_sync()
+        with self.assertRaises(PermissionError):
+            access.command('request_permissions', args)
+        self.assertIs(self.p.pending['agent'], offer)
+        self.assertFalse(self.p.grants)
+        self.assertIsNone(access.monitor.display)
+        d.set_microphone_muted.assert_not_called()
+
+        access.monitor.display = Mock()
+        access.monitor.display.pending_events.return_value = 0
+        retry = access.command('request_permissions', args)
+        self.assertCountEqual(retry['activated'], ['keyboard_read', 'microphone'])
+        self.assertIs(self.p.pending['agent'], offer)
+        d.set_microphone_muted.assert_called_once_with(False)
 
     def test_rejected_device_recovery_closes_only_unowned_monitoring(self):
         access = self.desktop.control_bridge.access

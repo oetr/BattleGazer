@@ -415,25 +415,37 @@ class Permissions:
                 # No grant notification will reconcile a partially opened backend.
                 self.discard_preparation()
             return remaining
-        for kind, t in selected.items():
-            covered[kind] = self._grant(req, t, automatic=True)
-        if owner != AGENT and selected.keys() <= WRITES:
-            # Device-only changes leave the worker's observations valid.
-            for kind in selected:
-                self.changed(owner, kind, 'Automatic')
-        else:
-            self.changed(owner, None, 'Automatic')
-        # Native device activation can synchronously revoke a grant.
-        remaining = missing()
         try:
+            for kind, t in selected.items():
+                covered[kind] = self._grant(req, t, automatic=True)
+            if owner != AGENT and selected.keys() <= WRITES:
+                # Device-only changes leave the worker's observations valid.
+                for kind in selected:
+                    self.changed(owner, kind, 'Automatic')
+            else:
+                self.changed(owner, None, 'Automatic')
+            # Native device activation can synchronously revoke a grant.
+            remaining = missing()
             self._check_pending(pending, req.terms, remaining)
-        except ValueError:
-            # A rejected request must not leave unreported new access behind.
-            for kind in selected:
-                if self.grants.get((owner, kind)) is covered[kind]:
-                    self.revoke(owner, kind, 'Invalidated')
+        except Exception as exc:
+            self._rollback((g for g in covered.values() if g.request is req), exc)
             raise
         return remaining
+
+    def _rollback(self, grants, error):
+        # Detach the entire failed batch before a listener can re-enter or fail again.
+        withdrawn = []
+        for grant in grants:
+            key = grant.request.owner, grant.terms.kind
+            if self.grants.get(key) is grant:
+                del self.grants[key]
+                self._record(grant.request, 'Invalidated', grant)
+                withdrawn.append(key)
+        for owner, kind in withdrawn:
+            try:
+                self.changed(owner, kind, 'Invalidated')
+            except Exception as cleanup:
+                error.add_note(f'Failed to notify withdrawal of {kind}: {cleanup}')
 
     @staticmethod
     def _cap(value, ceiling):
