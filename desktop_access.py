@@ -430,6 +430,9 @@ class DesktopAccess:
         self.store.expire()
         self.held(AGENT)
         for device, g in list(self.holders.items()):
+            # A focus query can synchronously release both devices on disconnect.
+            if self.holders.get(device) is not g:
+                continue
             if not self.busy(device):
                 self.holders.pop(device)
                 self.store.finish(g)
@@ -438,5 +441,5 @@ class DesktopAccess:
                 focused = self.monitor.focused(g.terms, device == 'mouse')
             except Exception:
                 focused = False
-            if not focused:
+            if not focused and self.holders.get(device) is g:
                 self.release(device)

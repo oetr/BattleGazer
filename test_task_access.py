@@ -384,6 +384,35 @@ class TaskContracts(unittest.TestCase):
         self.assertIsNone(access.monitor.display)
         self.assertIs(self.p.pending[offer.owner], offer)
 
+    def test_live_pid_disconnect_withdraws_both_readers_without_failing_task(self):
+        from Xlib.error import ConnectionClosedError
+
+        d = self.desktop
+        d.application.screens()[0].refreshRate.return_value = 60
+        d.overlay.winId.return_value = 99
+        d.overlay.temporary_canvas = d.overlay.annotation_canvas = None
+        offer = self.offline_input_task(Terms('mouse_read', operations=('scroll',)))
+        self.p.revoke_group('agent')
+        display = self.connect_input()
+        key = offer.terms[1]
+        delivery = Mock(active=True, windows={key.window: key.pid})
+        with patch('input_monitor._pid', return_value=key.pid), patch('input_monitor.KeyDelivery', return_value=delivery):
+            self.assertIsNone(self.tasks.request_access(offer.owner, []))
+        engine = self.tasks.live
+        stream = engine.streams[offer.owner]
+        engine.advance()
+        engine.pending[0].result(timeout=2)
+        with patch('gaze_overlay.active_x11_window_id', return_value=key.window), \
+                patch('input_monitor._pid', side_effect=ConnectionClosedError('server')):
+            engine.collect()
+        display.close.assert_called_once()
+        self.assertFalse(d.control_bridge.access.monitor.readers)
+        for term in offer.terms:
+            self.assertIsNone(self.p.get(offer.owner, term.kind))
+        self.assertEqual(stream.task.status, 'running')
+        self.assertIn(offer.owner, engine.streams)
+        stream.worker.submit.assert_not_called()
+
     def test_scoped_pid_transport_failure_invalidates_mouse_but_wrong_pid_does_not(self):
         from Xlib.error import ConnectionClosedError
 

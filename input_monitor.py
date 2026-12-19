@@ -309,7 +309,8 @@ class InputMonitor(QObject):
 
     def _fail(self):
         try:
-            self.close()
+            with suppress(*TRANSPORT_ERRORS):
+                self.close()
         finally:
             self.failed()
 
@@ -321,10 +322,10 @@ class InputMonitor(QObject):
             yield display
         except PermissionError:
             raise  # A rejected window or PID does not invalidate other devices.
-        except TRANSPORT_ERRORS:
+        except TRANSPORT_ERRORS as exc:
             if display is not None and self.display is display:
                 self._fail()
-            raise
+            raise PermissionError('Input monitoring failed; approve again') from exc
 
     def sync(self):
         if not self.display:
@@ -419,11 +420,15 @@ class InputMonitor(QObject):
     def focused(self, t, pointer=False):
         if not t.window:
             return True
+        if not self.display or t.window in self.destroyed:
+            return False
+        with self.connection() as d:
+            return self._focused(d, t, pointer)
+
+    @staticmethod
+    def _focused(d, t, pointer):
         from gaze_overlay import active_x11_window_id
 
-        d = self.display
-        if not d or t.window in self.destroyed:
-            return False
         w = d.create_resource_object('window', t.window)
         if active_x11_window_id(d) != t.window or t.pid == os.getpid() or _pid(d, w) != t.pid:
             return False
@@ -607,7 +612,8 @@ class InputMonitor(QObject):
                       events=[event for event in reader.events if self.allowed(t, event[0])])
         last = reader.events[-1] if reader.events else None
         if 'position' in t.operations:
-            p = self.display.screen().root.query_pointer()
+            with self.connection() as d:
+                p = d.screen().root.query_pointer()
             result['position'] = [p.root_x, p.root_y]
         if t.window and not self.in_scope(reader, epoch, device == 'mouse'):
             reader.boundary()
