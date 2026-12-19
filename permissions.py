@@ -10,6 +10,8 @@ from desktop_control import ToolProfile, key_identity
 
 
 AGENT = 'agent'
+MESSAGING = dict(to_tasks='Main agent → tasks', between_tasks='Tasks → tasks', to_agent='Tasks → main agent',
+                 channels='Publish and subscribe to channels', wake='Allow tasks to wake the main agent')
 WRITES = {'keyboard_write', 'mouse_write'}
 METERED = WRITES | {'capture', 'python'}
 LIMITS = dict(rate=360, total=2**31 - 1, seconds=86400)
@@ -251,6 +253,8 @@ class Permissions:
         self.settings = None
         self.mode = 'ask'
         self.rules = {}
+        self.messaging = frozenset()
+        self.refresh_links = lambda reset=False: None
         self.budgets = {}
         self.refresh_tasks = lambda: None
         self.excluded = set()
@@ -277,7 +281,7 @@ class Permissions:
 
     def save_rules(self):
         if self.settings is not None:
-            data = dict(mode=self.mode, rules=[t.rule_data() for t in self.rules.values()],
+            data = dict(mode=self.mode, messaging=sorted(self.messaging), rules=[t.rule_data() for t in self.rules.values()],
                         used={k: self.budgets[k].count for k, t in self.rules.items() if t.total})
             self.settings.setValue(self.settings_key, json.dumps(data))
 
@@ -293,14 +297,28 @@ class Permissions:
             if used.keys() != {t.kind for t in rules if t.total} or any(
                     t.total and used[t.kind] > t.total for t in rules):
                 raise ValueError('Invalid quota usage')
-            self.configure(data['mode'], rules, used=used)
+            mode = data['mode']
+            if mode == 'full' and 'messaging' not in data and 'task' in self.available:
+                # Full before messaging consent covered only the original capabilities.
+                if set(rules) != {Terms.unrestricted(k) for k in self.available}:
+                    raise ValueError('Incomplete full access')
+                mode = 'custom'
+            messaging = data.get('messaging', [])
+            if not isinstance(messaging, list):
+                raise ValueError('Invalid messaging choices')
+            self.configure(mode, rules, used=used, messaging=messaging)
         except (ValueError, KeyError, TypeError, AttributeError) as exc:
             raise ValueError(f'Cannot load saved permissions: {exc}') from exc
 
-    def configure(self, mode, terms, *, used=None):
+    def configure(self, mode, terms, *, used=None, messaging=None):
         """Apply native choices to the main agent, outstanding requests and current tasks."""
         rules = {t.kind: t for t in terms}
-        if (mode not in ('ask', 'custom', 'full') or mode == 'ask' and rules
+        available = frozenset(MESSAGING) if 'task' in self.available else frozenset()
+        if messaging is None:
+            messaging = available if mode == 'full' else ()
+        choices = frozenset(messaging)
+        if (mode not in ('ask', 'custom', 'full') or mode == 'ask' and (rules or choices)
+                or not choices <= available or mode == 'full' and choices != available
                 or not rules.keys() <= self.available or len(rules) != len(terms)
                 or any(Terms.parse(t.rule_data()) != t for t in terms)):
             raise ValueError('Invalid saved permissions')
@@ -316,9 +334,10 @@ class Permissions:
         self.excluded = {key for key in self.excluded if key[1] not in changed}
         self.budgets = {k: Usage(count=(used or {}).get(k, 0)) if k in changed else self.budgets[k]
                         for k in rules}
-        self.mode, self.rules = mode, rules
+        self.mode, self.rules, self.messaging = mode, rules, choices
         self.version += 1
         self.save_rules()
+        self.refresh_links()
         self.apply_rules()
 
     def apply_rules(self):
@@ -593,6 +612,8 @@ class Permissions:
         self.grants.clear()
         self.mode = 'ask'
         self.rules.clear()
+        self.messaging = frozenset()
+        self.refresh_links(reset=True)
         self.budgets.clear()
         self.excluded.clear()
         self.version += 1
@@ -756,6 +777,7 @@ class Permissions:
         now = self.clock()
         req = self.pending.get(owner)
         return dict(owner=owner, mode=self.mode, saved=[t.describe(saved=True) for t in self.rules.values()],
+                    messaging=sorted(self.messaging),
                     shared_remaining={k: t.total - self.budgets[k].count for k, t in self.rules.items() if t.total},
                     grants=[dict(g.info(now), enabled=self.active(g), exhausted=self.consumed(g))
                             for (who, _), g in self.grants.items() if who == owner],

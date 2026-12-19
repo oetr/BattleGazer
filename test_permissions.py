@@ -268,6 +268,25 @@ class Contracts(unittest.TestCase):
         with self.assertRaises(ValueError):
             Permissions(ToolProfile.DESKTOP).configure('custom', [Terms('python')])
 
+    def test_old_full_access_requires_confirmation_for_messaging(self):
+        settings = Settings()
+        self.p.load_rules(settings)
+        self.p.configure('full', [Terms.unrestricted(k) for k in self.p.available])
+        raw = json.loads(settings[self.p.settings_key])
+        self.assertIn('wake', raw.pop('messaging'))
+        settings[self.p.settings_key] = json.dumps(raw)
+        fresh = Permissions(ToolProfile.DESKTOP, 'control')
+        fresh.load_rules(settings)
+        self.assertEqual(fresh.mode, 'custom')
+        self.assertEqual(self.p.rules, fresh.rules)
+        self.assertFalse(fresh.messaging)
+        fresh.configure('custom', [], messaging=['to_tasks'])
+        again = Permissions(ToolProfile.DESKTOP, 'control')
+        again.load_rules(settings)
+        self.assertEqual(again.messaging, {'to_tasks'})
+        with self.assertRaises(ValueError):
+            Permissions(ToolProfile.CHAT).configure('custom', [], messaging=['to_tasks'])
+
     def test_bad_persisted_rules_do_not_enable_access(self):
         for raw in ('not JSON', json.dumps(dict(mode='full', rules=[], used={})),
                     json.dumps(dict(mode='custom', rules=[dict(kind='capture', total=3)], used={}))):

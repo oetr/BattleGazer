@@ -8,7 +8,7 @@ from PySide6.QtWidgets import (QAbstractButton, QFormLayout, QFrame, QGridLayout
                                QLineEdit, QPushButton, QSpinBox, QVBoxLayout, QWidget)
 
 from conversation_panel import CheckBox, ConversationPanel, SelectionList, card, label, line, scale_type
-from permissions import AGENT, LIMITS, METERED, NAMES, OPERATIONS, WRITES, Terms, keyboard_keys
+from permissions import AGENT, LIMITS, MESSAGING, METERED, NAMES, OPERATIONS, WRITES, Terms, keyboard_keys
 
 
 MODES = dict(ask='Ask as needed', custom='Custom access', full='Full access')
@@ -624,7 +624,7 @@ class PermissionPanel(ConversationPanel):
             self.button(row, 'Select…', lambda: self.show_page('Revoke')).setToolTip(
                 'Select permissions and requests to revoke together')
         revoke = self.button(row, 'Revoke all', clear, 'danger')
-        revoke.setEnabled(bool(p.pending or p.grants or p.rules or p.settings is not None))
+        revoke.setEnabled(bool(p.pending or p.grants or p.rules or p.messaging or p.settings is not None))
         revoke.setToolTip('Clear saved access in every profile, active grants and pending requests')
 
     def revoke_selection(self, layout):
@@ -819,11 +819,13 @@ class PermissionPanel(ConversationPanel):
                 label(layout, 'Main agent and all jobs, including new scripts and revisions. '
                       'Uncovered actions still ask.', 'muted')
                 if p.mode == 'custom':
-                    label(layout, 'Allowed: ' + ', '.join(permission_name(k) for k in p.rules))
+                    allowed = [permission_name(k) for k in p.rules] + [MESSAGING[k] for k in MESSAGING if k in p.messaging]
+                    label(layout, 'Allowed: ' + ', '.join(allowed))
             return
 
         mode = self.edit_mode
         options = []
+        messages = {}
         if mode == 'ask':
             label(layout, 'Remove saved access for this profile and cancel its automatic grants. '
                   'New requests will need your approval.')
@@ -848,12 +850,30 @@ class PermissionPanel(ConversationPanel):
                     draft = self.rule_drafts.setdefault(kind, LimitDraft())
                     options.append(SavedChoice(box, kind, p.rules.get(kind), draft))
 
+        if mode != 'ask' and 'task' in p.available:
+            box = card(layout)
+            label(box, 'Task messaging', 'heading')
+            label(box, 'Tasks can share screen content or typing with recipients that lack those permissions. '
+                  'Recipients can relay it or act on it. Waking the agent can incur model costs.', 'warning')
+            if mode == 'full':
+                label(box, 'All directions, channels and agent wake-ups are allowed without asking.')
+            else:
+                label(box, 'Choose directions first. Channels and wake-ups also need their own checkmarks.', 'muted')
+                draft = self.rule_drafts.setdefault('messaging', LimitDraft())
+                for key, title in MESSAGING.items():
+                    check = messages[key] = CheckBox(title)
+                    check.setAccessibleName(title)
+                    check.setChecked(key in p.messaging)
+                    draft.bind(key, check)
+                    box.addWidget(check)
+
         def save():
             if self.bridge.stopped or p.paused:
                 return
             terms = ([Terms.unrestricted(k) for k in NAMES if k in p.available] if mode == 'full' else
                      [o.read() for o in options if o.enabled.isChecked()])
-            p.configure(mode, terms)
+            choices = [k for k, check in messages.items() if check.isChecked()]
+            p.configure(mode, terms, messaging=choices if mode == 'custom' else None)
             self.show_page('Requests' if p.pending else 'Overview')
 
         row = self.action_bar()
@@ -864,7 +884,10 @@ class PermissionPanel(ConversationPanel):
         if options:
             def preview():
                 valid = [o.preview() for o in options]
-                apply.setEnabled(all(valid) and any(o.enabled.isChecked() for o in options))
+                apply.setEnabled(all(valid) and (any(o.enabled.isChecked() for o in options)
+                                                 or any(c.isChecked() for c in messages.values())))
+            if messages:
+                self.rule_drafts['messaging'].on_change(preview)
             for option in options:
                 option.draft.on_change(preview)
             preview()

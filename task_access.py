@@ -59,7 +59,10 @@ class TaskAccess:
         bridge = self.desktop.control_bridge
         self.bus = MessageBus(self.clock, self.mail_ready)
         self.links = {}
+        self.automatic_links = set()
+        self.excluded_pairs = set()
         self.permissions = bridge.permissions
+        self.permissions.refresh_links = self.refresh_links
         self.permissions.current = self.current_request
         self.permissions.refresh_tasks = self.apply_saved_access
         bridge.tasks = self
@@ -76,6 +79,29 @@ class TaskAccess:
                     or task.kind == 'live' and not task.visible):
                 raise ValueError('Message links require running, authorized tasks')
 
+    def link_covered(self, route):
+        choices = self.permissions.messaging
+        direction = ('to_tasks' if route.sender == AGENT else
+                     'to_agent' if route.recipient == AGENT else 'between_tasks')
+        return (direction in choices and (not route.channel or 'channels' in choices)
+                and (route.delivery not in ('immediate', 'batched') or 'wake' in choices)
+                and (route.sender, route.recipient) not in self.excluded_pairs)
+
+    def refresh_links(self, reset=False):
+        if reset:
+            self.drop_links()
+            self.excluded_pairs.clear()
+            return
+        for route, active in list(self.links.items()):
+            if not self.link_covered(route):
+                if route in self.automatic_links:
+                    self.unlink(route)
+            elif not active:
+                try:
+                    self.decide_link(route, True, automatic=True)
+                except ValueError:
+                    self.unlink(route)
+
     def request_link(self, args):
         route = Route.parse(args)
         self.check_endpoints(route)
@@ -88,25 +114,33 @@ class TaskAccess:
                 return dict(active=active, pending=not active)
             if route.alias and route.alias == other.alias:
                 raise ValueError('Alias already requested by this sender')
-        # A saved permission to run a task never authorizes a new information flow.
         self.links[route] = False
-        return dict(active=False, pending=True)
+        if self.link_covered(route):
+            self.decide_link(route, True, automatic=True)
+        return dict(active=self.links[route], pending=not self.links[route])
 
-    def decide_link(self, route, allow):
+    def decide_link(self, route, allow, *, automatic=False):
         if route not in self.links:
             raise ValueError('Message link no longer current')
         if allow:
             self.check_endpoints(route)
             self.bus.connect(route)
             self.links[route] = True
+            if automatic:
+                self.automatic_links.add(route)
         else:
-            self.bus.disconnect(route)
-            del self.links[route]
+            self.excluded_pairs.add((route.sender, route.recipient))
+            self.unlink(route)
+
+    def unlink(self, route):
+        self.bus.disconnect(route)
+        self.automatic_links.discard(route)
+        del self.links[route]
 
     def drop_links(self, owner=None):
         for route in list(self.links):
             if owner is None or owner in (route.sender, route.recipient):
-                self.decide_link(route, False)
+                self.unlink(route)
         if owner is None:
             self.bus = MessageBus(self.clock, self.mail_ready)
 
@@ -304,7 +338,7 @@ class TaskAccess:
             if not self.permitted(task):
                 for route in list(self.links):
                     if route.recipient == owner:
-                        self.decide_link(route, False)
+                        self.unlink(route)
         elif event not in ('Granted', 'Partially granted', 'Started', 'Automatic', 'Allowed'):
             self.drop_links(owner)
         if task.detector and kind == 'keyboard_write':

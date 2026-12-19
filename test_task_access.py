@@ -1004,6 +1004,26 @@ class TaskContracts(unittest.TestCase):
         self.assertNotIn('messages', send('take_task_events'))
         self.assertEqual([m['type'] for m in send('task_receive')['messages']], ['inbox'])
 
+    def test_automatic_routes_require_direction_plus_channel_and_wake_and_remain_revocable(self):
+        task = self.stream(True).task
+        silent = dict(sender=task.id, recipient='agent', delivery='inbox')
+        wake = dict(silent, delivery='immediate', channel='events')
+        self.p.configure('custom', [], messaging=['to_agent', 'channels'])
+        self.assertTrue(self.tasks.request_link(silent)['active'])
+        self.assertTrue(self.tasks.request_link(wake)['pending'])
+        self.p.configure('custom', [], messaging=['to_agent', 'wake'])
+        self.assertTrue(self.tasks.request_link(wake)['pending'])
+        self.p.configure('custom', [], messaging=['to_agent', 'wake', 'channels'])
+        self.assertTrue(self.tasks.request_link(wake)['active'])
+        self.tasks.bus.send(task.id, dict(channel='events', message={}))
+        self.p.configure('custom', [], messaging=['to_agent'])
+        self.assertFalse(self.tasks.read_mail('agent'))
+        route, = self.tasks.links
+        self.tasks.decide_link(route, False)
+        self.assertTrue(self.tasks.request_link(silent)['pending'])
+        self.p.invalidate()
+        self.assertFalse(self.tasks.links)
+
     def test_links_need_native_approval_and_follow_security_contracts(self):
         task = self.stream(True).task
         args = dict(sender='agent', recipient=task.id)

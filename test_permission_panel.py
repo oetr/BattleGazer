@@ -175,6 +175,15 @@ class NativeConsent(unittest.TestCase):
         rule = self.p.rules['mouse_write']
         self.assertEqual((rule.rate, rule.total), (3, 0))
 
+    def test_messaging_only_custom_access_does_not_authorize_wakes(self):
+        self.panel.toggle.click()
+        self.button('Custom access').click()
+        self.editor(QCheckBox, 'Tasks → main agent').click()
+        self.panel.refresh(force=True)
+        self.button('Save custom access').click()
+        self.assertEqual(self.p.messaging, {'to_agent'})
+        self.assertFalse(self.p.rules)
+
     def test_full_requires_native_confirmation_and_ask_removes_saved_grants(self):
         self.panel.toggle.click()
         self.button('Full access').click()
@@ -186,6 +195,7 @@ class NativeConsent(unittest.TestCase):
         self.button('Full access').click()
         self.button('Confirm full access').click()
         self.assertEqual(self.p.mode, 'full')
+        self.assertIn('wake', self.p.messaging)
         self.assertNotIn('python', self.p.rules)
         mouse = self.p.require(AGENT, 'mouse_write')
         self.assertEqual((mouse.terms.rate, mouse.terms.total), (0, 0))
