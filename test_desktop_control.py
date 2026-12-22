@@ -177,6 +177,15 @@ class RelativeMotionTests(unittest.TestCase):
         self.assertEqual(tuple(map(sum, zip(*packets))), (-13, 5))
         self.display.close.assert_called_once()
 
+    def test_physical_mouse_motion_reports_takeover_and_stops_scheduled_motion(self):
+        pending = self.request(dx=12, dy=0, duration=1)
+        self.bridge.access.monitor.record("mouse", "motion", (1, 0))
+        self.assertEqual(pending["response"], dict(ok=False, cancelled=True, error="physical takeover"))
+        self.clock.return_value += 1
+        self.bridge.motion_steps.tick()
+        self.output.move_relative.assert_not_called()
+        self.display.close.assert_called_once()
+
     def test_motion_stops_on_focus_change_protected_pointer_or_device_failure(self):
         from PySide6.QtCore import QPoint
 

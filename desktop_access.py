@@ -64,18 +64,21 @@ class DesktopAccess:
             inputs = (g for (_, kind), g in self.store.grants.items() if kind in INPUT)
         self.store.withdraw(inputs, 'Monitoring lost')
 
-    def release(self, device):
+    def release(self, device, *, reason=None):
         b = self.bridge
+        response = dict(ok=False, cancelled=True)
+        if reason:
+            response['error'] = reason
         self.holders.pop(device, None)
         if device == 'keyboard':
-            b.finish_typing(dict(ok=False, cancelled=True))
+            b.finish_typing(response)
             self.desktop.key_hold.stop()
             self.keys.clear()
         else:
             self.scroll = None
             self.timed_button = None
             self.sandbox_timers.clear()
-            b.finish_motion(dict(ok=False, cancelled=True))
+            b.finish_motion(response)
             b.buttons.stop()
             self.desktop.mouse_hold.stop()
             self.desktop.timed_scroller.stop()
@@ -83,8 +86,9 @@ class DesktopAccess:
     def takeover(self, device):
         g = self.holders.get(device)
         if g and not g.terms.simultaneous and self.busy(device):
-            self.release(device)
-            g.blocked['physical takeover'] += 1
+            reason = 'physical takeover'
+            g.blocked[reason] += 1
+            self.release(device, reason=reason)
 
     def busy(self, device):
         if device == 'keyboard':

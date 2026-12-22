@@ -1700,7 +1700,11 @@ def _action_details(name: str, arguments: dict[str, object], result: dict[str, o
         return (f"{arguments.get('button', 'left')} click from screenshot {arguments.get('capture_id')} "
                 f"at image ({arguments.get('x')}, {arguments.get('y')}){hold_suffix}")
     if name == "type_text":
-        return f"text: {arguments.get('text', '')!r}"
+        text = arguments.get("text", "")
+        sent = result.get("characters")
+        if not result.get("ok") and isinstance(text, str) and type(sent) is int and 0 <= sent <= len(text):
+            return f"typed {sent} of {len(text)} characters"
+        return f"text: {text!r}"
     if name == "press_keys":
         keys = arguments.get("keys", [])
         keys = "+".join(map(str, keys)) if isinstance(keys, list) else str(keys)

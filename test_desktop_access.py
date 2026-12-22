@@ -479,6 +479,24 @@ class Access(unittest.TestCase):
         self.desktop.press_keys.assert_not_called()
         self.assertTrue(self.call('keys', keys=['x'])['ok'])
 
+    def test_physical_takeover_reports_only_delivered_characters_and_stops_typing(self):
+        from qwen_agent import tool_details
+        authorize(self.b, [dict(kind='keyboard_write', operations=['type'], keys=['*'], rate=8, total=16)])
+        self.desktop.type_text.return_value = {}
+        text = 'abcdefghijklmnop'
+        env = dict(done=Event(), expired=Event(), cancelled=self.b.cancelled, generation=self.b.generation,
+                   request=dict(command='type', text=text))
+        self.b.execute(env)
+        self.b.access.monitor.record('keyboard', 'z', True)
+        self.assertTrue(env['done'].is_set())
+        self.assertEqual(env['response'], dict(ok=False, cancelled=True, error='physical takeover', characters=8))
+        self.assertEqual(tool_details('type_text', dict(text=text), env['response']),
+                         'physical takeover — typed 8 of 16 characters')
+        self.b.type_tick()
+        self.desktop.type_text.assert_called_once_with('abcdefgh')
+        grant = self.p.require(AGENT, 'keyboard_write')
+        self.assertEqual((grant.count, grant.blocked['physical takeover']), (8, 1))
+
     def test_typing_waits_for_rolling_capacity_including_earlier_taps(self):
         self.p.clock = Mock(return_value=10.)
         authorize(self.b, [dict(kind='keyboard_write', operations=['type', 'tap'], keys=['*'], rate=10, total=20)])
