@@ -322,10 +322,13 @@ class InputMonitor(QObject):
             self.failed()
 
     @contextmanager
-    def connection(self):
-        """Treat X11 transport loss outside the event drain as a shared failure too."""
-        display = self.display
+    def connection(self, *, ensure_open=False):
+        """Only transport loss on an established connection invalidates other devices."""
+        display = None
         try:
+            if ensure_open:
+                self.open()
+            display = self.display
             yield display
         except PermissionError:
             raise  # A rejected window or PID does not invalidate other devices.

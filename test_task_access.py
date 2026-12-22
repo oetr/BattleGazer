@@ -691,6 +691,31 @@ class TaskContracts(unittest.TestCase):
         self.assertFalse(self.p.grants)
         self.assertEqual((self.p.history[-1]['owner'], self.p.history[-1]['event']), (task.id, 'Unavailable'))
 
+    def test_saved_controls_restart_independently_after_display_refusal(self):
+        from Xlib.error import DisplayConnectionError
+        monitor = self.desktop.control_bridge.access.monitor
+        self.connect_input()
+        mouse = Terms('mouse_write', operations=('click',))
+        keyboard = Terms('keyboard_write', operations=('tap',), keys=('x',))
+        self.p.configure('custom', [mouse, keyboard])
+        for term in (mouse, keyboard):
+            self.p.manage(self.p.require('agent', term.kind), enabled=False)
+
+        def reconnect():
+            if monitor.open.call_count == 1:
+                raise DisplayConnectionError('test', 'refused')
+            self.connect_input()
+
+        with patch.object(monitor, 'open', side_effect=reconnect):
+            self.p.start_saved_controls()
+        self.assertEqual(self.p.health('agent')['saved_status'], dict(mouse_write='unavailable', keyboard_write='active'))
+        started, = self.tasks.events.take(0)['events']
+        self.assertEqual(started['permissions'], {'keyboard_write': 'active'})
+        self.p.start_saved_controls()
+        recovered, = self.tasks.events.take(0)['events']
+        self.assertEqual(recovered['permissions'], {'mouse_write': 'active'})
+        self.assertEqual(self.p.health('agent')['saved_status'], dict(mouse_write='active', keyboard_write='active'))
+
     def test_failed_native_start_closes_monitor_and_keeps_grant_paused(self):
         monitor = self.desktop.control_bridge.access.monitor
         monitor.open = monitor.sync = Mock()

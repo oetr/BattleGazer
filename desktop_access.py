@@ -36,8 +36,7 @@ class DesktopAccess:
 
     def prepare(self, t):
         if t.kind in INPUT:
-            self.monitor.open()
-            with self.monitor.connection() as display:
+            with self.monitor.connection(ensure_open=True) as display:
                 if t.kind == 'keyboard_read' and t.window:
                     KeyDelivery.validate(display, t.window, t.pid)
             # Opening another input can drain a device change and close this connection.
