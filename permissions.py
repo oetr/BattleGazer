@@ -10,6 +10,7 @@ from desktop_control import ToolProfile, key_identity
 
 
 AGENT = 'agent'
+POLICY_EDITS = frozenset({'Saved', 'Removed', 'Policy changed', 'Allowed', 'Paused', 'Restricted', 'Revoked'})
 MESSAGING = dict(to_tasks='Main agent → tasks', between_tasks='Tasks → tasks', to_agent='Tasks → main agent',
                  channels='Publish and subscribe to channels', wake='Allow tasks to wake the main agent')
 WRITES = {'keyboard_write', 'mouse_write'}
@@ -705,7 +706,7 @@ class Permissions:
             if self.get(AGENT, 'microphone'):
                 self.status_changed(AGENT, 0, 'microphone', 'Allowed')
 
-    def invalidate(self, owner=None):
+    def invalidate(self, owner=None, *, grant_reason='Invalidated'):
         for key, req in list(self.pending.items()):
             if owner is None or key == owner:
                 del self.pending[key]
@@ -713,7 +714,7 @@ class Permissions:
         if owner is not None:
             for key in list(self.grants):
                 if key[0] == owner:
-                    self.revoke(*key, 'Invalidated')
+                    self.revoke(*key, grant_reason)
             self.unavailable = {key for key in self.unavailable if key[0] != owner}
             return
 
@@ -739,7 +740,7 @@ class Permissions:
 
     def revoke_group(self, owner):
         self.excluded.update((owner, k) for k in self.rules)
-        self.invalidate(owner)
+        self.invalidate(owner, grant_reason='Revoked')
 
     def revoke(self, owner, kind, reason='Revoked'):
         if grant := self.grants.get((owner, kind)):

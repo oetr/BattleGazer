@@ -795,6 +795,54 @@ class TaskContracts(unittest.TestCase):
         self.p.configure('custom', [terms[0], Terms('overlay')])
         self.assertEqual(active()[0]['current'], dict(mouse_write='inactive', overlay='active'))
 
+    def test_watcher_retry_cannot_mask_policy_edits_during_an_answer(self):
+        import json
+        from qwen_agent import run_turn
+        access = self.desktop.control_bridge.access
+        access.monitor.open = access.monitor.sync = Mock()
+        self.desktop.task_target.return_value = (123, 456, 'Player')
+        now = 100
+        self.tasks.clock = self.p.clock = lambda: now
+        rules = [Terms('task'), Terms('capture'), Terms('keyboard_write', keys=('x',), operations=('tap',), seconds=1)]
+        mouse = Terms('mouse_write', operations=('click',))
+        self.p.configure('custom', rules)
+        watcher = self.tasks.start(dict(kind='color_watcher', monitor=0, region=[2, 4, 20, 10], color='red', press='x'))
+        self.tasks.arm_saved_tap(watcher)
+
+        def take():
+            return self.tasks.events.take(now, permissions_only=True, active=True, reconcile=access.reconcile)['events']
+
+        def check(edit, expected):
+            published = []
+            replies = iter(['Before renewal', 'Stale answer', 'Updated answer'])
+
+            def ask(messages, tools):
+                nonlocal now
+                reply = next(replies)
+                if reply == 'Stale answer':
+                    edit()
+                if reply == 'Updated answer':
+                    events = json.loads(messages[-1]['content'])['events']
+                    agent = next(e for e in events if e['task'] == 'agent')
+                    self.assertEqual(agent['current'][mouse.kind], expected)
+                now += 1
+                self.p.expire()
+                self.tasks.arm_saved_tap(watcher)
+                self.assertIsNotNone(watcher.approved_at)
+                return dict(content=reply)
+
+            run_turn([], ask, self.fail, max_calls=1, take_permission_events=take,
+                     on_conversation_event=published.append)
+            self.assertEqual([e['text'] for e in published], ['Updated answer'])
+
+        check(lambda: self.p.configure('custom', [*rules, mouse]), 'active')
+        check(lambda: self.p.manage(self.p.require('agent', mouse.kind), enabled=False), 'paused')
+        check(lambda: self.p.revoke('agent', mouse.kind), 'revoked')
+        # The new activation expires before the agent reads the Save.
+        check(lambda: self.p.configure('custom', [*rules, replace(mouse, seconds=1)]), 'saved')
+        self.p.configure('custom', [*rules, mouse])
+        check(lambda: self.p.revoke_group('agent'), 'revoked')
+
     def test_individual_and_grouped_starts_resolve_only_matching_pending_terms(self):
         access = self.desktop.control_bridge.access
         access.monitor.open = access.monitor.sync = Mock()

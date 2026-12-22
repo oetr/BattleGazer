@@ -33,7 +33,7 @@ from python_sandbox import (DEFAULT_SECONDS, MAX_OUTPUT, MAX_PYTHON_KEYS, MAX_SE
                             OBSERVATION_TOOLS, validate_script)
 import screen_tools
 import local_tasks
-from permissions import NAMES, OPERATIONS, Terms
+from permissions import NAMES, OPERATIONS, POLICY_EDITS, Terms
 from conversation_window import ConversationHistory
 from voice_input import SpeechEvent
 
@@ -2037,7 +2037,7 @@ def run_turn(messages: list[dict[str, object]],
             publish_conversation_event(event)
 
     calls = 0
-    last_status_retry: int | None = None
+    last_passive_retry: int | None = None
     pending_calls: list[dict[str, object]] = []
     pending_response: dict[str, object] | None = None
     pending_screenshots: list[dict[str, object]] = []
@@ -2468,12 +2468,14 @@ def run_turn(messages: list[dict[str, object]],
                         continue
                     check_running()
                     updates = collect_decisions()
-                    # Always reconsider a real decision. Passive renewals can recur
-                    # faster than inference, so allow one status retry between tools.
-                    decision = any(e.get('event') == 'permission_decision' for e in updates)
-                    if decision or updates and last_status_retry != calls:
-                        if not decision:
-                            last_status_retry = calls
+                    # Policy edits arrive as status updates, not request decisions.
+                    # Only automatic changes share the one-retry limit between tools.
+                    explicit = any(e.get('event') == 'permission_decision'
+                                   or not POLICY_EDITS.isdisjoint(e.get('changes', {}).values())
+                                   for e in updates)
+                    if explicit or updates and last_passive_retry != calls:
+                        if not explicit:
+                            last_passive_retry = calls
                         pending_response = None
                         continue
                     answer = pending_response.get("content")

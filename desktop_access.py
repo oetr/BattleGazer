@@ -5,7 +5,7 @@ import time
 
 from desktop_control import CAPTURE_TOOLS, checked_screens, key_identity
 from input_monitor import InputMonitor, KeyDelivery
-from permissions import AGENT, INPUT, WRITES, Permissions, Terms, number
+from permissions import AGENT, INPUT, POLICY_EDITS, WRITES, Permissions, Terms, number
 
 
 KEYBOARD = {'keys', 'type'}
@@ -154,7 +154,11 @@ class DesktopAccess:
 
     def status_changed(self, owner, revision, kind, event):
         if queue := self.event_queue():
-            queue.permission_changes.setdefault((owner, revision), {})[kind] = event
+            changes = queue.permission_changes.setdefault((owner, revision), {})
+            # Keep the latest explicit edit even if the device expires before
+            # delivery. Reconciliation supplies the current state separately.
+            if event in POLICY_EDITS or changes.get(kind) not in POLICY_EDITS:
+                changes[kind] = event
 
     def decision(self, request, event, *, rejected=()):
         if (queue := self.event_queue()) and self.store.current(request):
