@@ -657,6 +657,7 @@ class Permissions:
         del self.pending[request.owner]
         status = 'Rejected' if not selected else 'Granted' if len(selected) == len(request.terms) else 'Partially granted'
         self._record(request, status)
+        rejected = offered.keys() - {t.kind for t in selected}
         issued = []
         try:
             for t in selected:
@@ -666,9 +667,8 @@ class Permissions:
                 raise PermissionError('Could not start all selected permissions')
         except Exception as exc:
             self.withdraw(issued, 'Unavailable', error=exc)
-            self.decision(request, 'Unavailable')
+            self.decision(request, 'Unavailable', rejected=rejected)
             raise
-        rejected = offered.keys() - {t.kind for t in selected}
         if any(self.grants.get((request.owner, g.terms.kind)) is not g for g in issued):
             status = 'Unavailable'
         self.decision(request, status, rejected=rejected)

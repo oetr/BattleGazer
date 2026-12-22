@@ -798,6 +798,30 @@ class TaskContracts(unittest.TestCase):
         self.p.manage(click, enabled=True)
         self.assertIs(self.p.pending['agent'], different)
 
+    def test_rollback_reports_rejected_replacement_separately_from_surviving_grant(self):
+        access = self.desktop.control_bridge.access
+        access.monitor.open = access.monitor.sync = Mock()
+        self.desktop.gaze_enabled = True
+        self.p.configure('custom', [Terms('mouse_write', operations=('click',))])
+        old = self.p.require('agent', 'mouse_write')
+        selected = [Terms('keyboard_write', operations=('tap',), keys=('x',)), Terms('gaze')]
+        offer = self.p.propose([Terms('mouse_write', operations=('move',)), *selected])
+
+        def lose_gaze(owner, kind, event):
+            if event == 'Partially granted':
+                self.p.revoke(owner, 'gaze', 'Device unavailable')
+
+        access.updated = lose_gaze
+        with self.assertRaisesRegex(PermissionError, 'Could not start'):
+            self.p.decide(offer, selected, start=True)
+        decision, = self.tasks.events.take(0, reconcile=access.reconcile)['events']
+        self.assertEqual((decision['request'], decision['decision']), (offer.id, 'Unavailable'))
+        self.assertEqual(decision['permissions'], dict(mouse_write='rejected', keyboard_write='unavailable',
+                                                       gaze='unavailable'))
+        self.assertEqual(decision['current'], dict(mouse_write='active', keyboard_write='unavailable',
+                                                   gaze='unavailable'))
+        self.assertIs(self.p.require('agent', 'mouse_write'), old)
+
     def test_decisions_survive_expiry_and_overflow_without_consuming_task_events(self):
         bridge = self.desktop.control_bridge
         bridge.access.monitor.open = bridge.access.monitor.sync = Mock()
