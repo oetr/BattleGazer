@@ -353,6 +353,34 @@ class Contracts(unittest.TestCase):
             self.assertFalse(self.p.rules)
             self.assertFalse(self.p.grants)
 
+    def test_paused_saved_control_renews_expired_duration_only_on_explicit_start(self):
+        mouse = Terms('mouse_write', operations=('click',), seconds=3, total=5)
+        self.p.configure('custom', [mouse])
+        grant = self.p.require(AGENT, mouse.kind)
+        self.p.charge(grant)
+        self.p.manage(grant, enabled=False)
+        self.now += 5
+        self.p.expire()
+        self.p.apply_rules()
+        self.assertEqual(self.p.state(AGENT, mouse.kind), 'paused')
+        self.assertIsNone(self.p.get(AGENT, mouse.kind))
+        self.p.start_saved_controls()
+        self.assertEqual(self.p.health(AGENT)['shared_remaining'], {mouse.kind: 4})
+        self.assertEqual(self.p.require(AGENT, mouse.kind).info(self.now)['remaining_s'], 3)
+
+        self.p.manage(grant, total=2, enabled=False)
+        self.now += 5
+        self.p.manage(grant, enabled=True)
+        self.assertIs(self.p.require(AGENT, mouse.kind), grant)
+        self.assertEqual((grant.terms.total, grant.count), (2, 1))
+        self.now += 1
+        self.p.manage(grant, enabled=False)
+        self.p.start_saved_controls()
+        self.assertEqual(grant.info(self.now)['remaining_s'], 2)
+        self.p.revoke(AGENT, mouse.kind)
+        self.p.start_saved_controls()
+        self.assertEqual(self.p.state(AGENT, mouse.kind), 'revoked')
+
     def test_retry_saved_controls_recovers_offline_but_not_revoked_or_spent_grants(self):
         mouse = Terms('mouse_write', operations=('click',), total=1)
         def offline(t):

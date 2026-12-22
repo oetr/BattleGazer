@@ -245,6 +245,14 @@ class Grant(Usage):
     restricted: bool = False
     blocked: Counter = field(default_factory=Counter)
 
+    @property
+    def paused_saved_control(self):
+        return (self.automatic and not self.enabled and self.request.owner == AGENT
+                and self.terms.kind in WRITES)
+
+    def expired(self, now):
+        return bool(self.terms.seconds and now >= self.since + self.terms.seconds)
+
     def info(self, now):
         t = self.terms
         return dict(id=self.id, owner=self.request.owner, kind=t.kind, terms=t.describe(),
@@ -720,7 +728,9 @@ class Permissions:
     def expire(self):
         now = self.clock()
         for key, grant in list(self.grants.items()):
-            if grant.terms.seconds and now >= grant.since + grant.terms.seconds:
+            # Keep paused saved controls dormant so an explicit restart can reuse
+            # the narrowed binding and its usage, never the broader saved rule.
+            if grant.expired(now) and not grant.paused_saved_control:
                 self.revoke(*key, 'Expired')
 
     def manage(self, grant, *, enabled=None, rate=None, total=None, priority=False, terms=None):
@@ -762,6 +772,10 @@ class Permissions:
             elif enabled:
                 self.excluded.discard((owner, t.kind))
         grant.terms = t
+        if enabled and grant.paused_saved_control:
+            now = self.clock()
+            if grant.expired(now):
+                grant.since = now
         if enabled is not None:
             grant.enabled = enabled
         event = 'Restricted' if enabled is None else 'Started' if enabled else 'Paused'
@@ -783,7 +797,7 @@ class Permissions:
         if self.paused and (owner, kind) != (AGENT, 'microphone'):
             return None
         g = self.grants.get((owner, kind))
-        if g and g.enabled and (not g.terms.seconds or self.clock() < g.since + g.terms.seconds):
+        if g and g.enabled and not g.expired(self.clock()):
             return g
 
     def require(self, owner, kind):
