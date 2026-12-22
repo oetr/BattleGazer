@@ -2031,6 +2031,7 @@ def run_turn(messages: list[dict[str, object]],
             publish_conversation_event(event)
 
     calls = 0
+    last_status_retry: int | None = None
     pending_calls: list[dict[str, object]] = []
     pending_response: dict[str, object] | None = None
     pending_screenshots: list[dict[str, object]] = []
@@ -2153,18 +2154,18 @@ def run_turn(messages: list[dict[str, object]],
             f"({len(events)} utterance(s)) to the agent conversation"
         )
 
-    def collect_decisions() -> bool:
+    def collect_decisions() -> list[dict]:
         nonlocal access_activated
         if permissions_paused or take_permission_events is None:
-            return False
+            return []
         decisions = take_permission_events()
         if not decisions:
-            return False
+            return []
         check_running()
         messages.append(task_event_message(dict(type='task_events', events=decisions, dropped=0)))
         access_activated |= any(event.get('task') == 'agent' and 'active' in event.get('current', {}).values()
                                 for event in decisions)
-        return True
+        return decisions
 
     def collect_input() -> bool:
         typed = take_typed_messages() if take_typed_messages is not None else []
@@ -2457,8 +2458,13 @@ def run_turn(messages: list[dict[str, object]],
                     if running:
                         continue
                     check_running()
-                    if collect_decisions():
-                        # The candidate may still say we're waiting for approval.
+                    updates = collect_decisions()
+                    # Always reconsider a real decision. Passive renewals can recur
+                    # faster than inference, so allow one status retry between tools.
+                    decision = any(e.get('event') == 'permission_decision' for e in updates)
+                    if decision or updates and last_status_retry != calls:
+                        if not decision:
+                            last_status_retry = calls
                         pending_response = None
                         continue
                     answer = pending_response.get("content")

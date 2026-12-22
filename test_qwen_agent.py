@@ -190,6 +190,30 @@ class QwenAgentTests(unittest.TestCase):
         self.assertEqual(json.loads(requests[1][-1]['content'])['events'], [event])
         self.assertNotIn('Waiting for approval.', str(history))
 
+    def test_watcher_renewals_cannot_starve_an_answer_or_mask_a_native_decision(self):
+        queue, published = [], []
+        renewal = dict(task='watcher', event='permission_status', changes=dict(keyboard_write='Expired'),
+                       current=dict(keyboard_write='active'))
+        approval = dict(task='agent', event='permission_decision', current=dict(mouse_write='active'))
+        replies = iter(['Old status', 'Waiting for approval', 'Approved'])
+        def take():
+            events = queue[:]
+            queue.clear()
+            return events
+        def ask(messages, tools):
+            answer = next(replies)
+            queue.append(renewal)
+            if answer == 'Waiting for approval':
+                self.assertIn(renewal, json.loads(messages[-1]['content'])['events'])
+                queue.append(approval)
+            if answer == 'Approved':
+                self.assertIn(approval, json.loads(messages[-1]['content'])['events'])
+            return dict(content=answer)
+        answer = run_turn([], ask, self.fail, max_calls=1, take_permission_events=take,
+                          on_conversation_event=published.append)
+        self.assertEqual(answer, 'Approved')
+        self.assertEqual([e['text'] for e in published], ['Approved'])
+
     def test_permission_decision_during_batch_waits_for_siblings_and_is_not_live_user_input(self):
         decisions, actions, plans = [], [], []
         def take():
