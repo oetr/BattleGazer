@@ -1455,6 +1455,36 @@ class QwenAgentTests(unittest.TestCase):
             "Tool screenshot_monitor: OK — screenshot combined — monitor 2, region {'x': 500, 'y': 300, 'width': 600, 'height': 450}; gaze at monitor 0 (10, 20), pointer at monitor 1 (30, 40)",
         ])
 
+    def test_failed_actions_log_causes_without_disclosing_input_or_changing_results(self):
+        steps = [dict(name='press_keys', arguments=dict(keys=['ctrl', 'a'])),
+                 dict(name='click_in_screenshot', arguments=dict(capture_id=1, x=5, y=8, button='left')),
+                 dict(name='run_python', arguments=dict(code='print(1)'))]
+        results = {
+            'press_keys': dict(ok=False, error='user\npriority\x1b'),
+            'click_in_screenshot': dict(ok=False, error='Pointer movement failed; click was not sent',
+                                        move_result=dict(ok=False, error='operation not approved')),
+            'run_python': dict(ok=False, input_observed=True, error='private-key', output='private-output'),
+        }
+        plan = dict(mode='sequential', calls=steps)
+        replies = iter([dict(tool_calls=[dict(id='actions', function=dict(
+            name='run_tools', arguments=json.dumps(plan)))]), dict(content='Blocked')])
+        prompts, events = [], []
+        def ask(messages, tools):
+            prompts.append(list(messages))
+            return next(replies)
+        output = StringIO()
+        with redirect_stdout(output):
+            run_turn([], ask, lambda name, args: results[name], python_mode='observe',
+                     on_conversation_event=events.append)
+        log = output.getvalue()
+        self.assertIn('Tool press_keys: FAILED — user priority', log)
+        self.assertIn('Tool click_in_screenshot: FAILED — operation not approved', log)
+        self.assertIn('click was not sent', log)
+        self.assertNotIn('\x1b', log)
+        self.assertNotIn('private-', log + json.dumps(events))
+        delivered = json.loads(prompts[-1][-1]['content'])['results']
+        self.assertEqual({item['name']: item['result'] for item in delivered}, results)
+
     def test_native_motion_routes_counts_and_reports_device_errors_without_a_pointer_target(self) -> None:
         sent = []
         def send(request):

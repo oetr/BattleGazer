@@ -1642,7 +1642,36 @@ def maybe_compact_codex(messages: list[dict[str, object]], compact_when: int,
     )
 
 
+def tool_failure_reason(result: dict[str, object]) -> str:
+    if result.get("cancelled"):
+        return "cancelled"
+    if result.get("input_observed"):
+        return "details withheld after input observation"
+    reason = result.get("error") or result.get("reason")
+    move = result.get("move_result")
+    if isinstance(move, dict):
+        cause = move.get("error") or move.get("reason")
+        if isinstance(cause, str) and cause:
+            reason = f"{cause} — {reason}" if isinstance(reason, str) else cause
+    if not isinstance(reason, str):
+        return ""
+    line = "".join(c if c.isprintable() else " " for c in reason[:240])
+    return " ".join(line.split()) + ("…" if len(reason) > 240 else "")
+
+
 def tool_details(name: str, arguments: dict[str, object], result: dict[str, object]) -> str:
+    if not result.get("ok"):
+        if reason := tool_failure_reason(result):
+            if name in ("click", "click_in_screenshot", "press_keys", "type_text", "scroll"):
+                return f"{reason} — {_action_details(name, arguments, result)}"
+            return reason
+        if name == "run_tools" and (steps := result.get("results")):
+            failed = sum(not step["result"].get("ok") for step in steps)
+            return f"{failed} of {len(steps)} actions failed"
+    return _action_details(name, arguments, result)
+
+
+def _action_details(name: str, arguments: dict[str, object], result: dict[str, object]) -> str:
     duration = arguments.get("duration", 0)
     hold_suffix = f" for {duration}s" if duration else ""
 
@@ -1657,8 +1686,6 @@ def tool_details(name: str, arguments: dict[str, object], result: dict[str, obje
         return "monitor unknown"
 
     if name in ("mouse_down", "mouse_up"):
-        if result.get("error"):
-            return str(result["error"])
         action = "hold" if name == "mouse_down" else "release"
         button = arguments.get("button")
         return f"{button} not held" if result.get("released") is False else f"{action} {button} mouse button"
@@ -1686,8 +1713,6 @@ def tool_details(name: str, arguments: dict[str, object], result: dict[str, obje
     if name in ("move_pointer_delta", "move_mouse_relative"):
         delta = f"({arguments.get('dx')}, {arguments.get('dy')})"
         if name == "move_mouse_relative":
-            if result.get("error"):
-                return str(result["error"])
             return f"{delta} counts" + (f" over {duration}s" if duration else "")
         target = point(result.get("mouse"))
         return f"by {delta}" + (f", now at {target}" if target else "")
@@ -1695,8 +1720,6 @@ def tool_details(name: str, arguments: dict[str, object], result: dict[str, obje
         duration = arguments.get("duration", 0.35)
         return f"dx={arguments.get('dx', 0)}px, dy={arguments.get('dy', 0)}px, duration={duration}s"
     if name in SCREEN_TOOLS:
-        if result.get("error"):
-            return str(result["error"])
         if name == "react_to_screen":
             taps = result.get("actions", 0)
             return f"{taps} tap{'s' if taps != 1 else ''} · {result.get('stop_reason', 'stopped')}"
@@ -2766,7 +2789,7 @@ def main() -> None:
         show_status(agent="working", action=action)
         result = call_desktop(name, arguments, lambda r: send({**r, 'turn_start': turn_start}))
         if not result.get("ok"):
-            show_status(agent="tool error", action=str(result.get("error", "failed"))[:64])
+            show_status(agent="tool error", action=tool_failure_reason(result)[:64] or "failed")
         elif name != "set_status":
             show_status(agent="working", action="")
         return result
