@@ -1827,6 +1827,44 @@ class QwenAgentTests(unittest.TestCase):
         self.assertEqual(messages[-1], wakes[-1])
         self.assertNotIn(wakes[0], messages)
 
+    def test_compaction_preserves_unread_approval_before_new_speech(self):
+        history = self._large_history()
+        history.extend([
+            dict(role='assistant', tool_calls=[dict(id='click', function=dict(name='click', arguments='{}'))]),
+            dict(role='tool', name='click', tool_call_id='click', content='{"ok":false,"error":"permission required"}'),
+            dict(role='assistant', content='Waiting for approval.'),
+        ])
+        approval = dict(task='agent', event='permission_decision', request='mouse-42', decision='Granted',
+                        permissions=dict(mouse_write='active'), current=dict(mouse_write='active'))
+        events = [approval]
+        voice = FakeVoice()
+        voice.add('Try again.')
+        prompts, summaries = [], []
+
+        def summarize(prompt, tools):
+            summaries.append(json.loads(prompt[-1]['content']))
+            return dict(content=json.dumps(dict(durable_additions=[], durable_updates=[],
+                                                durable_removals=[], working_summary='Task paused.')))
+
+        def before_ask(messages, unread):
+            self.assertTrue(compact_history(messages, summarize, self._context_size, 1, unread=unread))
+
+        def ask(messages, tools):
+            prompts.append(list(messages))
+            if len(prompts) == 1:
+                return dict(tool_calls=[dict(id='check', function=dict(
+                    name='thinking_about', arguments='{"message":"Checking access"}'))])
+            return dict(content='Approved.')
+
+        run_turn(history, ask, self.fail, voice=voice, before_ask=before_ask,
+                 take_permission_events=lambda: [events.pop()] if events else [])
+        self.assertNotIn(approval['request'], json.dumps(summaries[0]))
+        update, speech = prompts[0][-2:]
+        self.assertEqual(update.get('name'), 'permission_updates')
+        self.assertEqual(json.loads(update['content'])['events'], [approval])
+        self.assertEqual(json.loads(speech['content'])['utterances'][0]['text'], 'Try again.')
+        self.assertIn(approval['request'], json.dumps(summaries[1]['older_messages']))
+
     def test_in_turn_permission_update_preserves_failed_call_through_compaction(self):
         history = self._large_history()
         user = history[-1]

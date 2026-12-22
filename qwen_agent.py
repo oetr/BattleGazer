@@ -1432,8 +1432,8 @@ def compact_history(messages: list[dict[str, object]], ask: Callable[..., dict[s
 
     # Keep any unfinished tool batch and any tool result whose call is not in its segment.
     for index, segment in enumerate(segments):
-        # Count the full redacted prompt, but keep the unread call, result and all
-        # subsequent batches intact until the first inference that can use them.
+        # Keep the first unread observation's segment and everything after it
+        # intact until the first inference that can use them.
         if unread is not None and any(message is unread for message in segment):
             retained.update(range(index, len(segments)))
             break
@@ -2052,8 +2052,9 @@ def run_turn(messages: list[dict[str, object]],
     access_activated = False
     killed = False
 
-    # Compaction, cancellation and future turns must only see the retained messages.
-    observations: list[tuple[dict, str]] = []
+    # All unread observations survive compaction. Only private ones need a
+    # one-prompt replacement for their redacted content in history.
+    observations: list[tuple[dict, str | None]] = []
     if task_packet is not None:
         wake = task_event_message(task_packet)
         if task_packet.get('messages'):
@@ -2067,10 +2068,10 @@ def run_turn(messages: list[dict[str, object]],
         collect_input()
 
     def next_prompt():
-        if not observations:
-            return messages
-        live = {id(message): value for message, value in observations}
+        live = {id(message): value for message, value in observations if value is not None}
         observations.clear()
+        if not live:
+            return messages
         prompt = []
         for message in messages:
             if id(message) in live:
@@ -2168,7 +2169,9 @@ def run_turn(messages: list[dict[str, object]],
         if not decisions:
             return []
         check_running()
-        messages.append(task_event_message(dict(type='permission_updates', events=decisions, dropped=0)))
+        update = task_event_message(dict(type='permission_updates', events=decisions, dropped=0))
+        observations.append((update, None))
+        messages.append(update)
         access_activated |= any(event.get('task') == 'agent' and 'active' in event.get('current', {}).values()
                                 for event in decisions)
         return decisions
