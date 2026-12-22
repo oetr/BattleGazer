@@ -269,11 +269,13 @@ class DesktopAccess:
         if g.terms.kind == 'capture' and g.terms.monitor is not None:
             checked_screens(self.desktop)
 
-    def priority(self, g, submitted):
+    def priority(self, g, planned, posted=None):
         device = g.terms.kind.split('_')[0]
         self.monitor.sync()
-        self.live(g, submitted)
-        if not g.terms.simultaneous and self.monitor.yielding(device, submitted / 1e9):
+        self.live(g, planned)
+        if posted is None:
+            posted = planned
+        if not g.terms.simultaneous and self.monitor.yielding(device, posted / 1e9, planned / 1e9):
             g.deny('user priority')
         if not self.monitor.focused(g.terms, device == 'mouse'):
             g.deny('outside approved focus')
@@ -282,7 +284,7 @@ class DesktopAccess:
         device = 'keyboard' if cmd in KEYBOARD else 'mouse'
         g = self.store.require(owner, device + '_write')
         t = g.terms
-        self.priority(g, submitted)
+        self.priority(g, submitted, env['posted'])
         held = self.holders.get(device)
         active = self.held(owner)
         if held and held is not g and self.busy(device):
@@ -328,7 +330,7 @@ class DesktopAccess:
         self.holders[device] = g
         env.update(grant=g, amount=amount)
         if cmd == 'scroll':
-            self.scroll = (g, submitted)
+            self.scroll = (g, submitted, env['posted'])
 
     def before(self, env):
         r = env['request']

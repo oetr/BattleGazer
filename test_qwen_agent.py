@@ -932,6 +932,18 @@ class QwenAgentTests(unittest.TestCase):
                                     for field in ("content", "output") if isinstance(item.get(field), list)
                                     for part in item[field]))
 
+    def test_only_new_plans_refresh_input_after_a_priority_denial(self):
+        plans, attempts = [], []
+        def batch(*texts):
+            arguments = dict(mode='sequential', calls=[dict(name='type_text', arguments=dict(text=t)) for t in texts])
+            return dict(tool_calls=[dict(id=texts[0], function=dict(name='run_tools', arguments=json.dumps(arguments)))])
+        responses = iter((batch('one', 'two'), batch('three'), dict(content='Done.')))
+        def desktop(name, args):
+            attempts.append((args['text'], len(plans)))
+            return dict(ok=False, error='user priority') if len(plans) == 1 else dict(ok=True)
+        run_turn([], lambda messages, tools: next(responses), desktop, on_fresh_plan=plans.append)
+        self.assertEqual(attempts, [('one', 1), ('two', 1), ('three', 2)])
+
     def test_batch_delays_space_actions_without_leading_or_trailing_waits(self) -> None:
         for mode, gap in (("sequential", 0.25), ("parallel", 0.2)):
             with self.subTest(mode=mode):

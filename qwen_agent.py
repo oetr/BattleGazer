@@ -1983,7 +1983,7 @@ def run_turn(messages: list[dict[str, object]],
              check_running: Callable[[], None] = lambda: None,
              profile: ToolProfile = ToolProfile.DESKTOP, python_mode: str | None = None,
              metrics: TurnMetrics | None = None, permissions_paused: bool = False,
-             on_access_activated: Callable[[], None] | None = None,
+             on_fresh_plan: Callable[[bool], None] | None = None,
              task_packet: dict | None = None) -> str | None:
     if metrics is None:
         metrics = TurnMetrics()
@@ -2400,8 +2400,8 @@ def run_turn(messages: list[dict[str, object]],
                         continue
                     # Only a fresh model request can use new authority. Neither
                     # queued siblings nor reconsidered calls cross this boundary.
-                    if access_activated and on_access_activated:
-                        on_access_activated()
+                    if on_fresh_plan:
+                        on_fresh_plan(access_activated)
                         access_activated = False
                     flush_screenshots()
                     collect_input()
@@ -2753,9 +2753,11 @@ def main() -> None:
     voice = RemoteVoice(args.socket, lambda active: show_status(
         agent="listening" if active else "thinking", action=""))
 
-    def refresh_access_time():
+    def refresh_access_time(access_activated):
         nonlocal turn_start
-        turn_start = voice.turn_start = time.monotonic_ns()
+        turn_start = time.monotonic_ns()
+        if access_activated:
+            voice.turn_start = turn_start
 
     speech_cursor = [voice.revision]
     typed_messages: list[dict[str, str]] = []
@@ -2886,7 +2888,7 @@ def main() -> None:
                     record_usage,
                 )),
                 desktop=desktop,
-                on_access_activated=refresh_access_time,
+                on_fresh_plan=refresh_access_time,
                 task_packet=task_packet,
                 before_ask=compact_before_ask,
                 on_thinking=lambda message: show_status(agent="thinking", action=message),

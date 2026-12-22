@@ -140,6 +140,23 @@ class Access(unittest.TestCase):
         self.desktop.click.assert_called_once()
         self.desktop.scroll.assert_called_once()
 
+    def test_priority_checks_both_plan_and_original_post_time(self):
+        import time
+        authorize(self.b)
+        monitor = self.b.access.monitor
+        now = int(time.monotonic()) + 2
+        monitor.clock = lambda: now
+        monitor.record('mouse', 'motion', (1, 0))
+        def click(planned, posted):
+            request = dict(command='click', button='left', turn_start=int(planned * 1e9))
+            self.b.access.before(dict(request=request, posted=int(posted * 1e9)))
+        now += 1
+        with self.assertRaisesRegex(PermissionError, 'user priority'):
+            click(now - 1.5, now)
+        with self.assertRaisesRegex(PermissionError, 'user priority'):
+            click(now - .5, now - .001)
+        click(now - .5, now)
+
     def test_scoped_capture_refuses_reordered_or_replaced_screens(self):
         screens = self.desktop.application.screens.return_value
         term = Terms.parse(dict(kind='capture', monitor=0, region=[1, 2, 3, 4]))

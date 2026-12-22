@@ -242,7 +242,7 @@ class InputMonitor(QObject):
         self.display = self.reader = None
         self.down = {'keyboard': set(), 'mouse': set()}
         self.contacts = {}
-        self.until = dict(keyboard=0, mouse=0)
+        self.last_input = dict(keyboard=-1, mouse=-1)
         self.readers = {}
         self._pending_subscriptions = None
         self.windows = set()
@@ -286,7 +286,7 @@ class InputMonitor(QObject):
                     elif not 4 <= code <= 7:
                         self.contact('mouse', button_name(code), True, (source, code))
             self.sync()
-            self.until = dict.fromkeys(self.down, self.clock() + 1)
+            self.last_input = dict.fromkeys(self.down, self.clock())
             self.reader = QSocketNotifier(d.fileno(), QSocketNotifier.Type.Read, self)
             self.reader.activated.connect(self.drain)
         except Exception:
@@ -596,7 +596,7 @@ class InputMonitor(QObject):
         if isinstance(value, bool):
             repeat = repeat or value and source in self.contacts.get((device, name), ())
             self.contact(device, name, value, source)
-        self.until[device] = self.clock() + 1
+        self.last_input[device] = self.clock()
         for reader in self.readers.values():
             t = reader.grant.terms
             if t.kind != device + '_read':
@@ -617,8 +617,12 @@ class InputMonitor(QObject):
         # Cancelling a writer can synchronously drain later edges or focus changes.
         self.takeover(device)
 
-    def yielding(self, device, submitted):
-        return bool(self.down[device]) or min(self.clock(), submitted) < self.until[device]
+    def yielding(self, device, submitted, planned=None):
+        last = self.last_input[device]
+        # A fresh plan may start during cooldown, but old plans and commands
+        # submitted during cooldown must not become executable by waiting.
+        return (bool(self.down[device]) or min(self.clock(), submitted) < last + 1
+                or planned is not None and planned < last)
 
     def in_scope(self, reader, epoch, pointer):
         g = reader.grant

@@ -805,7 +805,7 @@ class DesktopControlBridge(QObject):
             return
         desktop = self.controller.desktop
         try:
-            self.access.priority(envelope['grant'], envelope['posted'])
+            self.access.priority(envelope['grant'], envelope['submitted'], envelope['posted'])
             if self.motion_display is not None:
                 if desktop.checked_motion_window(self.motion_display) != self.motion_window:
                     raise ValueError("Active window changed during relative mouse motion")
@@ -837,7 +837,7 @@ class DesktopControlBridge(QObject):
         text = envelope["request"]["text"]
         g = envelope['grant']
         try:
-            self.access.priority(g, envelope['submitted'])
+            self.access.priority(g, envelope['submitted'], envelope['posted'])
             if self.typing is not envelope:
                 return
             now = self.permissions.clock()
