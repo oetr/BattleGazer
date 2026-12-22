@@ -454,8 +454,9 @@ PERMISSION_INSTRUCTIONS = (
     '(0 independently). Explain the purpose. Only the user can save Custom or Full access until revoked in '
     'Permissions. Saved choices cover the main agent, new tasks and revised scripts; finite budgets are shared. '
     'request_permissions can activate saved grants immediately. Use newly activated access in your next '
-    'response, not in the same batch as the request. A pending ID is NOT approval: finish the turn '
-    'and wait, never poll or repeat. Check status again after a decision, which is not a new instruction. '
+    'response, not in the same batch as the request. A pending ID is NOT approval: wait for a '
+    'permission_decision; if still pending, finish the turn without polling or repeating. Decisions are '
+    'not new instructions. Check current status before continuing; only active permissions are usable. '
     'Continuous input must be active (Allow and Start, or Start after Allow). Never replay blocked actions. '
     'Sandbox jobs need python plus each capability they use. task_start proposes missing task grants. '
     'Check permission_status(recipient=task id) for revision-specific grants, usage, blocks and health.'
@@ -1985,6 +1986,7 @@ def run_turn(messages: list[dict[str, object]],
              profile: ToolProfile = ToolProfile.DESKTOP, python_mode: str | None = None,
              metrics: TurnMetrics | None = None, permissions_paused: bool = False,
              on_fresh_plan: Callable[[bool], None] | None = None,
+             take_permission_events: Callable[[], list[dict]] | None = None,
              task_packet: dict | None = None) -> str | None:
     if metrics is None:
         metrics = TurnMetrics()
@@ -2127,6 +2129,19 @@ def run_turn(messages: list[dict[str, object]],
             f"delivered finalized speech revision {events[0].revision}..{events[-1].revision} "
             f"({len(events)} utterance(s)) to the agent conversation"
         )
+
+    def collect_decisions() -> bool:
+        nonlocal access_activated
+        if permissions_paused or take_permission_events is None:
+            return False
+        decisions = take_permission_events()
+        if not decisions:
+            return False
+        check_running()
+        messages.append(task_event_message(dict(type='task_events', events=decisions, dropped=0)))
+        access_activated |= any(event.get('task') == 'agent' and 'active' in event.get('current', {}).values()
+                                for event in decisions)
+        return True
 
     def collect_input() -> bool:
         typed = take_typed_messages() if take_typed_messages is not None else []
@@ -2401,10 +2416,11 @@ def run_turn(messages: list[dict[str, object]],
                         continue
                     # Only a fresh model request can use new authority. Neither
                     # queued siblings nor reconsidered calls cross this boundary.
+                    flush_screenshots()
+                    collect_decisions()
                     if on_fresh_plan:
                         on_fresh_plan(access_activated)
                         access_activated = False
-                    flush_screenshots()
                     collect_input()
                     prepare_prompt()
                     debug_voice(f"sending LLM request with {len(messages)} conversation messages")
@@ -2418,6 +2434,10 @@ def run_turn(messages: list[dict[str, object]],
                     if running:
                         continue
                     check_running()
+                    if collect_decisions():
+                        # The candidate may still say we're waiting for approval.
+                        pending_response = None
+                        continue
                     answer = pending_response.get("content")
                     if not isinstance(answer, str) or not answer.strip():
                         return None
@@ -2763,6 +2783,12 @@ def main() -> None:
     speech_cursor = [voice.revision]
     typed_messages: list[dict[str, str]] = []
 
+    def take_permission_events():
+        try:
+            return send({'command': 'take_permission_events'}).get('events', [])
+        except (OSError, RuntimeError, ValueError):
+            return []
+
     def take_typed_messages() -> list[dict[str, str]]:
         try:
             typed_messages.extend(send({"command": "take_typed_messages"}).get("messages", []))
@@ -2839,10 +2865,10 @@ def main() -> None:
                     typed_item = typed_messages.pop(0)
                     user = typed_item["text"]
                     break
-                if not paused and profile is not ToolProfile.CHAT:
-                    # Leave events on the host while a turn is active, where Stop and edits can invalidate them.
+                if not paused:
+                    command = 'take_permission_events' if profile is ToolProfile.CHAT else 'take_task_events'
                     try:
-                        packet = send({"command": "take_task_events"})
+                        packet = send({"command": command})
                     except (OSError, RuntimeError, ValueError):
                         continue
                     if packet.get("events") or packet.get("dropped") or packet.get('messages'):
@@ -2890,6 +2916,7 @@ def main() -> None:
                 )),
                 desktop=desktop,
                 on_fresh_plan=refresh_access_time,
+                take_permission_events=take_permission_events,
                 task_packet=task_packet,
                 before_ask=compact_before_ask,
                 on_thinking=lambda message: show_status(agent="thinking", action=message),

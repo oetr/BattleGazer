@@ -169,6 +169,50 @@ class QwenAgentTests(unittest.TestCase):
         self.assertIn('private-result', seen[1])
         self.assertNotIn('private-result', json.dumps(history))
 
+    def test_permission_change_during_final_answer_replans_without_publishing_stale_text(self):
+        history, published, decisions, requests = [], [], [], []
+        event = dict(task='agent', event='permission_decision', current=dict(keyboard_write='active'))
+        def ask(messages, tools):
+            requests.append(list(messages))
+            if len(requests) == 1:
+                decisions.append(event)
+                return dict(content='Waiting for approval.')
+            return dict(content='Keyboard is active.')
+        def take():
+            result = decisions[:]
+            decisions.clear()
+            return result
+        answer = run_turn(history, ask, self.fail, take_permission_events=take,
+                          on_conversation_event=published.append)
+        self.assertEqual(answer, 'Keyboard is active.')
+        self.assertEqual([e['text'] for e in published], [answer])
+        self.assertEqual(requests[1][-1]['name'], 'task_events')
+        self.assertEqual(json.loads(requests[1][-1]['content'])['events'], [event])
+        self.assertNotIn('Waiting for approval.', str(history))
+
+    def test_permission_decision_during_batch_waits_for_siblings_and_is_not_live_user_input(self):
+        decisions, actions, plans = [], [], []
+        def take():
+            if decisions:
+                self.assertEqual(actions, ['one', 'two'])
+                return [decisions.pop()]
+            return []
+        def desktop(name, args):
+            actions.append(args['text'])
+            if len(actions) == 1:
+                decisions.append(dict(task='agent', event='permission_decision', current=dict(mouse_write='active')))
+            return dict(ok=True)
+        def ask(messages, tools):
+            if not actions:
+                calls = [dict(name='type_text', arguments=dict(text=t)) for t in ('one', 'two')]
+                return dict(tool_calls=[dict(id='batch', function=dict(name='run_tools',
+                    arguments=json.dumps(dict(mode='sequential', calls=calls))))])
+            self.assertEqual(messages[-1]['name'], 'task_events')
+            return dict(content='Done.')
+        run_turn([], ask, desktop, take_permission_events=take, on_fresh_plan=plans.append)
+        self.assertEqual(plans, [False, True])
+        self.assertEqual(actions, ['one', 'two'])
+
     def test_idle_task_event_wakes_one_normal_turn_without_faking_typed_input(self):
         seen, published = [], []
 
