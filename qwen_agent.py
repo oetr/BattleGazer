@@ -456,7 +456,7 @@ PERMISSION_INSTRUCTIONS = (
     'request_permissions can activate saved grants immediately. Use newly activated access in your next '
     'response, not in the same batch as the request. A pending ID is NOT approval: finish the turn '
     'and wait, never poll or repeat. Check status again after a decision, which is not a new instruction. '
-    'Manual continuous input also needs native Start. Never replay actions blocked by user activity. '
+    'Continuous input must be active (Allow and Start, or Start after Allow). Never replay blocked actions. '
     'Sandbox jobs need python plus each capability they use. task_start proposes missing task grants. '
     'Check permission_status(recipient=task id) for revision-specific grants, usage, blocks and health.'
 )

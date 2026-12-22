@@ -308,7 +308,7 @@ class PermissionChoice:
         if terms.simultaneous:
             self.problem.setText('Control can continue while you are using the device.')
             self.problem.show()
-        activation = 'Needs Start' if terms.continuous else 'Available on approval'
+        activation = 'Needs Start if you only allow' if terms.continuous else 'Available on approval'
         self.summary.setText(f'{activation}   ·   {limit_text(terms)}')
         return terms
 
@@ -747,21 +747,28 @@ class PermissionPanel(ConversationPanel):
         def selected():
             return [o.read() for o in options if o.check.isChecked()]
 
-        def decide(terms):
+        def decide(terms, *, start=False):
             if self.bridge.stopped:
                 raise ValueError('Agent stopped')
-            self.store.decide(req, terms)
+            self.store.decide(req, terms, start=start)
             self.show_page(None)
         row = self.action_bar()
         self.button(row, 'Reject', lambda: decide([]))
         row.addStretch()
         self.button(row, 'Later', lambda: self.defer(req))
-        approve = self.button(row, '', lambda: decide(selected()), 'approve')
+        actions = QVBoxLayout()
+        row.addLayout(actions)
+        approve = self.button(actions, '', lambda: decide(selected()), 'approve')
+        start = self.button(actions, 'Allow and Start', lambda: decide(selected(), start=True), 'approve')
 
         def preview():
             chosen = [t for option in options if (t := option.preview()) is not None]
             count = sum(o.check.isChecked() for o in options)
             approve.setEnabled(count > 0 and count == len(chosen) and not self.bridge.stopped)
+            continuous = any(t.continuous for t in chosen)
+            start.setVisible(continuous)
+            start.setEnabled(continuous and approve.isEnabled())
+            start.setToolTip('Enable all selected permissions now: ' + ', '.join(NAMES[t.kind] for t in chosen))
             if any(t.simultaneous for t in chosen):
                 approve.setText('Allow alongside you' if count == 1 else f'Allow {count} · alongside you')
             elif count == len(chosen) == 1 and chosen[0].kind == 'capture' and chosen[0].total == 1:

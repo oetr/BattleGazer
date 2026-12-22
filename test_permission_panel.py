@@ -347,6 +347,20 @@ class NativeConsent(unittest.TestCase):
         QTest.keyClick(seconds, Qt.Key.Key_Up)
         self.assertEqual(seconds.value(), 2)
 
+    def test_allow_and_start_enables_all_selected_controls_but_not_omitted_access(self):
+        self.window.resize(480, 400)
+        mouse = Terms('mouse_write', operations=('click',), total=4)
+        self.p.propose([self.tap, mouse, Terms('overlay')])
+        self.panel.refresh()
+        self.editor(QCheckBox, 'Draw overlays').click()
+        self.app.processEvents()
+        button = self.button('Allow and Start')
+        self.assertIs(self.window.childAt(button.mapTo(self.window, button.rect().center())), button)
+        button.click()
+        self.assertEqual(set(self.p.grants), {(AGENT, 'keyboard_write'), (AGENT, 'mouse_write')})
+        self.assertTrue(all(g.enabled and not g.automatic for g in self.p.grants.values()))
+        self.assertFalse(self.panel.isVisible())
+
     def test_partial_grant_tightening_start_and_revoke(self):
         self.p.propose([self.tap, Terms('overlay')])
         self.panel.refresh()

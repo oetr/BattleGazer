@@ -37,6 +37,29 @@ class Contracts(unittest.TestCase):
         self.p.invalidate()
         self.assertFalse(self.p.health(AGENT)['grants'])
 
+    def test_combined_approval_validates_all_devices_before_replacement(self):
+        self.p.decide(self.p.propose([self.tap]), [self.tap], start=True)
+        old = self.p.require(AGENT, 'keyboard_write')
+        terms = [self.tap, Terms('mouse_write', operations=('click',))]
+        req = self.p.propose(terms)
+        prepared = []
+        def prepare(t):
+            prepared.append(t)
+            return lambda: prepared[-1] == t
+        self.p.prepare = prepare
+        with self.assertRaisesRegex(PermissionError, 'unavailable'):
+            self.p.decide(req, terms, start=True)
+        self.assertIs(self.p.pending[AGENT], req)
+        self.assertEqual(list(self.p.grants.values()), [old])
+        self.p.prepare = lambda t: None
+        def lose_mouse(owner, kind, event):
+            if event == 'Granted':
+                self.p.revoke(owner, 'mouse_write', 'Monitoring lost')
+        self.p.changed = lose_mouse
+        with self.assertRaisesRegex(PermissionError, 'Could not start'):
+            self.p.decide(req, terms, start=True)
+        self.assertFalse(self.p.grants)
+
     def test_start_limits_window_and_expiry(self):
         self.p.decide(self.p.propose([self.tap]), [self.tap])
         with self.assertRaises(PermissionError):

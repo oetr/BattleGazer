@@ -543,7 +543,7 @@ class Permissions:
         self.changed(request.owner, None, 'Pending')
         return request
 
-    def decide(self, request, selected):
+    def decide(self, request, selected, *, start=False):
         if self.paused and selected:
             raise PermissionError('Permissions paused')
         if self.pending.get(request.owner) is not request or not self.current(request):
@@ -552,24 +552,36 @@ class Permissions:
         if len({t.kind for t in selected}) != len(selected) or not all(
                 t.kind in offered and offered[t.kind].permits(t) for t in selected):
             raise ValueError('Not requested')
+        version = self.version
         try:
-            for t in selected:
-                if not t.continuous:
-                    self.prepare(t)
+            checks = [self.prepare(t) for t in selected if start or not t.continuous]
+            if not all(valid is None or valid() for valid in checks):
+                raise PermissionError('Device became unavailable during approval')
+            if self.version != version or not self.current(request) or self.paused and selected:
+                raise ValueError('Permissions changed during approval')
         except Exception:
-            self.changed(request.owner, None, 'Unavailable')
+            self.discard_preparation()
             raise
         del self.pending[request.owner]
         status = 'Rejected' if not selected else 'Granted' if len(selected) == len(request.terms) else 'Partially granted'
         self._record(request, status)
-        for t in selected:
-            self._grant(request, t)
-        self.changed(request.owner, None, status)
+        issued = []
+        try:
+            for t in selected:
+                issued.append(self._grant(request, t, start=start))
+            self.changed(request.owner, None, status)
+            if start and any(self.get(request.owner, g.terms.kind) is not g for g in issued):
+                raise PermissionError('Could not start all selected permissions')
+        except Exception as exc:
+            self.withdraw(issued, 'Unavailable', error=exc)
+            self.decision(request.owner, 'Unavailable')
+            raise
         self.decision(request.owner, status)
 
-    def _grant(self, request, terms, *, automatic=False):
+    def _grant(self, request, terms, *, automatic=False, start=False):
         key = request.owner, terms.kind
-        grant = Grant(uuid.uuid4().hex, request, terms, self.clock(), automatic or not terms.continuous, automatic)
+        enabled = automatic or start or not terms.continuous
+        grant = Grant(uuid.uuid4().hex, request, terms, self.clock(), enabled, automatic)
         if automatic:
             # Admission can drain device events. Never displace a binding installed during that drain.
             if not self.admit(grant) or key in self.grants or not self.current(request):
