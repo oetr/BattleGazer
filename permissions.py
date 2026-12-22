@@ -276,6 +276,7 @@ class Permissions:
         self.version = 0
         self.changed = lambda owner, kind, event: None
         self.decision = lambda request, event, **kwargs: None
+        self.status_changed = lambda owner, revision, kind, event: None
         self.current = lambda request: request.owner == AGENT
         self.prepare = lambda terms: None
         self.admit = lambda grant: True
@@ -355,6 +356,9 @@ class Permissions:
         self.save_rules()
         self.refresh_links()
         self.apply_rules()
+        if used is None:  # Reloading settings is not a new native decision.
+            for kind in sorted(changed):
+                self.status_changed(AGENT, 0, kind, 'Saved' if kind in rules else 'Removed')
 
     def apply_rules(self):
         if self.paused or not self.rules:
@@ -402,6 +406,8 @@ class Permissions:
                         raise
             else:
                 self.cover([self.rules[kind]])
+                if grant := self.get(AGENT, kind):
+                    self.decision(grant.request, 'Started')
         if request := self.pending.get(AGENT):
             covered, _ = self._coverage(request, native_watcher=False)
             self._resolve_pending(request, {t for t in request.terms if t.kind in controls
@@ -545,6 +551,10 @@ class Permissions:
                 self.unavailable.add((request.owner, term.kind))
         elif grant:
             self.unavailable.discard((request.owner, grant.terms.kind))
+        if event in ('Paused', 'Restricted', 'Expired', 'Revoked', 'Invalidated', 'Consumed',
+                     'Monitoring lost', 'Device unavailable', 'Unavailable', 'Policy changed'):
+            for term in (grant.terms,) if grant else request.terms:
+                self.status_changed(request.owner, request.revision, term.kind, event)
         if grant:
             self.cutoff[request.owner, grant.terms.kind] = time.monotonic_ns()
         self.history.append(dict(at=time.strftime('%H:%M:%S'), event=event, owner=request.owner,
@@ -664,6 +674,8 @@ class Permissions:
             self.changed(AGENT, 'microphone', 'Allowed')
             if pending and self.pending.get(AGENT) is pending and self.get(AGENT, 'microphone'):
                 self._resolve_pending(pending, {terms})
+            if self.get(AGENT, 'microphone'):
+                self.status_changed(AGENT, 0, 'microphone', 'Allowed')
 
     def invalidate(self, owner=None):
         for key, req in list(self.pending.items()):

@@ -749,6 +749,27 @@ class TaskContracts(unittest.TestCase):
         self.assertNotIn('agent', self.p.pending)
         self.p.decision.assert_called_once_with(partial, 'Granted')
 
+    def test_policy_changes_reconcile_on_active_turn_without_waking_idle_agent(self):
+        bridge = self.desktop.control_bridge
+        bridge.access.monitor.open = bridge.access.monitor.sync = Mock()
+        terms = [Terms('keyboard_write', keys=('a',), operations=('tap',)),
+                 Terms('mouse_write', operations=('click',))]
+        self.p.configure('custom', terms)
+        self.p.manage(self.p.require('agent', 'keyboard_write'), enabled=False)
+        self.p.revoke('agent', 'mouse_write')
+        self.assertFalse(self.tasks.events.take(time.monotonic())['events'])
+        def active():
+            env = dict(done=Event(), expired=Event(), cancelled=bridge.cancelled, generation=bridge.generation,
+                       request=dict(command='take_permission_events', generation=bridge.generation, active=True))
+            bridge.execute(env)
+            return env['response']['events']
+        status, = active()
+        self.assertEqual(status['changes'], dict(keyboard_write='Paused', mouse_write='Revoked'))
+        self.assertEqual(status['current'], dict(keyboard_write='paused', mouse_write='revoked'))
+        self.assertFalse(active())
+        self.p.configure('custom', [terms[0], Terms('overlay')])
+        self.assertEqual(active()[0]['current'], dict(mouse_write='inactive', overlay='active'))
+
     def test_decisions_survive_expiry_and_overflow_without_consuming_task_events(self):
         bridge = self.desktop.control_bridge
         bridge.access.monitor.open = bridge.access.monitor.sync = Mock()

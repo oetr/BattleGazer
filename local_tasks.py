@@ -284,12 +284,16 @@ class EventQueue:
         self.pending = deque()
         # Native decisions must survive ordinary event coalescing, TTL and overflow.
         self.decisions = []
+        self.permission_changes = {}
         self.dropped = 0
 
     def cancel(self, identifier, *, keep_contract=None):
         self.pending = deque(item for item in self.pending if item[2]["task"] != identifier)
         self.decisions = [d for d in self.decisions if d['task'] != identifier
                           or d['contract_revision'] == keep_contract]
+        for key in list(self.permission_changes):
+            if key[0] == identifier and key[1] != keep_contract:
+                del self.permission_changes[key]
 
     def push(self, now, delivery, event):
         if delivery == "local":
@@ -299,12 +303,18 @@ class EventQueue:
             self.dropped += 1
         self.pending.append((now, delivery, event))
 
-    def take(self, now, *, permissions_only=False, reconcile=None):
-        decisions = self.decisions
+    def take(self, now, *, permissions_only=False, active=False, reconcile=None):
+        # A policy edit or expiry should inform an active plan, not wake an idle model.
+        decisions = list(self.decisions)
+        if active:
+            for (owner, revision), changes in self.permission_changes.items():
+                decisions.append(dict(task=owner, contract_revision=revision, event='permission_status', changes=changes))
         if reconcile:
             for decision in decisions:
                 reconcile(decision)
         self.decisions = []
+        if active:
+            self.permission_changes.clear()
         if permissions_only:
             return {'events': decisions, 'dropped': 0}
         while self.pending and now - self.pending[0][0] >= EVENT_TTL:

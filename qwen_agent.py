@@ -2785,7 +2785,7 @@ def main() -> None:
 
     def take_permission_events():
         try:
-            return send({'command': 'take_permission_events'}).get('events', [])
+            return send({'command': 'take_permission_events', 'active': True}).get('events', [])
         except (OSError, RuntimeError, ValueError):
             return []
 

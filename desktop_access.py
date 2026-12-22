@@ -28,6 +28,7 @@ class DesktopAccess:
         p.discard_preparation = self.refresh_inputs
         p.changed = self.changed
         p.decision = self.decision
+        p.status_changed = self.status_changed
 
     @property
     def desktop(self):
@@ -143,18 +144,27 @@ class DesktopAccess:
         if unavailable:
             p.withdraw(unavailable, 'Unavailable')
 
-    def decision(self, request, event, *, rejected=()):
+    def event_queue(self):
         b = self.bridge
-        if (b.tasks and not self.store.paused and not b.stopped and not b.cancelled.is_set()
-                and self.store.current(request)):
+        if b.tasks and not self.store.paused and not b.stopped and not b.cancelled.is_set():
+            return b.tasks.events
+
+    def status_changed(self, owner, revision, kind, event):
+        if queue := self.event_queue():
+            queue.permission_changes.setdefault((owner, revision), {})[kind] = event
+
+    def decision(self, request, event, *, rejected=()):
+        if (queue := self.event_queue()) and self.store.current(request):
             outcomes = {t.kind: 'rejected' if t.kind in rejected else self.store.state(request.owner, t.kind)
                         for t in request.terms}
-            b.tasks.events.decisions.append(dict(task=request.owner, event='permission_decision', request=request.id,
-                contract_revision=request.revision, decision=event, permissions=outcomes, at=time.time()))
+            queue.decisions.append(dict(task=request.owner, event='permission_decision', request=request.id,
+                                        contract_revision=request.revision, decision=event, permissions=outcomes,
+                                        at=time.time()))
 
     def reconcile(self, decision):
         owner = decision['task']
-        decision['current'] = {kind: self.store.state(owner, kind) for kind in decision['permissions']}
+        kinds = decision.get('permissions') or decision['changes']
+        decision['current'] = {kind: self.store.state(owner, kind) for kind in kinds}
         pending = self.store.pending.get(owner)
         decision['pending'] = [t.kind for t in pending.terms] if pending else []
 

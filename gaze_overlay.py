@@ -933,6 +933,7 @@ class DesktopControlBridge(QObject):
                     self.permissions.expire()
                     only = command == 'take_permission_events'
                     response = {"ok": True, **self.tasks.events.take(time.monotonic(), permissions_only=only,
+                                                                   active=only and request.get('active') is True,
                                                                    reconcile=self.access.reconcile)}
                     if not only and (messages := self.tasks.read_mail(AGENT, waking=True)):
                         response['messages'] = messages
