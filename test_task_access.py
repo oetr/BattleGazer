@@ -770,6 +770,34 @@ class TaskContracts(unittest.TestCase):
         self.p.configure('custom', [terms[0], Terms('overlay')])
         self.assertEqual(active()[0]['current'], dict(mouse_write='inactive', overlay='active'))
 
+    def test_individual_and_grouped_starts_resolve_only_matching_pending_terms(self):
+        access = self.desktop.control_bridge.access
+        access.monitor.open = access.monitor.sync = Mock()
+        mouse = Terms('mouse_write', operations=('click',), total=10)
+        keyboard = Terms('keyboard_write', operations=('tap',), keys=('x',), total=10)
+        self.p.configure('custom', [mouse, keyboard])
+        click = self.p.require('agent', mouse.kind)
+        tap = self.p.require('agent', keyboard.kind)
+        self.p.manage(click, enabled=False)
+        self.p.manage(tap, enabled=False, total=3)
+        offer = self.p.propose([mouse, tap.terms])
+        self.p.manage(click, enabled=True)
+        partial, = self.tasks.events.take(0, reconcile=access.reconcile)['events']
+        self.assertEqual(partial['request'], offer.id)
+        self.assertEqual(partial['permissions'], {'mouse_write': 'active'})
+        self.assertEqual(partial['pending'], ['keyboard_write'])
+        self.p.start_saved_controls()
+        final, = self.tasks.events.take(0, reconcile=access.reconcile)['events']
+        self.assertEqual(final['request'], offer.id)
+        self.assertEqual(final['permissions'], {'keyboard_write': 'active'})
+        self.assertEqual(final['pending'], [])
+        self.assertEqual(tap.terms.total, 3)
+
+        self.p.manage(click, enabled=False)
+        different = self.p.propose([replace(mouse, operations=('move',))])
+        self.p.manage(click, enabled=True)
+        self.assertIs(self.p.pending['agent'], different)
+
     def test_decisions_survive_expiry_and_overflow_without_consuming_task_events(self):
         bridge = self.desktop.control_bridge
         bridge.access.monitor.open = bridge.access.monitor.sync = Mock()

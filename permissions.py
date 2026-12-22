@@ -401,25 +401,45 @@ class Permissions:
         if self.paused:
             raise PermissionError('Permissions paused')
         self.expire()
-        controls = list(self.restartable_controls())
-        for kind in controls:
-            grant = self.grants.get((AGENT, kind))
-            if grant:
-                try:
-                    self.manage(grant, enabled=True)
-                except (OSError, RuntimeError, ValueError):
-                    if self.grants.get((AGENT, kind)) is grant and not grant.enabled:
+        started = []
+        try:
+            for kind in list(self.restartable_controls()):
+                grant = self.grants.get((AGENT, kind))
+                if grant:
+                    try:
+                        self.manage(grant, enabled=True, notify_start=False)
+                    except (OSError, RuntimeError, ValueError):
+                        if self.grants.get((AGENT, kind)) is not grant or grant.enabled:
+                            raise
                         self._record(grant.request, 'Unavailable', grant)
-                    else:
-                        raise
-            else:
-                self.cover([self.rules[kind]])
-                if grant := self.get(AGENT, kind):
-                    self.decision(grant.request, 'Started')
-        if request := self.pending.get(AGENT):
-            covered, _ = self._coverage(request, native_watcher=False)
-            self._resolve_pending(request, {t for t in request.terms if t.kind in controls
-                                            and t.kind in covered and self.active(covered[t.kind])})
+                        continue
+                else:
+                    self.cover([self.rules[kind]])
+                    grant = self.get(AGENT, kind)
+                if grant:
+                    started.append(grant)
+        finally:
+            # Preparing the second device may invalidate the first one.
+            self._notify_started(AGENT, started)
+
+    def _notify_started(self, owner, grants):
+        started = {g.terms.kind: g for g in grants if self.active(g) and self.current(g.request)}
+        pending = self.pending.get(owner)
+        if pending and self.current(pending):
+            covered, _ = self._coverage(pending, native_watcher=False)
+            resolved = set()
+            for term in pending.terms:
+                grant = started.get(term.kind)
+                if not grant or grant.request.revision != pending.revision:
+                    continue
+                # A tightened grant cannot auto-renew, but an explicit Start
+                # still satisfies an exact offer without widening the binding.
+                if grant.terms == term or covered.get(term.kind) is grant:
+                    resolved.add(term)
+                    del started[term.kind]
+            self._resolve_pending(pending, resolved)
+        for grant in started.values():
+            self.decision(replace(grant.request, terms=(grant.terms,)), 'Started')
 
     def _resolve_pending(self, request, covered):
         # Preserve the native offer's order and identity unless its contents change.
@@ -733,7 +753,7 @@ class Permissions:
             if grant.expired(now) and not grant.paused_saved_control:
                 self.revoke(*key, 'Expired')
 
-    def manage(self, grant, *, enabled=None, rate=None, total=None, priority=False, terms=None):
+    def manage(self, grant, *, enabled=None, rate=None, total=None, priority=False, terms=None, notify_start=True):
         self.expire()
         owner, t = grant.request.owner, grant.terms
         if self.paused and enabled and t.kind != 'microphone':
@@ -785,12 +805,8 @@ class Permissions:
         else:
             self._record(grant.request, event, grant)
             self.changed(owner, t.kind, event)
-            if enabled and self.get(owner, t.kind) is grant:
-                pending = self.pending.get(owner)
-                if t.kind == 'microphone' and pending and t in pending.terms:
-                    self._resolve_pending(pending, {t})
-                else:
-                    self.decision(replace(grant.request, terms=(t,)), event)
+            if enabled and notify_start:
+                self._notify_started(owner, [grant])
 
     def get(self, owner, kind):
         """Current binding, including the final use until its delivery is checked."""
