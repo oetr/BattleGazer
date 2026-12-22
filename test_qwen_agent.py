@@ -186,7 +186,7 @@ class QwenAgentTests(unittest.TestCase):
                           on_conversation_event=published.append)
         self.assertEqual(answer, 'Keyboard is active.')
         self.assertEqual([e['text'] for e in published], [answer])
-        self.assertEqual(requests[1][-1]['name'], 'task_events')
+        self.assertEqual(requests[1][-1]['name'], 'permission_updates')
         self.assertEqual(json.loads(requests[1][-1]['content'])['events'], [event])
         self.assertNotIn('Waiting for approval.', str(history))
 
@@ -231,7 +231,7 @@ class QwenAgentTests(unittest.TestCase):
                 calls = [dict(name='type_text', arguments=dict(text=t)) for t in ('one', 'two')]
                 return dict(tool_calls=[dict(id='batch', function=dict(name='run_tools',
                     arguments=json.dumps(dict(mode='sequential', calls=calls))))])
-            self.assertEqual(messages[-1]['name'], 'task_events')
+            self.assertEqual(messages[-1]['name'], 'permission_updates')
             return dict(content='Done.')
         run_turn([], ask, desktop, take_permission_events=take, on_fresh_plan=plans.append)
         self.assertEqual(plans, [False, True])
@@ -1826,6 +1826,33 @@ class QwenAgentTests(unittest.TestCase):
         self.assertIn(typed, messages)
         self.assertEqual(messages[-1], wakes[-1])
         self.assertNotIn(wakes[0], messages)
+
+    def test_in_turn_permission_update_preserves_failed_call_through_compaction(self):
+        history = self._large_history()
+        user = history[-1]
+        call = dict(id='typing', function=dict(name='type_text', arguments='{"text":"abc"}'))
+        denial = dict(ok=False, error='user priority')
+        events, summaries = [], []
+        def desktop(name, args):
+            events.append(dict(task='agent', event='permission_decision', current=dict(mouse_write='active')))
+            return denial
+        def summarize(prompt, tools):
+            summaries.append(json.loads(prompt[-1]['content']))
+            return dict(content=json.dumps(dict(durable_additions=[], durable_updates=[],
+                                                durable_removals=[], working_summary='Old work done.')))
+        def before_ask(messages, unread):
+            if messages[-1] is not user:
+                self.assertTrue(compact_history(messages, summarize, self._context_size, 1, keep_recent=1))
+        def ask(messages, tools):
+            if not summaries:
+                return dict(tool_calls=[call])
+            self.assertEqual(summaries[0]['recent_user_context'], [user])
+            self.assertEqual(messages[-3]['tool_calls'], [call])
+            self.assertEqual(json.loads(messages[-2]['content']), denial)
+            self.assertEqual(json.loads(messages[-1]['content'])['events'][0]['event'], 'permission_decision')
+            return dict(content='Blocked')
+        run_turn(history, ask, desktop, before_ask=before_ask,
+                 take_permission_events=lambda: [events.pop()] if events else [])
 
     def test_wake_compaction_keeps_active_failures_but_summarizes_prior_turns(self):
         typed = {"role": "user", "content": "Keep watching the preview."}

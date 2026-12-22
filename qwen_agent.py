@@ -1329,7 +1329,7 @@ CONVERSATION_MEMORY = (
 
 def task_event_message(packet: dict) -> dict:
     # The chat protocol needs a user turn, but this is not a request from the user.
-    return {"role": "user", "name": "task_events", "content": json.dumps(packet)}
+    return {"role": "user", "name": packet["type"], "content": json.dumps(packet)}
 
 
 def compact_history(messages: list[dict[str, object]], ask: Callable[..., dict[str, object]],
@@ -1388,7 +1388,7 @@ def compact_history(messages: list[dict[str, object]], ask: Callable[..., dict[s
                 and bool(result.get("utterances")))
 
     def task_event(message: dict) -> bool:
-        return message.get("role") == "user" and message.get("name") == "task_events"
+        return message.get("role") == "user" and message.get("name") in ("task_events", "permission_updates")
 
     # User messages and assistant tool-call batches are indivisible boundaries.
     segments: list[list[dict[str, object]]] = []
@@ -1399,13 +1399,15 @@ def compact_history(messages: list[dict[str, object]], ask: Callable[..., dict[s
         content = message.get("content")
         image_attachment = (message.get("role") == "user" and isinstance(content, list)
                             and any(part.get("type") == "image_url" for part in content))
-        begins_turn = message.get("role") == "user" and not image_attachment
+        # In-turn permission evidence belongs to the current work, not a new task wake.
+        begins_turn = (message.get("role") == "user" and not image_attachment
+                       and message.get("name") != "permission_updates")
         begins_tool_batch = message.get("role") == "assistant" and bool(message.get("tool_calls"))
         if (begins_turn or begins_tool_batch) and current:
             segments.append(current)
             current = []
         # Speech delivered by listen belongs to the user but must stay paired with the call.
-        if task_event(message):
+        if begins_turn and task_event(message):
             latest_wake = len(segments)
         elif begins_turn or heard_speech(message):
             request_indices.append(len(segments))
@@ -2162,7 +2164,7 @@ def run_turn(messages: list[dict[str, object]],
         if not decisions:
             return []
         check_running()
-        messages.append(task_event_message(dict(type='task_events', events=decisions, dropped=0)))
+        messages.append(task_event_message(dict(type='permission_updates', events=decisions, dropped=0)))
         access_activated |= any(event.get('task') == 'agent' and 'active' in event.get('current', {}).values()
                                 for event in decisions)
         return decisions
