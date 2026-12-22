@@ -450,7 +450,7 @@ ACTION_TOOLS = [
 
 PERMISSION_INSTRUCTIONS = (
     'Check permission_status first and use enabled grants. Request only missing access for the current step '
-    'unless the user explicitly asks for broader access. Honor such requests, including unlimited rate or total '
+    'unless the user explicitly asks for broader access. Honor such requests, including unlimited seconds, rate or total '
     '(0 independently). Explain the purpose. Only the user can save Custom or Full access until revoked in '
     'Permissions. Saved choices cover the main agent, new tasks and revised scripts; finite budgets are shared. '
     'request_permissions can activate saved grants immediately. Use newly activated access in your next '
@@ -491,7 +491,8 @@ def permission_tools(profile):
                       'needs keys (e.g. ["left","right"], ["*"] only if necessary). operations required for '
                       'keyboard_write: tap, hold, chord (combinations), type (all keys); mouse_write: click, hold, '
                       'move (desktop scope), scroll; mouse_read: position, motion, buttons, scroll. hold requires '
-                      'hold_ms. Writes, capture and python default to rate=1/s total=1. Count individual presses. '
+                      'hold_ms. Writes, capture and python default to rate=1/s total=1. Count every typed character '
+                      'and key in a chord. Screenshot clicks require move and click (two uses, at least 2/s). '
                       'Approval replaces the previous grant of that kind; combine needed operations in one entry. '
                       'When explicitly asked to click or scroll while the user moves the mouse, set simultaneous=true '
                       'on the mouse_write entry. Verify the enabled grant says "alongside you" in permission_status.')

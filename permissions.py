@@ -121,6 +121,8 @@ class Terms:
     def rule_data(self):
         # A saved choice is by capability, never by a recycled PID, task ID or script digest.
         data = dict(kind=self.kind)
+        if self.kind in INPUT and self.seconds:
+            data['seconds'] = self.seconds
         if self.keys:
             data['keys'] = list(self.keys)
         if self.operations:
@@ -200,6 +202,8 @@ class Terms:
             parts.append('once' if self.total == 1 else f'{rate}, {total}')
         if self.kind in WRITES:
             parts.append('alongside you' if self.simultaneous else 'yields to you + 1s')
+        if saved and self.seconds:
+            parts.append(f'{self.seconds}s per activation')
         parts.append('until revoked' if saved else f'{self.seconds}s or exit' if self.seconds else 'until exit')
         return ' · '.join(parts)
 
@@ -404,7 +408,8 @@ class Permissions:
             if owner == AGENT:
                 selected[t.kind] = rule
             else:
-                selected[t.kind] = replace(t, rate=self._cap(t.rate, rule.rate), total=self._cap(t.total, rule.total))
+                selected[t.kind] = replace(t, rate=self._cap(t.rate, rule.rate), total=self._cap(t.total, rule.total),
+                                           seconds=self._cap(t.seconds, rule.seconds))
         return covered, selected
 
     def _check_pending(self, previous, requested, missing):

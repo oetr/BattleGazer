@@ -162,6 +162,8 @@ class NativeConsent(unittest.TestCase):
         self.app.processEvents()
         self.assertEqual(self.panel.scroll.horizontalScrollBar().maximum(), 0)
         self.assertEqual(self.editor(QSpinBox, 'Control mouse rate').text(), 'Unlimited')
+        self.assertFalse(self.button('Save custom access').isEnabled())
+        next(c for c in self.panel.findChildren(QCheckBox) if c.text() == 'Confirm broader saved controls').click()
         self.button('Save custom access').click()
         self.assertEqual(self.p.mode, 'custom')
         self.assertEqual(self.p.pending[AGENT].terms, (Terms('overlay'),))
@@ -174,6 +176,24 @@ class NativeConsent(unittest.TestCase):
         self.button('Save custom access').click()
         rule = self.p.rules['mouse_write']
         self.assertEqual((rule.rate, rule.total), (3, 0))
+
+    def test_custom_duration_rate_and_total_can_be_unlimited_independently(self):
+        self.panel.toggle.click()
+        self.button('Custom access').click()
+        self.editor(QCheckBox, 'Press keys').click()
+        self.editor(QLineEdit, 'Press keys keys').setText('ctrl a')
+        self.editor(QCheckBox, 'Press keys chord').click()
+        self.editor(QCheckBox, 'Press keys rate unlimited').click()
+        self.editor(QSpinBox, 'Press keys seconds').setValue(13)
+        self.button('Save custom access').click()
+        grant = self.p.require(AGENT, 'keyboard_write')
+        self.assertEqual((grant.terms.seconds, grant.terms.rate, grant.terms.total), (13, 0, 0))
+        self.button('Custom access').click()
+        self.editor(QCheckBox, 'Press keys seconds unlimited').click()
+        self.editor(QSpinBox, 'Press keys total').setValue(8)
+        self.button('Save custom access').click()
+        rule = self.p.rules['keyboard_write']
+        self.assertEqual((rule.seconds, rule.rate, rule.total), (0, 0, 8))
 
     def test_messaging_only_custom_access_does_not_authorize_wakes(self):
         self.panel.toggle.click()

@@ -239,6 +239,23 @@ class Contracts(unittest.TestCase):
         self.assertIsNone(self.p.get(AGENT, 'overlay'))
         self.assertEqual(self.p.propose([overlay]).terms, (overlay,))
 
+    def test_saved_input_duration_limits_each_activation_including_tasks_after_reload(self):
+        settings = Settings()
+        self.p.load_rules(settings)
+        self.p.configure('custom', [self.tap])
+        self.p.charge(self.p.require(AGENT, 'keyboard_write'))
+        fresh = Permissions(ToolProfile.DESKTOP, 'control', lambda: self.now)
+        fresh.load_rules(settings)
+        fresh.current = lambda r: True
+        self.assertEqual(fresh.require(AGENT, 'keyboard_write').terms.seconds, 5)
+        task = Terms('keyboard_write', operations=('tap',), keys=('x',))
+        self.assertIsNone(fresh.propose([task], 'task', 1))
+        self.now += 5
+        fresh.expire()
+        self.assertFalse(fresh.grants)
+        self.assertIsNone(fresh.propose([task]))
+        self.assertEqual(fresh.health(AGENT)['shared_remaining'], {'keyboard_write': 2})
+
     def test_shared_rate_and_finite_total_survive_task_revisions_and_reload(self):
         settings = Settings()
         self.p.load_rules(settings)

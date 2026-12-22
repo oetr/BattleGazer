@@ -8,7 +8,7 @@ from PySide6.QtWidgets import (QAbstractButton, QFormLayout, QFrame, QGridLayout
                                QLineEdit, QPushButton, QSpinBox, QVBoxLayout, QWidget)
 
 from conversation_panel import CheckBox, ConversationPanel, SelectionList, card, label, line, scale_type
-from permissions import AGENT, LIMITS, MESSAGING, METERED, NAMES, OPERATIONS, WRITES, Terms, keyboard_keys
+from permissions import AGENT, INPUT, LIMITS, MESSAGING, METERED, NAMES, OPERATIONS, WRITES, Terms, keyboard_keys
 
 
 MODES = dict(ask='Ask as needed', custom='Custom access', full='Full access')
@@ -399,26 +399,34 @@ class SavedChoice:
                 draft.bind(op, check)
                 grid.addWidget(check, i // 2, i % 2)
         if kind in WRITES:
+            hint = ('Typing needs type and *. Shortcuts need tap and chord. Each character or key counts as one use.'
+                    if kind == 'keyboard_write' else
+                    'Clicking a screenshot needs move and click. Allow at least two uses and two per second.')
+            label(form, hint, 'muted')
             alongside = CheckBox('Alongside you instead of yielding for 1 s')
             alongside.setAccessibleName(NAMES[kind] + ' alongside')
             alongside.setChecked(bool(rule and rule.simultaneous))
             draft.bind('simultaneous', alongside)
             form.addWidget(alongside)
-        if kind in METERED:
+        if kind in INPUT | METERED:
             numbers = QFormLayout()
             numbers.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
             form.addLayout(numbers)
+        if kind in INPUT:
+            add_limit(numbers, draft, 'seconds', 'Duration', ' s', rule.seconds if rule else 0,
+                      adjustable=True, name=NAMES[kind] + ' seconds')
+            label(form, 'Duration is per activation. The saved rule can activate again on request.', 'muted')
+        if kind in METERED:
             for field, title, suffix in [('rate', 'Rate', ' / s'), ('total', 'Total uses', ''),
                                          ('hold_ms', 'Maximum hold', ' ms')]:
                 if field == 'hold_ms' and kind not in WRITES:
                     continue
-                edit = LimitSpinBox(field, 1000 if field == 'hold_ms' else 0, suffix, name=NAMES[kind] + ' ' + field)
+                default = (10 if kind in WRITES else 1) if field == 'rate' else 0
+                value = getattr(rule, field) if rule else default
+                edit = add_limit(numbers, draft, field, title, suffix, 1000 if field == 'hold_ms' else value,
+                                 adjustable=field != 'hold_ms', name=NAMES[kind] + ' ' + field)
                 if field == 'hold_ms':
-                    edit.setValue(rule.hold_ms if rule and rule.hold_ms else 250)
-                else:
-                    edit.setValue(getattr(rule, field) if rule else int(field == 'rate'))
-                draft.bind(field, edit)
-                numbers.addRow(title, edit)
+                    edit.setValue(draft.values.get(field, value or 250))
             label(form, 'Zero means unlimited. Rate and total are independent.', 'muted')
         self.enabled.toggled.connect(self.edit.setChecked)
 
@@ -426,6 +434,8 @@ class SavedChoice:
         widgets = self.draft.editors
         kind = self.kind
         data = dict(kind=kind)
+        if kind in INPUT:
+            data['seconds'] = widgets['seconds'].value()
         if 'keys' in widgets:
             data['keys'] = widgets['keys'].text().split()
         if kind in OPERATIONS:
@@ -947,6 +957,14 @@ class PermissionPanel(ConversationPanel):
                     draft.bind(key, check)
                     box.addWidget(check)
 
+        pending = p.pending.get(AGENT)
+        requested = {t.kind: t for t in pending.terms if t.kind in WRITES} if pending else {}
+        confirm = None
+        if mode == 'custom' and requested:
+            warning = label(layout, '', 'warning')
+            confirm = CheckBox('Confirm broader saved controls')
+            layout.addWidget(confirm)
+
         def save():
             if self.bridge.stopped or p.paused:
                 return
@@ -962,10 +980,25 @@ class PermissionPanel(ConversationPanel):
         title = dict(ask='Use ask as needed', full='Confirm full access', custom='Save custom access')[mode]
         apply = self.button(row, title, save, 'approve')
         if options:
+            expansions = []
             def preview():
+                nonlocal expansions
                 valid = [o.preview() for o in options]
-                apply.setEnabled(all(valid) and (any(o.enabled.isChecked() for o in options)
-                                                 or any(c.isChecked() for c in messages.values())))
+                selected = [o for o in options if o.enabled.isChecked()]
+                ready = all(valid) and (bool(selected) or any(c.isChecked() for c in messages.values()))
+                if confirm is not None:
+                    broader = [o.read() for o in selected if o.kind in requested
+                               and requested[o.kind].expands_limits(o.read())] if ready else []
+                    if broader != expansions:
+                        expansions = broader
+                        confirm.setChecked(False)
+                    warning.setText('\n'.join('Exceeds request: ' + requested[t.kind].describe() for t in broader))
+                    warning.setVisible(bool(broader))
+                    confirm.setVisible(bool(broader))
+                    ready = ready and (not broader or confirm.isChecked())
+                apply.setEnabled(ready)
+            if confirm is not None:
+                confirm.toggled.connect(preview)
             if messages:
                 self.rule_drafts['messaging'].on_change(preview)
             for option in options:
