@@ -183,17 +183,44 @@ class LimitDraft:
             edit.setSelection(anchor, length)
 
 
-def alongside_choice(layout, terms, draft, *, checked):
-    if not terms.simultaneous:
+def alongside_choice(layout, terms, draft, *, checked, approval=False):
+    if not terms.simultaneous and not (approval and terms.kind in WRITES):
         return None
     check = CheckBox(f'{NAMES[terms.kind]} alongside you')
-    check.setChecked(checked)
+    check.setChecked(checked and terms.simultaneous)
     draft.bind('simultaneous', check)
     layout.addWidget(check)
     return check
 
 
-def limits(layout, terms, draft, alongside):
+def add_limit(form, draft, field, title, suffix, value, *, adjustable=False, name=None):
+    edit = LimitSpinBox(field, 0 if adjustable else value, suffix, name=name)
+    edit.setValue(value)
+    draft.bind(field, edit)
+    if not adjustable:
+        form.addRow(title, edit)
+        return edit
+    row = QHBoxLayout()
+    row.addWidget(edit)
+    unlimited = CheckBox(edit.specialValueText())
+    unlimited.setAccessibleName((name or field) + ' unlimited')
+    unlimited.setChecked(edit.value() == 0)
+    finite = edit.value() or value or 1
+
+    def update(number):
+        nonlocal finite
+        if number:
+            finite = number
+        unlimited.setChecked(number == 0)
+
+    edit.valueChanged.connect(update)
+    unlimited.toggled.connect(lambda checked: edit.setValue(0 if checked else finite))
+    row.addWidget(unlimited)
+    form.addRow(title, row)
+    return edit
+
+
+def limits(layout, terms, draft, alongside, *, approval=False):
     form = QFormLayout()
     form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.FieldsStayAtSizeHint)
     form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
@@ -205,10 +232,8 @@ def limits(layout, terms, draft, alongside):
         value = getattr(terms, field)
         if not value and field != 'seconds' and not (field in LIMITS and terms.kind in METERED):
             continue
-        edit = LimitSpinBox(field, value, suffix)
-        draft.bind(field, edit)
-        fields[field] = edit
-        form.addRow(title, edit)
+        fields[field] = add_limit(form, draft, field, title, suffix, value,
+                                  adjustable=approval and terms.kind in WRITES and field in LIMITS)
     if terms.keys:
         label(layout, 'Allowed keys  ·  separate with spaces', 'muted')
         keys = QLineEdit(' '.join(terms.keys))
@@ -245,7 +270,7 @@ def limits(layout, terms, draft, alongside):
         if alongside is not None:
             values['simultaneous'] = alongside.isChecked()
         result = replace(terms, **values)
-        if not terms.permits(result):
+        if not terms.permits(result, confirmed=approval):
             raise ValueError('Choose only the requested keys and actions.')
         return result
     return selected
@@ -272,7 +297,7 @@ class PermissionChoice:
         row.addWidget(self.edit)
         self.scope = label(box, '')
         # Show the requested mouse mode outside Limits. Keyboard sharing stays opt-in.
-        self.alongside = alongside_choice(box, terms, draft, checked=terms.kind == 'mouse_write')
+        self.alongside = alongside_choice(box, terms, draft, checked=terms.kind == 'mouse_write', approval=True)
         self.summary = label(box, '', 'accent')
         self.problem = label(box, '', 'warning')
         self.form = QWidget()
@@ -280,8 +305,12 @@ class PermissionChoice:
         box.addWidget(self.form)
         content = QVBoxLayout(self.form)
         content.setContentsMargins(0, 4, 0, 4)
-        self.read = limits(content, terms, draft, self.alongside)
+        self.read = limits(content, terms, draft, self.alongside, approval=True)
         label(content, 'Requested: ' + terms.describe(), 'muted')
+        self.confirm = CheckBox('Confirm more access than requested')
+        self.confirm.setAccessibleName('Confirm expansion: ' + NAMES[terms.kind])
+        box.addWidget(self.confirm)
+        self.expansion = None
 
     def preview(self):
         selected = self.check.isChecked()
@@ -292,13 +321,16 @@ class PermissionChoice:
             self.alongside.setVisible(selected)
         self.form.setVisible(expanded)
         self.problem.setVisible(False)
+        self.confirm.hide()
         if not selected:
+            self.confirm.setChecked(False)
             self.scope.setText(access_text(self.terms))
             self.summary.setText('Not selected')
             return None
         try:
             terms = self.read()
         except ValueError as exc:
+            self.confirm.setChecked(False)
             self.scope.setText(access_text(self.terms))
             self.problem.setText(str(exc))
             self.problem.show()
@@ -310,6 +342,16 @@ class PermissionChoice:
             self.problem.show()
         activation = 'Needs Start if you only allow' if terms.continuous else 'Available on approval'
         self.summary.setText(f'{activation}   ·   {limit_text(terms)}')
+        expansion = terms if self.terms.expands_limits(terms) else None
+        if self.expansion != expansion:
+            self.expansion = expansion
+            self.confirm.setChecked(False)
+        if expansion:
+            self.problem.setText('Exceeds request: ' + self.terms.describe())
+            self.problem.show()
+            self.confirm.show()
+            if not self.confirm.isChecked():
+                return None
         return terms
 
 
@@ -750,7 +792,8 @@ class PermissionPanel(ConversationPanel):
         def decide(terms, *, start=False):
             if self.bridge.stopped:
                 raise ValueError('Agent stopped')
-            self.store.decide(req, terms, start=start)
+            confirmed = [o.expansion for o in options if o.confirm.isChecked()]
+            self.store.decide(req, terms, start=start, confirmed=confirmed)
             self.show_page(None)
         row = self.action_bar()
         self.button(row, 'Reject', lambda: decide([]))
@@ -779,6 +822,7 @@ class PermissionPanel(ConversationPanel):
 
         for option in options:
             option.draft.on_change(preview)
+            option.confirm.toggled.connect(preview)
         preview()
 
     def start(self, row, g):

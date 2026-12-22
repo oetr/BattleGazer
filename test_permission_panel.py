@@ -347,6 +347,30 @@ class NativeConsent(unittest.TestCase):
         QTest.keyClick(seconds, Qt.Key.Key_Up)
         self.assertEqual(seconds.value(), 2)
 
+    def test_expanding_requested_controls_needs_confirmation_of_the_exact_limits(self):
+        self.window.resize(480, 400)
+        mouse = Terms('mouse_write', operations=('click',), total=1, rate=3, seconds=12)
+        self.p.propose([mouse])
+        self.panel.refresh()
+        self.expand('Control mouse')
+        self.editor(QCheckBox, 'seconds unlimited').click()
+        self.editor(QCheckBox, 'rate unlimited').click()
+        self.assertEqual(self.editor(QSpinBox, 'total').value(), 1)
+        self.assertFalse(self.approval().isEnabled())
+        confirm = self.editor(QCheckBox, 'Confirm expansion: Control mouse')
+        confirm.click()
+        self.assertTrue(self.approval().isEnabled())
+        self.editor(QCheckBox, 'total unlimited').click()
+        self.assertFalse(confirm.isChecked())
+        next(c for c in self.panel.findChildren(QCheckBox) if 'alongside you' in c.text()).click()
+        self.assertFalse(self.button('Allow and Start').isEnabled())
+        self.app.processEvents()
+        self.assertEqual(self.panel.scroll.horizontalScrollBar().maximum(), 0)
+        confirm.click()
+        self.button('Allow and Start').click()
+        self.assertEqual(self.p.require(AGENT, 'mouse_write').terms,
+                         Terms('mouse_write', operations=('click',), simultaneous=True))
+
     def test_allow_and_start_enables_all_selected_controls_but_not_omitted_access(self):
         self.window.resize(480, 400)
         mouse = Terms('mouse_write', operations=('click',), total=4)

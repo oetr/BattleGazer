@@ -138,9 +138,17 @@ class Terms:
                 and t.hold_ms <= self.hold_ms and set(t.operations) <= set(self.operations)
                 and (self.keys == ('*',) or set(t.keys) <= set(self.keys)))
 
-    def permits(self, selected):
+    def expands_limits(self, selected):
+        return (selected.simultaneous and not self.simultaneous or any(
+            getattr(self, field) and not 0 < getattr(selected, field) <= getattr(self, field)
+            for field in LIMITS))
+
+    def permits(self, selected, *, confirmed=False):
         if not isinstance(selected, Terms) or self.kind != selected.kind:
             return False
+        if confirmed and self.kind in WRITES:
+            # Only native approval may lift action budgets or change priority.
+            return replace(self, rate=0, total=0, seconds=0, simultaneous=True).permits(selected)
         if self.keys != selected.keys:
             if not self.keys or keyboard_keys(list(selected.keys)) != selected.keys:
                 return False
@@ -158,7 +166,7 @@ class Terms:
             if value != ceiling:
                 maximum = LIMITS.get(field, 0) if field == 'seconds' or self.kind in METERED else 0
                 number(value, field, 1, ceiling or maximum)
-        if selected.simultaneous and not self.simultaneous:
+        if type(selected.simultaneous) is not bool or selected.simultaneous and not self.simultaneous:
             return False
         return replace(selected, keys=self.keys, operations=self.operations,
                        rate=self.rate, total=self.total, seconds=self.seconds,
@@ -543,14 +551,14 @@ class Permissions:
         self.changed(request.owner, None, 'Pending')
         return request
 
-    def decide(self, request, selected, *, start=False):
+    def decide(self, request, selected, *, start=False, confirmed=()):
         if self.paused and selected:
             raise PermissionError('Permissions paused')
         if self.pending.get(request.owner) is not request or not self.current(request):
             raise ValueError('Request is no longer current')
         offered = {t.kind: t for t in request.terms}
         if len({t.kind for t in selected}) != len(selected) or not all(
-                t.kind in offered and offered[t.kind].permits(t) for t in selected):
+                t.kind in offered and offered[t.kind].permits(t, confirmed=t in confirmed) for t in selected):
             raise ValueError('Not requested')
         version = self.version
         try:

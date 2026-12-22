@@ -78,6 +78,24 @@ class Contracts(unittest.TestCase):
             self.p.charge(g)
         self.assertEqual(self.p.health(AGENT)['last_decision']['event'], 'Expired')
 
+    def test_native_confirmation_only_expands_write_limits_not_targets_keys_or_holds(self):
+        from dataclasses import replace
+        t = replace(self.tap, operations=('hold', 'tap'), hold_ms=500, window=2, pid=3)
+        req = self.p.propose([t])
+        expanded = replace(t, total=0, seconds=0, rate=4, simultaneous=True)
+        with self.assertRaises(ValueError):
+            self.p.decide(req, [expanded])
+        for change in (dict(window=None, pid=None), dict(keys=('*',)), dict(operations=('chord', 'tap')),
+                       dict(hold_ms=501), dict(rate=361)):
+            invalid = replace(expanded, **change)
+            with self.assertRaises(ValueError):
+                self.p.decide(req, [invalid], confirmed=[invalid])
+        self.p.decide(req, [expanded], confirmed=[expanded], start=True)
+        grant = self.p.require(AGENT, t.kind)
+        self.p.manage(grant, terms=t)
+        with self.assertRaises(ValueError):
+            self.p.manage(grant, terms=expanded)
+
     def test_unlimited_rate_and_total_can_be_narrowed_independently(self):
         raw = dict(kind='mouse_write', operations=['click'], total=0, rate=0)
         terms = Terms.parse(raw)
