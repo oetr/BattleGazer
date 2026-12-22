@@ -391,7 +391,7 @@ class Contracts(unittest.TestCase):
 
     def test_native_unmute_notifies_waiting_agent_once_after_activation(self):
         decisions = []
-        self.p.decision = lambda owner, event: decisions.append(self.p.get(owner, 'microphone'))
+        self.p.decision = lambda request, event: decisions.append(self.p.get(request.owner, 'microphone'))
         for _ in range(2):
             self.p.propose([Terms('microphone')])
             self.p.enable_microphone()

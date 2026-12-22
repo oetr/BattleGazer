@@ -143,11 +143,20 @@ class DesktopAccess:
         if unavailable:
             p.withdraw(unavailable, 'Unavailable')
 
-    def decision(self, owner, event):
+    def decision(self, request, event, *, rejected=()):
         b = self.bridge
-        if b.tasks and not self.store.paused and not b.stopped and not b.cancelled.is_set():
-            b.tasks.events.push(time.monotonic(), 'immediate', dict(task=owner, event='permission_decision',
-                                decision=event, at=time.time()))
+        if (b.tasks and not self.store.paused and not b.stopped and not b.cancelled.is_set()
+                and self.store.current(request)):
+            outcomes = {t.kind: 'rejected' if t.kind in rejected else self.store.state(request.owner, t.kind)
+                        for t in request.terms}
+            b.tasks.events.decisions.append(dict(task=request.owner, event='permission_decision', request=request.id,
+                contract_revision=request.revision, decision=event, permissions=outcomes, at=time.time()))
+
+    def reconcile(self, decision):
+        owner = decision['task']
+        decision['current'] = {kind: self.store.state(owner, kind) for kind in decision['permissions']}
+        pending = self.store.pending.get(owner)
+        decision['pending'] = [t.kind for t in pending.terms] if pending else []
 
     def command(self, name, args):
         if not isinstance(args, dict):

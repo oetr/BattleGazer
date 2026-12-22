@@ -893,7 +893,7 @@ class DesktopControlBridge(QObject):
                   or envelope["expired"].is_set()
                   or job is not None and self.job_expired(job)
                   or (job is not None or command in INPUT_COMMANDS or command in JOB_TOOLS
-                      or command in TASK_TOOLS or command in ("take_task_events", "read_input"))
+                      or command in TASK_TOOLS or command in ("take_task_events", "take_permission_events", "read_input"))
                   and envelope["cancelled"].is_set()):
                 response = {"ok": False, "cancelled": True}
             elif command == "stop_all_tools":
@@ -926,13 +926,15 @@ class DesktopControlBridge(QObject):
                     image = capture.window(window, pid)
                 response = dict(ok=True, window=window, pid=pid,
                                 **self.controller.desktop._encode_pixmap(image, None, 'window'))
-            elif command in TASK_TOOLS or command == "take_task_events":
+            elif command in TASK_TOOLS or command in ("take_task_events", "take_permission_events"):
                 if self.tasks is None or request.get("generation") != self.generation or job is not None:
                     raise ValueError("Task commands require the current agent generation")
-                if command == "take_task_events":
+                if command in ("take_task_events", "take_permission_events"):
                     self.permissions.expire()
-                    response = {"ok": True, **self.tasks.events.take(time.monotonic())}
-                    if messages := self.tasks.read_mail(AGENT, waking=True):
+                    only = command == 'take_permission_events'
+                    response = {"ok": True, **self.tasks.events.take(time.monotonic(), permissions_only=only,
+                                                                   reconcile=self.access.reconcile)}
+                    if not only and (messages := self.tasks.read_mail(AGENT, waking=True)):
                         response['messages'] = messages
                 else:
                     response = {"ok": True, **self.tasks.execute(command, request.get("arguments"))}

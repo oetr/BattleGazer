@@ -271,7 +271,8 @@ class ToolProfile(str, Enum):
 
     def allows_command(self, name: str) -> bool:
         # Chat transport and agent status are needed even when the model has no action tools.
-        return (self is ToolProfile.DESKTOP or name in CONVERSATION_COMMANDS or name in PERMISSION_TOOLS - {'read_input'}
+        return (self is ToolProfile.DESKTOP or name in CONVERSATION_COMMANDS or name == 'take_permission_events'
+                or name in PERMISSION_TOOLS - {'read_input'}
                 or self is ToolProfile.COMPANION and name in _COMPANION_GUI_ACTIONS | {"take_task_events"})
 
 

@@ -275,7 +275,7 @@ class Permissions:
         self.history = deque(maxlen=512)
         self.version = 0
         self.changed = lambda owner, kind, event: None
-        self.decision = lambda owner, event: None
+        self.decision = lambda request, event, **kwargs: None
         self.current = lambda request: request.owner == AGENT
         self.prepare = lambda terms: None
         self.admit = lambda grant: True
@@ -381,7 +381,7 @@ class Permissions:
                 continue
             key = AGENT, kind
             grant = self.grants.get(key)
-            if grant.automatic if grant else key not in self.excluded:
+            if (grant and grant.automatic) or (not grant and key not in self.excluded):
                 yield kind
 
     def start_saved_controls(self):
@@ -414,10 +414,12 @@ class Permissions:
             return
         if remaining:
             self.pending[request.owner] = replace(request, terms=remaining)
+            resolved = tuple(t for t in request.terms if t in covered)
+            self.decision(replace(request, terms=resolved), 'Partially granted')
         else:
             del self.pending[request.owner]
             self._record(request, 'Granted')
-            self.decision(request.owner, 'Granted')
+            self.decision(request, 'Granted')
         self.version += 1
 
     def _coverage(self, req, native_watcher):
@@ -626,9 +628,12 @@ class Permissions:
                 raise PermissionError('Could not start all selected permissions')
         except Exception as exc:
             self.withdraw(issued, 'Unavailable', error=exc)
-            self.decision(request.owner, 'Unavailable')
+            self.decision(request, 'Unavailable')
             raise
-        self.decision(request.owner, status)
+        rejected = offered.keys() - {t.kind for t in selected}
+        if any(self.grants.get((request.owner, g.terms.kind)) is not g for g in issued):
+            status = 'Unavailable'
+        self.decision(request, status, rejected=rejected)
 
     def _grant(self, request, terms, *, automatic=False, start=False):
         key = request.owner, terms.kind
@@ -648,24 +653,17 @@ class Permissions:
         """The native Unmute button consents to audio, never to the rest of a request."""
         self.expire()
         pending = self.pending.get(AGENT)
-        terms = Terms('microphone')
-        if pending:
-            remaining = tuple(t for t in pending.terms if t.kind != 'microphone')
-            if remaining != pending.terms:
-                terms = next(t for t in pending.terms if t.kind == 'microphone')
-                if remaining:
-                    self.pending[AGENT] = replace(pending, terms=remaining)
-                else:
-                    del self.pending[AGENT]
+        terms = next((t for t in pending.terms if t.kind == 'microphone'), None) if pending else None
         grant = self.grants.get((AGENT, 'microphone'))
         if grant:
             self.manage(grant, enabled=True)
         else:
+            terms = terms or Terms('microphone')
             request = Request(uuid.uuid4().hex, AGENT, 0, 'Main agent', (terms,))
             self._grant(request, terms)
             self.changed(AGENT, 'microphone', 'Allowed')
-            if pending and AGENT not in self.pending and self.get(AGENT, 'microphone'):
-                self.decision(AGENT, 'Granted')
+            if pending and self.pending.get(AGENT) is pending and self.get(AGENT, 'microphone'):
+                self._resolve_pending(pending, {terms})
 
     def invalidate(self, owner=None):
         for key, req in list(self.pending.items()):
@@ -762,7 +760,11 @@ class Permissions:
             self._record(grant.request, event, grant)
             self.changed(owner, t.kind, event)
             if enabled and self.get(owner, t.kind) is grant:
-                self.decision(owner, event)
+                pending = self.pending.get(owner)
+                if t.kind == 'microphone' and pending and t in pending.terms:
+                    self._resolve_pending(pending, {t})
+                else:
+                    self.decision(replace(grant.request, terms=(t,)), event)
 
     def get(self, owner, kind):
         """Current binding, including the final use until its delivery is checked."""

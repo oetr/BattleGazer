@@ -282,10 +282,14 @@ class Task:
 class EventQueue:
     def __init__(self):
         self.pending = deque()
+        # Native decisions must survive ordinary event coalescing, TTL and overflow.
+        self.decisions = []
         self.dropped = 0
 
-    def cancel(self, identifier):
+    def cancel(self, identifier, *, keep_contract=None):
         self.pending = deque(item for item in self.pending if item[2]["task"] != identifier)
+        self.decisions = [d for d in self.decisions if d['task'] != identifier
+                          or d['contract_revision'] == keep_contract]
 
     def push(self, now, delivery, event):
         if delivery == "local":
@@ -295,7 +299,14 @@ class EventQueue:
             self.dropped += 1
         self.pending.append((now, delivery, event))
 
-    def take(self, now):
+    def take(self, now, *, permissions_only=False, reconcile=None):
+        decisions = self.decisions
+        if reconcile:
+            for decision in decisions:
+                reconcile(decision)
+        self.decisions = []
+        if permissions_only:
+            return {'events': decisions, 'dropped': 0}
         while self.pending and now - self.pending[0][0] >= EVENT_TTL:
             self.pending.popleft()
             self.dropped += 1
@@ -311,7 +322,7 @@ class EventQueue:
                                first=prior.get("first", event["at"]), last=event["at"])
         self.pending = deque() if ready else deque(batch)
         dropped, self.dropped = self.dropped, 0
-        return {"events": list(merged.values()), "dropped": dropped}
+        return {"events": [*decisions, *merged.values()], "dropped": dropped}
 
 
 class TaskManager:
@@ -340,7 +351,7 @@ class TaskManager:
 
     def changed(self, old, new):
         if old is not None:
-            self.events.cancel(old.id)
+            self.events.cancel(old.id, keep_contract=new.contract_revision if new else None)
             if new is None:
                 del self.tasks[old.id]
                 if old.key is not None:

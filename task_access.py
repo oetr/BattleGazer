@@ -449,7 +449,7 @@ class TaskAccess:
             task.source_sequence = source.sequence
         self.release_task(task)
         if event != 'Consumed':
-            self.events.cancel(owner)
+            self.events.cancel(owner, keep_contract=task.contract_revision)
         if owner in self.inflight:
             self.inflight[owner][1].cancelled.set()
         was_waiting = task.waiting

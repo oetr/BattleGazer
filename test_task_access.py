@@ -284,7 +284,8 @@ class TaskContracts(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.p.decide(offer, [])
             self.assertIs(self.tasks.request_access(offer.owner, []), partial)
-            self.p.decision.assert_not_called()
+            self.p.decision.assert_called_once_with(replace(offer, terms=(offer.terms[0],)), 'Partially granted')
+            self.p.decision.reset_mock()
 
         key = partial.terms[0]
         delivery = Mock(active=True, windows={key.window: key.pid})
@@ -293,7 +294,7 @@ class TaskContracts(unittest.TestCase):
             self.p.apply_rules()
         self.assertNotIn(offer.owner, self.p.pending)
         self.assertTrue(self.p.require(offer.owner, 'keyboard_read').automatic)
-        self.p.decision.assert_called_once_with(offer.owner, 'Granted')
+        self.p.decision.assert_called_once_with(partial, 'Granted')
 
     def test_pid_change_at_subscription_keeps_keyboard_pending_on_refresh_and_retry(self):
         access = self.desktop.control_bridge.access
@@ -312,7 +313,7 @@ class TaskContracts(unittest.TestCase):
             reply = access.command('request_permissions', dict(recipient=offer.owner, permissions=[]))
         self.assertEqual((reply['pending'], reply['activated']), (offer.id, []))
         self.assertIs(self.p.pending[offer.owner], partial)
-        self.p.decision.assert_not_called()
+        self.p.decision.assert_called_once_with(replace(offer, terms=(offer.terms[0],)), 'Partially granted')
         access.monitor.record('mouse', 'scroll', 4)
         self.assertEqual(access.read(offer.owner, 'mouse')['events'], [('scroll', 4)])
 
@@ -364,7 +365,7 @@ class TaskContracts(unittest.TestCase):
         with patch('input_monitor._pid', return_value=key.pid):
             self.assertIsNone(self.tasks.request_access(owner, []))
         self.assertTrue(self.p.require(owner, key.kind).automatic)
-        self.p.decision.assert_called_once_with(owner, 'Granted')
+        self.p.decision.assert_called_once_with(offer, 'Granted')
 
     def test_record_client_refusal_preserves_unrelated_mouse_reader_and_queued_scroll(self):
         from Xlib.error import DisplayConnectionError
@@ -434,7 +435,7 @@ class TaskContracts(unittest.TestCase):
         with patch('input_monitor._pid', return_value=key.pid), self.record_client(Mock()):
             self.assertIsNone(self.tasks.request_access(offer.owner, []))
         original.close.assert_called_once()
-        self.p.decision.assert_called_once_with(offer.owner, 'Granted')
+        self.p.decision.assert_called_once_with(offer, 'Granted')
         self.assertIs(self.p.require(owner, key.kind), grant)
 
     def test_record_disconnect_after_handshake_keeps_mouse_and_keyboard_offer(self):
@@ -739,20 +740,66 @@ class TaskContracts(unittest.TestCase):
         self.assertIs(self.p.pending['agent'], partial)
         self.assertIsNone(self.p.get('agent', 'microphone'))
         self.assertEqual(self.p.history[-1]['event'], 'Device unavailable')
-        self.p.decision.assert_not_called()
+        self.p.decision.assert_called_once_with(replace(offer, terms=(gaze,)), 'Partially granted')
+        self.p.decision.reset_mock()
 
         d.set_microphone_muted.side_effect = None
         recovered = access.command('request_permissions', args)
         self.assertEqual((recovered['pending'], recovered['activated']), (None, ['microphone']))
         self.assertNotIn('agent', self.p.pending)
-        self.p.decision.assert_called_once_with('agent', 'Granted')
+        self.p.decision.assert_called_once_with(partial, 'Granted')
 
-    def test_saving_access_notifies_only_outstanding_requests_and_starts_once(self):
+    def test_decisions_survive_expiry_and_overflow_without_consuming_task_events(self):
+        bridge = self.desktop.control_bridge
+        bridge.access.monitor.open = bridge.access.monitor.sync = Mock()
+        def take(generation):
+            env = dict(done=Event(), expired=Event(), cancelled=bridge.cancelled, generation=bridge.generation,
+                       request=dict(command='take_permission_events', generation=generation))
+            bridge.execute(env)
+            return env['response']
+
+        now = 0
+        self.p.clock = lambda: now
+        terms = [Terms('keyboard_write', keys=('a',), operations=('tap',), seconds=4),
+                 Terms('mouse_write', operations=('click',))]
+        request = self.p.propose([*terms, Terms('overlay')])
+        self.p.decide(request, terms)
+        for t in terms:
+            self.p.manage(self.p.grants['agent', t.kind], enabled=True)
+        now = 70
+        for _ in range(130):
+            self.tasks.events.push(now, 'immediate', dict(task='other', event='ready', at=now))
+        self.assertFalse(take('old')['ok'])
+        result = take(bridge.generation)
+        approval, keyboard, mouse = result['events']
+        self.assertEqual(approval['request'], request.id)
+        self.assertEqual(approval['permissions'], dict(keyboard_write='paused', mouse_write='paused', overlay='rejected'))
+        self.assertEqual(keyboard['permissions'], dict(keyboard_write='active'))
+        self.assertEqual(keyboard['current'], dict(keyboard_write='inactive'))
+        self.assertEqual(mouse['current'], dict(mouse_write='active'))
+        self.assertFalse(take(bridge.generation)['events'])
+        normal = self.tasks.events.take(now)
+        self.assertEqual((normal['dropped'], normal['events'][0]['count']), (2, 128))
+
+    def test_permission_wakes_follow_contract_not_cosmetic_changes_or_stop(self):
+        task = self.tasks.execute('task_start', dict(spec=dict(kind='clock')))
+        req = self.p.pending[task['id']]
+        self.p.decide(req, req.terms)
+        self.tasks.update(req.owner, 1, dict(z_index=44))
+        self.assertEqual([e['contract_revision'] for e in self.tasks.events.decisions], [1])
+        self.tasks.update(req.owner, 2, dict(action='remove'))
+        self.assertFalse(self.tasks.events.take(0)['events'])
+        self.p.decide(self.p.propose([Terms('gaze')]), [])
+        self.desktop.control_bridge.stop_tools()
+        self.assertFalse(self.tasks.events.take(0)['events'])
+
+    def test_saving_access_notifies_partial_and_final_resolution_and_starts_once(self):
         workers = self.enterContext(patch('live_tasks.LiveWorker'))
         spec = dict(kind='live', sources=[], monitor=0, code='def on_frame(ctx): pass')
         owner = self.tasks.execute('task_start', dict(spec=spec))['id']
         self.p.configure('custom', [Terms('task'), Terms('overlay')])
-        self.assertFalse(self.tasks.events.take(time.monotonic())['events'])
+        partial, = self.tasks.events.take(time.monotonic())['events']
+        self.assertEqual(partial['permissions'], {'task': 'active', 'overlay': 'active'})
         self.p.configure('custom', [Terms('task'), Terms('overlay'), Terms('python')])
         self.assertNotIn(owner, self.p.pending)
         event, = self.tasks.events.take(time.monotonic())['events']
@@ -1331,6 +1378,7 @@ class TaskContracts(unittest.TestCase):
             send('task_link', sender=task.id, recipient='agent', delivery=delivery, channel=delivery)
             self.tasks.decide_link(next(reversed(self.tasks.links)), True)
             self.tasks.bus.send(task.id, dict(channel=delivery, message={'type': delivery}))
+        self.assertNotIn('messages', send('take_permission_events'))
         self.assertEqual([m['type'] for m in send('take_task_events')['messages']], ['immediate'])
         self.assertNotIn('messages', send('take_task_events'))
         self.assertEqual([m['type'] for m in send('task_receive')['messages']], ['inbox'])
@@ -1583,7 +1631,8 @@ class TaskContracts(unittest.TestCase):
         self.tasks.schedule_callback(consumer, time.monotonic())
         submit.assert_called_once()
         self.assertFalse(consumer.state)
-        self.assertFalse(any(e['task'] == consumer.id for e in self.tasks.events.take(time.monotonic())['events']))
+        self.assertFalse(any(e['task'] == consumer.id and e['event'] != 'permission_decision'
+                             for e in self.tasks.events.take(time.monotonic())['events']))
 
     def test_paused_source_discards_outputs_and_resumes_with_fresh_events_only(self):
         source = self.stream(True).task
