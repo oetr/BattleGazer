@@ -271,6 +271,7 @@ class Permissions:
         self.budgets = {}
         self.refresh_tasks = lambda: None
         self.excluded = set()
+        self.unavailable = set()
         self.history = deque(maxlen=512)
         self.version = 0
         self.changed = lambda owner, kind, event: None
@@ -346,6 +347,7 @@ class Permissions:
                     continue
                 self.revoke(owner, kind, 'Policy changed')
         self.excluded = {key for key in self.excluded if key[1] not in changed}
+        self.unavailable = {key for key in self.unavailable if key[1] not in changed}
         self.budgets = {k: Usage(count=(used or {}).get(k, 0)) if k in changed else self.budgets[k]
                         for k in rules}
         self.mode, self.rules, self.messaging = mode, rules, choices
@@ -372,6 +374,38 @@ class Permissions:
                     grants, _ = self._coverage(req, native_watcher=False)
                     self._resolve_pending(req, {t for t in req.terms
                                                 if t.kind in grants and self.active(grants[t.kind])})
+
+    def restartable_controls(self):
+        for kind in self.rules:
+            if kind not in WRITES or self.state(AGENT, kind) in ('active', 'exhausted'):
+                continue
+            key = AGENT, kind
+            grant = self.grants.get(key)
+            if grant.automatic if grant else key not in self.excluded:
+                yield kind
+
+    def start_saved_controls(self):
+        """Native only. Resume main-agent writes without replacing narrowed grants or resetting usage."""
+        if self.paused:
+            raise PermissionError('Permissions paused')
+        self.expire()
+        controls = list(self.restartable_controls())
+        for kind in controls:
+            grant = self.grants.get((AGENT, kind))
+            if grant:
+                try:
+                    self.manage(grant, enabled=True)
+                except (OSError, RuntimeError, ValueError):
+                    if self.grants.get((AGENT, kind)) is grant and not grant.enabled:
+                        self._record(grant.request, 'Unavailable', grant)
+                    else:
+                        raise
+            else:
+                self.cover([self.rules[kind]])
+        if request := self.pending.get(AGENT):
+            covered, _ = self._coverage(request, native_watcher=False)
+            self._resolve_pending(request, {t for t in request.terms if t.kind in controls
+                                            and t.kind in covered and self.active(covered[t.kind])})
 
     def _resolve_pending(self, request, covered):
         # Preserve the native offer's order and identity unless its contents change.
@@ -504,6 +538,11 @@ class Permissions:
 
     def _record(self, request, event, grant=None):
         self.version += 1
+        if event in ('Unavailable', 'Device unavailable', 'Monitoring lost'):
+            for term in (grant.terms,) if grant else request.terms:
+                self.unavailable.add((request.owner, term.kind))
+        elif grant:
+            self.unavailable.discard((request.owner, grant.terms.kind))
         if grant:
             self.cutoff[request.owner, grant.terms.kind] = time.monotonic_ns()
         self.history.append(dict(at=time.strftime('%H:%M:%S'), event=event, owner=request.owner,
@@ -637,6 +676,7 @@ class Permissions:
             for key in list(self.grants):
                 if key[0] == owner:
                     self.revoke(*key, 'Invalidated')
+            self.unavailable = {key for key in self.unavailable if key[0] != owner}
             return
 
         # Cancellation callbacks can synchronously finish other grants. Detach the
@@ -649,6 +689,7 @@ class Permissions:
         self.refresh_links(reset=True)
         self.budgets.clear()
         self.excluded.clear()
+        self.unavailable.clear()
         self.version += 1
         if self.settings is not None:
             self.settings.remove('permissions/v1')
@@ -694,7 +735,11 @@ class Permissions:
             t = replace(t, simultaneous=False)
         if enabled:
             try:
-                self.prepare(t)
+                valid = self.prepare(t)
+                if valid is not None and not valid():
+                    raise PermissionError('Device became unavailable during Start')
+                if self.grants.get((owner, t.kind)) is not grant or not self.current(grant.request):
+                    raise ValueError('Stale grant')
             except Exception:
                 self.discard_preparation()
                 raise
@@ -805,11 +850,30 @@ class Permissions:
         if self.consumed(g):
             self.revoke(g.request.owner, g.terms.kind, 'Consumed')
 
+    def state(self, owner, kind):
+        key = owner, kind
+        grant = self.grants.get(key)
+        if grant:
+            if self.consumed(grant):
+                return 'exhausted'
+            if self.active(grant):
+                return 'active'
+            return 'unavailable' if key in self.unavailable else 'paused'
+        rule = self.rules.get(kind)
+        if rule and rule.total and self.budgets[kind].count >= rule.total:
+            return 'exhausted'
+        if key in self.excluded:
+            return 'revoked'
+        if key in self.unavailable:
+            return 'unavailable'
+        return 'saved' if rule else 'inactive'
+
     def health(self, owner):
         self.expire()
         now = self.clock()
         req = self.pending.get(owner)
         return dict(owner=owner, mode=self.mode, saved=[t.describe(saved=True) for t in self.rules.values()],
+                    saved_status={k: self.state(owner, k) for k in self.rules},
                     messaging=sorted(self.messaging),
                     shared_remaining={k: t.total - self.budgets[k].count for k, t in self.rules.items() if t.total},
                     grants=[dict(g.info(now), enabled=self.active(g), exhausted=self.consumed(g))

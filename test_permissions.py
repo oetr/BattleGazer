@@ -353,6 +353,27 @@ class Contracts(unittest.TestCase):
             self.assertFalse(self.p.rules)
             self.assertFalse(self.p.grants)
 
+    def test_retry_saved_controls_recovers_offline_but_not_revoked_or_spent_grants(self):
+        mouse = Terms('mouse_write', operations=('click',), total=1)
+        def offline(t):
+            if t == mouse:
+                raise ConnectionError('offline')
+        self.p.prepare = offline
+        self.p.configure('custom', [mouse, self.tap])
+        self.p.revoke(AGENT, self.tap.kind)
+        self.p.propose([mouse])
+        self.assertEqual(self.p.health(AGENT)['saved_status'],
+                         {'mouse_write': 'unavailable', 'keyboard_write': 'revoked'})
+        self.p.prepare = lambda t: None
+        self.p.start_saved_controls()
+        self.assertFalse(self.p.pending)
+        grant = self.p.require(AGENT, mouse.kind)
+        self.p.charge(grant)
+        self.p.finish(grant)
+        self.p.start_saved_controls()
+        self.assertFalse(self.p.grants)
+        self.assertEqual(self.p.health(AGENT)['saved_status']['mouse_write'], 'exhausted')
+
     def test_unavailable_device_does_not_block_reload_or_grant_input(self):
         settings = Settings()
         self.p.load_rules(settings)

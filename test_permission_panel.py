@@ -226,6 +226,25 @@ class NativeConsent(unittest.TestCase):
         self.button('Use ask as needed').click()
         self.assertFalse(self.p.grants or self.p.rules)
 
+    def test_start_saved_controls_resumes_both_without_resetting_usage_or_unmuting(self):
+        mouse = Terms('mouse_write', operations=('click',), total=2)
+        rules = [mouse, self.tap, Terms('microphone')]
+        self.p.configure('custom', rules)
+        keyboard = self.p.require(AGENT, self.tap.kind)
+        self.p.manage(keyboard, total=5)
+        self.p.charge(keyboard)
+        for grant in self.p.grants.values():
+            self.p.manage(grant, enabled=False)
+        self.p.configure('custom', rules)
+        self.panel.show_page('Overview')
+        self.assertIn('Mouse control · Paused', [w.text() for w in self.panel.findChildren(QLabel)])
+        self.button('Start saved controls').click()
+        self.assertIs(self.p.require(AGENT, self.tap.kind), keyboard)
+        self.assertEqual((keyboard.terms.total, keyboard.count), (5, 1))
+        self.assertTrue(self.p.require(AGENT, mouse.kind).automatic)
+        self.assertIsNone(self.p.get(AGENT, 'microphone'))
+        self.assertFalse(self.button('Start saved controls').isEnabled())
+
     def test_last_use_updates_active_count_and_cannot_be_restarted(self):
         self.p.configure('custom', [Terms('capture', total=1)])
         self.panel.toggle.click()

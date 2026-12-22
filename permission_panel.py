@@ -850,7 +850,8 @@ class PermissionPanel(ConversationPanel):
         title = permission_name(g.terms.kind) if managing or self.group == 'Recipient' else recipient(g.request)
         label(heading, title, 'heading')
         exhausted = self.store.consumed(g)
-        status = 'Exhausted' if exhausted else '●  Active' if g.enabled else 'Ⅱ  Paused'
+        current = self.store.state(g.request.owner, g.terms.kind)
+        status = {'active': '●  Active', 'paused': 'Ⅱ  Paused'}.get(current, current.capitalize())
         state = label(heading, status, 'active' if self.store.active(g) else 'warning')
         state.setWordWrap(False)
         heading.setStretch(0, 1)
@@ -908,9 +909,26 @@ class PermissionPanel(ConversationPanel):
                 label(layout, f'{MODES[p.mode]} · until revoked', 'accent')
                 label(layout, 'Main agent and all jobs, including new scripts and revisions. '
                       'Uncovered actions still ask.', 'muted')
-                if p.mode == 'custom':
-                    allowed = [permission_name(k) for k in p.rules] + [MESSAGING[k] for k in MESSAGING if k in p.messaging]
-                    label(layout, 'Allowed: ' + ', '.join(allowed))
+                if p.rules:
+                    label(layout, 'Saved permissions · main agent status', 'heading')
+                    for kind in sorted(p.rules, key=lambda k: k not in WRITES):
+                        state = p.state(AGENT, kind)
+                        grant = p.grants.get((AGENT, kind))
+                        source = ' · manual override' if grant and not grant.automatic else ''
+                        if grant and grant.restricted:
+                            source = ' · tightened'
+                        label(layout, f'{permission_name(kind)} · {state.capitalize()}{source}',
+                              'active' if state == 'active' else 'muted' if state == 'saved' else 'warning')
+                    if WRITES.intersection(p.rules):
+                        def restart():
+                            if not self.bridge.stopped:
+                                p.start_saved_controls()
+                        start = self.button(layout, 'Start saved controls', restart, 'approve')
+                        start.setEnabled(not self.bridge.stopped and any(p.restartable_controls()))
+                        label(layout, 'Resume saved keyboard and mouse control for the main agent only. '
+                              'Keeps existing limits and usage. Revoked or exhausted controls stay off.', 'muted')
+                if p.messaging:
+                    label(layout, 'Saved messaging: ' + ', '.join(MESSAGING[k] for k in MESSAGING if k in p.messaging))
             return
 
         mode = self.edit_mode
