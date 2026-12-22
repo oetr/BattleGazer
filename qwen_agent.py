@@ -1643,18 +1643,18 @@ def maybe_compact_codex(messages: list[dict[str, object]], compact_when: int,
 
 
 def tool_failure_reason(result: dict[str, object]) -> str:
-    if result.get("cancelled"):
-        return "cancelled"
-    if result.get("input_observed"):
-        return "details withheld after input observation"
-    reason = result.get("error") or result.get("reason")
+    def message(response):
+        if response.get("input_observed"):
+            return "details withheld after input observation"
+        error = response.get("error") or response.get("reason")
+        if isinstance(error, str) and error:
+            return error
+        return "cancelled" if response.get("cancelled") else ""
+
+    reason = message(result)
     move = result.get("move_result")
-    if isinstance(move, dict):
-        cause = move.get("error") or move.get("reason")
-        if isinstance(cause, str) and cause:
-            reason = f"{cause} — {reason}" if isinstance(reason, str) else cause
-    if not isinstance(reason, str):
-        return ""
+    if isinstance(move, dict) and not result.get("input_observed"):
+        reason = " — ".join(filter(None, (message(move), reason)))
     line = "".join(c if c.isprintable() else " " for c in reason[:240])
     return " ".join(line.split()) + ("…" if len(reason) > 240 else "")
 

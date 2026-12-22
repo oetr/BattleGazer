@@ -1498,6 +1498,8 @@ class QwenAgentTests(unittest.TestCase):
             {"command": "move_mouse_relative", "dx": 0, "dy": -5, "duration": 0},
             {"command": "move_mouse_relative", "dx": -10, "dy": 0, "duration": 0.25},
         ])
+        interrupted = dict(ok=False, cancelled=True, error="Mouse released before motion started")
+        self.assertEqual(qwen_agent.tool_details("move_mouse_relative", args, interrupted), interrupted["error"])
         self.assertEqual(qwen_agent.tool_details("move_mouse_relative", args, {"ok": True}),
                          "(-10, 0) counts over 0.25s")
         self.assertEqual(qwen_agent.tool_details("move_pointer_delta", {"dx": 0, "dy": -5},
