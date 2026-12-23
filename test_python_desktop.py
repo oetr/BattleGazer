@@ -1010,6 +1010,20 @@ bg.call('press_keys', keys=['i'])
         self.assertEqual(keyboard.release.call_args_list, [call(k) for k in "hgfedcba"])
 
     @unittest.skipUnless(Path("/usr/bin/bwrap").exists(), "needs Bubblewrap")
+    def test_control_script_must_release_before_repeating_a_hold(self):
+        self.bridge.python_mode = 'control'
+        self.desktop.press_keys.return_value = {}
+        hold = "bg.call('press_keys', keys=['up'], action='hold', duration=1)"
+        release = "bg.call('press_keys', keys=['up'], action='release')"
+        denied = self.result(self.script(f'{hold}\n{hold}'))
+        self.assertFalse(denied['ok'])
+        self.assertIn('RuntimeError: key already held', denied['output'])
+        self.desktop.press_keys.assert_called_once()
+        self.assertFalse(self.bridge.access.held('agent'))
+        allowed = self.result(self.script(f'{hold}\n{release}\n{hold}'))
+        self.assertTrue(allowed['ok'], allowed)
+
+    @unittest.skipUnless(Path("/usr/bin/bwrap").exists(), "needs Bubblewrap")
     def test_broker_gates_tools_and_uses_existing_typing_path(self):
         result = self.result(self.script("""
 for name in ['click', 'mouse_down', 'mouse_up', 'finish_mouse_turn', 'resume_tools',

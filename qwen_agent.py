@@ -368,11 +368,11 @@ ACTION_TOOLS = [
         "dy": {"type": "integer", "minimum": -2400, "maximum": 2400},
         "duration": {"type": "number", "minimum": 0, "maximum": 10}}),
     tool("press_keys", "Press keys together, e.g. [up, left], [w, a], [ctrl, c], [shift, tab]. "
-         "Default action=press taps or waits for duration (0-1 second). action=hold starts or extends "
-         "a hold and returns immediately; specify 0 < duration <= 1. Renew before expiry for continuous "
-         "input without re-pressing. For steering, hold [up], press [left] for 0.3s, then release [up]. "
-         "action=release lifts only the named keys; omit duration. Stop, focus changes, typing and "
-         "starting reactions or control scripts clear holds.", {
+         "Default action=press taps or waits for duration (0-1 second). action=hold returns immediately; "
+         "specify 0 < duration <= 1 within the approved hold limit. Pressing or holding an already held "
+         "key fails. Release it first or wait for expiry. For steering, hold [up], press [left] for 0.3s, "
+         "then release [up]. action=release lifts only the named keys; omit duration. Stop, focus changes, "
+         "typing and starting reactions or control scripts trigger release.", {
         "keys": {"type": "array", "items": {"type": "string"}, "minItems": 1},
         "action": {"type": "string", "enum": ["press", "hold", "release"]},
         "duration": {"type": "number", "minimum": 0, "maximum": 1}}, ["keys"]),
@@ -505,7 +505,9 @@ def permission_tools(profile):
 
 
 ACTION_TOOLS.extend([
-    tool('read_input', 'Read permitted physical state and events since the previous read. Window-scoped keyboard reads '
+    tool('read_input', 'Read permitted physical state and events since the previous read. This excludes synthetic input '
+         'and cannot confirm an app received a release. For tracked agent holds use permission_status.held. '
+         'Window-scoped keyboard reads '
          'require X11 RECORD and confirmed key delivery to that window. Results are visible only in the next model request.',
          {'device': {'type': 'string', 'enum': ['keyboard', 'mouse']}}, ['device']),
     tool('screenshot_window', 'Capture the approved X11 window. With saved capture access, specify window and pid. '
@@ -1858,7 +1860,8 @@ def select_profile(profile: ToolProfile, python_mode: str | None, *, paused=Fals
         + PYTHON_STRATEGIES[python_mode]
     )
     allowed = OBSERVATION_TOOLS | INPUT_TOOLS if python_mode == "control" else OBSERVATION_TOOLS
-    input_help = (f"Hold at most {MAX_PYTHON_KEYS} keys at once; script exit releases all keys. "
+    input_help = (f"Hold at most {MAX_PYTHON_KEYS} keys at once; script exit triggers key release. "
+                  "Release a held key or wait for expiry before holding it again. Stop on user priority errors. "
                   "mouse_down holds belong to the task and survive successful script exit; use mouse_up. "
                   if python_mode == "control" else "")
     python = tool("run_python", (

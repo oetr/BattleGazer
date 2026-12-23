@@ -353,7 +353,7 @@ def main() -> None:
     keys = add_command("keys")
     keys.add_argument("keys", nargs="+", help="keys to press together, e.g. up left or ctrl c")
     keys.add_argument("--action", choices=("press", "hold", "release"), default="press",
-                      help="tap, start/extend a hold with positive --duration, or release only these keys")
+                      help="tap, hold with positive --duration, or release these keys; release or wait for expiry before repeating")
     keys.add_argument("--duration", type=float, default=0, help="hold time in seconds (0-1)")
     text = add_command("type")
     text.add_argument("text")
