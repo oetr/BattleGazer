@@ -25,6 +25,7 @@ class KeyboardTarget:
         self.pid = _pid(display, self.window)
         self.destroyed = False
         self.codes = {}
+        self.released_away = {}
 
     def focused(self):
         return self.display.get_input_focus().focus == self.focus
@@ -46,7 +47,7 @@ class KeyboardTarget:
                 return False
         return True
 
-    def _retry_xtest(self, code):
+    def _xtest_down(self, code):
         # A lost acknowledgement doesn't mean the key is still down. The
         # master keymap includes the user's physical keyboard, so don't use it.
         d = self.display
@@ -56,9 +57,23 @@ class KeyboardTarget:
             raise RuntimeError('Cannot identify the XTEST keyboard for release')
         state = QueryDeviceState(display=d.display, opcode=d.display.get_extension_major(xi.extname),
                                  deviceid=keyboards[0].deviceid)
-        if (0, code) in state.held():
-            d.xtest_fake_input(X.KeyRelease, code)
-            d.sync()
+        return (0, code) in state.held()
+
+    def _release_named(self, keyboard, key, code, retry):
+        if not retry or self._xtest_down(code):
+            try:
+                if retry:
+                    self.display.xtest_fake_input(X.KeyRelease, code)
+                    self.display.sync()
+                else:
+                    keyboard.release(key)
+            finally:
+                # If only the acknowledgement was lost, focus at retry says
+                # nothing about which window received this release.
+                self.released_away[key] = not self.focused()
+        if self.released_away.get(key):
+            self._notify_original(code)
+        self.released_away.pop(key, None)
 
     def _notify_original(self, code):
         try:
@@ -84,12 +99,5 @@ class KeyboardTarget:
             else:
                 self._notify_original(code)
         else:
-            # Named keys use XTEST. Clear the server bit even after focus moves,
-            # then supply just the missing up edge to the original window.
-            if retry:
-                self._retry_xtest(code)
-            else:
-                keyboard.release(key)
-            if not self.focused():
-                self._notify_original(code)
+            self._release_named(keyboard, key, code, retry)
         del self.codes[key]
