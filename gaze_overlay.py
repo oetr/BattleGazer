@@ -36,7 +36,7 @@ from typing import Sequence
 from desktop_control import (CANVAS_Z, CAPTURE_TOOLS, JOB_TOOLS, LAYER_PRESETS, PERMISSION_TOOLS, SCREEN_TOOLS, TASK_TOOLS,
                              CONVERSATION_COMMANDS, DesktopJob, ToolProfile, capture_options, key_identity, monitor_layout,
                              overlay_element_with_defaults, validate_z_index)
-from mouse_buttons import MouseHolds, button_number, check_released
+from mouse_buttons import RELEASE_RETRY_MS, MouseHolds, button_number, check_released
 from python_sandbox import DEFAULT_SECONDS, MAX_PYTHON_KEYS, SandboxJob
 from screen_tools import ScreenJob
 from desktop_access import DesktopAccess
@@ -506,8 +506,7 @@ class DesktopControlBridge(QObject):
         released = self.buttons.stop()
         if self.active_job is not None:
             self.finish_job(self.active_job, {"ok": False, "cancelled": True})
-        self.stop_inputs()
-        return released
+        return self.stop_inputs() and released
 
     def load_permissions(self, settings):
         # Restore the native pause before preparing any saved device or task access.
@@ -566,7 +565,7 @@ class DesktopControlBridge(QObject):
             self.finish_job(self.active_job, cancelled)
             self.stop_inputs()
 
-    def stop_inputs(self) -> None:
+    def stop_inputs(self) -> bool:
         self.access.keys.clear()
         self.access.holders.clear()
         self.access.scroll = None
@@ -574,8 +573,8 @@ class DesktopControlBridge(QObject):
         self.finish_typing({"ok": False, "cancelled": True})
         self.finish_motion({"ok": False, "cancelled": True})
         self.controller.desktop.timed_scroller.stop()
-        self.controller.desktop.key_hold.stop()
         self.controller.desktop.mouse_hold.stop()
+        return self.controller.desktop.key_hold.stop()
 
     def input_job(self, command: str) -> bool:
         return command == "react_to_screen" or command == "run_python" and self.python_mode == "control"
@@ -607,7 +606,8 @@ class DesktopControlBridge(QObject):
             if any(g.request.owner != AGENT and self.access.busy(device)
                    for device, g in self.access.holders.items()):
                 raise RuntimeError('A task owns active inputs')
-            self.controller.desktop.key_hold.stop()
+            if not self.controller.desktop.key_hold.stop():
+                raise RuntimeError("Keyboard release pending")
             self.access.keys.clear()
 
         posted = envelope.get("posted", time.monotonic_ns())
@@ -665,12 +665,12 @@ class DesktopControlBridge(QObject):
         self.active_job = self.job_envelope = None
         if isinstance(job, SandboxJob):
             if self.python_mode == "control":
-                if result.get("ok"):
-                    self.controller.desktop.key_hold.stop()
+                if result.get("ok") and self.controller.desktop.key_hold.stop():
                     self.access.keys.clear()
                 else:
                     self.buttons.stop(envelope["request"].get("mouse_turn"))
-                    self.stop_inputs()
+                    if not self.stop_inputs():
+                        result.update(ok=False, error="Keyboard release pending")
             self.controller.desktop.clear_overlays(temporary=True)
         else:
             # An atomic capture or tap can finish after the worker's deadline.
@@ -724,6 +724,7 @@ class DesktopControlBridge(QObject):
             elif not enabled and not self.stop_tools():
                 # Shutdown may not run the Qt retry timer again.
                 self.buttons.stop()
+                self.controller.desktop.key_hold.stop()
 
     def finish(self, envelope: dict[str, object], response: dict[str, object]) -> None:
         try:
@@ -898,7 +899,8 @@ class DesktopControlBridge(QObject):
                 response = {"ok": False, "cancelled": True}
             elif command == "stop_all_tools":
                 if not self.stop_tools():
-                    raise RuntimeError("Mouse release pending")
+                    device = "Mouse" if self.buttons.retrying else "Keyboard"
+                    raise RuntimeError(f"{device} release pending")
                 response = {"ok": True}
             elif command == "resume_tools":
                 with self.lock:
@@ -1070,32 +1072,42 @@ class KeyHolds:
     def release(self, keys: Sequence[object] = ()) -> None:
         """Release named and expired keys in reverse press order, then arm the next check."""
         now = time.monotonic()
-        with ExitStack() as cleanup:
-            for key, end in list(self.deadlines.items()):
-                if end <= now or key in keys:
-                    del self.deadlines[key]
-                    cleanup.callback(self.keyboard.release, key)
-            if self.deadlines:
-                remaining = min(self.deadlines.values()) - now
-                delay = max(1, min(50, round(remaining * 1000)))
-                # Frequent release requests must not postpone the pending focus check.
-                if not self.timer.isActive() or self.timer.remainingTime() > delay:
-                    self.timer.start(delay)
+        failure = None
+        for key in reversed(list(self.deadlines)):
+            if self.deadlines[key] > now and key not in keys:
+                continue
+            try:
+                self.keyboard.release(key)
+            except Exception as exc:
+                # Keep ownership, but still try every other key in the chord.
+                self.deadlines[key] = 0
+                failure = exc
             else:
-                self.timer.stop()
-                if self.reaction_expired is not None:
-                    return
-                if self.display is not None:
-                    cleanup.callback(self.display.close)
+                del self.deadlines[key]
+        if self.deadlines:
+            delay = min((max(1, min(50, round((end - now) * 1000)))
+                         for end in self.deadlines.values() if end), default=RELEASE_RETRY_MS)
+            # Frequent release requests must not postpone the pending focus check.
+            if not self.timer.isActive() or self.timer.remainingTime() > delay:
+                self.timer.start(delay)
+        else:
+            self.timer.stop()
+            if self.reaction_expired is None:
+                display = self.display
                 self.keyboard = self.display = self.window = None
+                if display is not None:
+                    display.close()
+        if failure is not None:
+            raise failure
 
-    def stop(self) -> None:
+    def stop(self) -> bool:
         self.reaction_expired = None
         try:
             self.release(list(self.deadlines))
         except Exception as exc:
             # A lost input device must not interrupt cleanup of other tools.
             print(f"Could not release keyboard: {exc}", file=sys.stderr)
+        return not self.deadlines
 
     def tick(self) -> None:
         try:
@@ -2321,7 +2333,8 @@ class OverlayApplication:
     def type_text(self, text: object) -> dict[str, object]:
         if not isinstance(text, str):
             raise ValueError("text must be a string")
-        self.key_hold.stop()
+        if not self.key_hold.stop():
+            raise RuntimeError("Keyboard release pending")
         self.assert_focused_window_allowed()
         from pynput.keyboard import Controller
         Controller().type(text)

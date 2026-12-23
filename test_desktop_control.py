@@ -116,6 +116,35 @@ class KeyboardHoldTests(unittest.TestCase):
             self.desktop.press_keys(["up", "left"], 1, "hold")
         self.assertEqual(self.keyboard.release.call_args_list, [call(self.key.left), call(self.key.up)])
 
+    def test_stop_reports_pending_release_and_retries_only_the_failed_key(self):
+        def stop():
+            envelope = dict(request=dict(command="stop_all_tools"), done=Event(), expired=Event(),
+                            cancelled=self.bridge.cancelled, generation=self.bridge.generation)
+            self.bridge.execute(envelope)
+            return envelope["response"]
+
+        self.desktop.press_keys(["up", "left"], 1, "hold")
+        self.keyboard.release.side_effect = [RuntimeError("not submitted"), None, None]
+        with patch("sys.stderr"):
+            response = stop()
+        self.assertFalse(response["ok"])
+        self.assertIn("Keyboard release pending", response["error"])
+        self.assertEqual(self.keyboard.release.call_args_list, [call(self.key.left), call(self.key.up)])
+        self.assertTrue(self.desktop.key_hold.timer.isActive())
+        self.display.close.assert_not_called()
+        self.assertTrue(stop()["ok"])
+        self.assertEqual(self.keyboard.release.call_args_list[-1:], [call(self.key.left)])
+        self.assertEqual(self.keyboard.release.call_count, 3)
+        self.display.close.assert_called_once()
+
+    def test_disable_retries_keyboard_release_before_event_loop_exit(self):
+        self.desktop.press_keys(["up"], 1, "hold")
+        self.keyboard.release.side_effect = [RuntimeError("not submitted"), None]
+        with patch("sys.stderr"):
+            self.bridge.set_enabled(False)
+        self.assertEqual(self.keyboard.release.call_args_list, [call(self.key.up), call(self.key.up)])
+        self.assertFalse(self.desktop.key_hold.deadlines)
+
 
 class RelativeMotionTests(unittest.TestCase):
     def setUp(self):
@@ -407,7 +436,7 @@ class DesktopControlTests(unittest.TestCase):
             type_text=lambda text: (typed.append(text), {"characters": len(text)})[1],
             desktop_state=lambda: {"available": True},
             timed_scroller=types.SimpleNamespace(stop=lambda: stopped.append("scroll")),
-            key_hold=types.SimpleNamespace(stop=lambda: stopped.append("keys")),
+            key_hold=types.SimpleNamespace(stop=lambda: (stopped.append("keys"), True)[1]),
             mouse_hold=types.SimpleNamespace(stop=lambda: stopped.append("mouse")),
         )
         bridge = DesktopControlBridge(DesktopController(desktop))
