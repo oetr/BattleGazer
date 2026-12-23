@@ -146,6 +146,21 @@ class KeyboardHoldTests(unittest.TestCase):
         self.assertEqual(self.keyboard.release.call_args_list, [call(self.key.up), call(self.key.up)])
         self.assertFalse(self.desktop.key_hold.deadlines)
 
+    def test_disable_still_releases_keys_when_timed_mouse_release_raises(self):
+        mouse = Mock()
+        mouse.release.side_effect = RuntimeError("mouse release failed")
+        self.desktop.mouse_hold = TimedPress()
+        self.desktop.mouse_hold.start(mouse, ["left"], 1)
+        self.desktop.press_keys(["up"], 1, "hold")
+        self.keyboard.release.side_effect = [RuntimeError("not submitted"), None]
+        with patch("sys.stderr"), self.assertRaisesRegex(RuntimeError, "mouse release failed"):
+            self.bridge.set_enabled(False)
+        mouse.release.assert_called_once_with("left")
+        self.assertEqual(self.keyboard.release.call_args_list, [call(self.key.up), call(self.key.up)])
+        self.assertFalse(self.desktop.key_hold.deadlines)
+        self.assertFalse(self.desktop.key_hold.timer.isActive())
+        self.display.close.assert_called_once()
+
 
 class RelativeMotionTests(unittest.TestCase):
     def setUp(self):

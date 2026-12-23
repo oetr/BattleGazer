@@ -571,11 +571,14 @@ class DesktopControlBridge(QObject):
         self.access.holders.clear()
         self.access.scroll = None
         self.access.sandbox_timers.clear()
-        self.finish_typing({"ok": False, "cancelled": True})
-        self.finish_motion({"ok": False, "cancelled": True})
-        self.controller.desktop.timed_scroller.stop()
-        self.controller.desktop.mouse_hold.stop()
-        return self.controller.desktop.key_hold.stop()
+        try:
+            self.finish_typing({"ok": False, "cancelled": True})
+            self.finish_motion({"ok": False, "cancelled": True})
+            self.controller.desktop.timed_scroller.stop()
+            self.controller.desktop.mouse_hold.stop()
+        finally:
+            keys_released = self.controller.desktop.key_hold.stop()
+        return keys_released
 
     def input_job(self, command: str) -> bool:
         return command == "react_to_screen" or command == "run_python" and self.python_mode == "control"
@@ -722,10 +725,15 @@ class DesktopControlBridge(QObject):
             self.generation = uuid.uuid4().hex
             if enabled and not self.permissions.paused:
                 self.cancelled = Event()
-            elif not enabled and not self.stop_tools():
-                # Shutdown may not run the Qt retry timer again.
-                self.buttons.stop()
-                self.controller.desktop.key_hold.stop()
+            elif not enabled:
+                released = False
+                try:
+                    released = self.stop_tools()
+                finally:
+                    # Shutdown may not run the Qt retry timer again, even if another cleanup raised.
+                    if not released:
+                        self.controller.desktop.key_hold.stop()
+                        self.buttons.stop()
 
     def finish(self, envelope: dict[str, object], response: dict[str, object]) -> None:
         try:
