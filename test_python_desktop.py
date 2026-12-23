@@ -982,7 +982,8 @@ while True: pass
         keyboard = Mock()
         self.enterContext(patch.dict("sys.modules", {"pynput.keyboard": Mock(Key=key, Controller=lambda: keyboard)}))
         self.enterContext(patch("gaze_overlay.active_x11_window_id", return_value=0x200))
-        self.enterContext(patch("Xlib.display.Display"))
+        display = self.enterContext(patch("Xlib.display.Display")).return_value
+        display.get_input_focus.return_value.focus = display.create_resource_object.return_value
 
         desktop.press_keys(["a"], 1, "hold")
         result = self.result(self.script("""

@@ -102,6 +102,62 @@ class CaptureTests(unittest.TestCase):
         self.assertIn('keyboard', seen)
         self.assertGreaterEqual(seen.count('mouse'), 2)
 
+    def test_keyboard_takeover_releases_original_focus_without_refocusing_or_repressing(self):
+        from unittest.mock import patch, Mock
+        from PySide6.QtWidgets import QApplication
+        from Xlib import X, XK, Xatom
+        from gaze_overlay import DesktopController, DesktopControlBridge, KeyHolds, OverlayApplication
+        from test_desktop_access import authorize
+
+        qt = QApplication.instance() or QApplication([])
+        self.enterContext(patch.dict(os.environ, DISPLAY=self.name, XDG_SESSION_TYPE='x11'))
+        d, w = self.display, self.app
+        root = d.screen().root
+        active = d.intern_atom('_NET_ACTIVE_WINDOW')
+        child = w.create_window(1, 1, 30, 30, 0, X.CopyFromParent)
+        child.map()
+        for target in child, self.cover:
+            target.change_attributes(event_mask=X.KeyPressMask | X.KeyReleaseMask)
+        desktop = object.__new__(OverlayApplication)
+        desktop.key_hold = KeyHolds(desktop.assert_focused_window_allowed)
+        desktop.timed_scroller = desktop.mouse_hold = Mock()
+        bridge = DesktopControlBridge(DesktopController(desktop))
+        self.addCleanup(bridge.stop_tools)
+        authorize(bridge)
+        up = d.keysym_to_keycode(XK.XK_Up)
+        a = d.keysym_to_keycode(XK.XK_a)
+        for trigger in ('takeover', 'timer', 'stop', 'replaced', 'same'):
+            with self.subTest(trigger=trigger):
+                w.change_property(d.intern_atom('_NET_WM_PID'), Xatom.CARDINAL, 32, [self.pid])
+                root.change_property(active, Xatom.WINDOW, 32, [w.id])
+                child.set_input_focus(X.RevertToParent, X.CurrentTime)
+                d.sync()
+                desktop.press_keys(['up', 'a'], 1, 'hold')
+                if trigger != 'same':
+                    self.cover.set_input_focus(X.RevertToParent, X.CurrentTime)
+                    root.change_property(active, Xatom.WINDOW, 32, [self.cover.id])
+                if trigger == 'replaced':
+                    w.change_property(d.intern_atom('_NET_WM_PID'), Xatom.CARDINAL, 32, [self.pid + 1])
+                d.sync()
+                if trigger == 'takeover':
+                    bridge.access.holders['keyboard'] = bridge.permissions.require('agent', 'keyboard_write')
+                    bridge.access.keys['up'] = 1
+                    bridge.access.monitor.record('keyboard', 'z', True)
+                    self.assertFalse(desktop.key_hold.deadlines)
+                elif trigger == 'timer':
+                    desktop.key_hold.tick()
+                    self.assertFalse(desktop.key_hold.deadlines)
+                self.assertTrue(bridge.stop_tools())
+                self.assertEqual(d.get_input_focus().focus, child if trigger == 'same' else self.cover)
+                self.assertFalse(d.query_keymap()[up // 8] & (1 << (up % 8)))
+                edges = [e for e in (d.next_event() for _ in range(d.pending_events()))
+                         if e.type in (X.KeyPress, X.KeyRelease)]
+                expected = [(X.KeyPress, up), (X.KeyPress, a)]
+                if trigger != 'replaced':
+                    expected += [(X.KeyRelease, a), (X.KeyRelease, up)]
+                self.assertEqual([(e.type, e.detail) for e in edges if e.window == child], expected)
+                self.assertFalse(any(e.type == X.KeyPress and e.window == self.cover for e in edges))
+
     def test_scoped_reads_drop_outside_edges_and_holds_without_stealing_client_input(self):
         from unittest.mock import patch
         from PySide6.QtWidgets import QApplication

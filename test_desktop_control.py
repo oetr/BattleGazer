@@ -34,6 +34,7 @@ class KeyboardHoldTests(unittest.TestCase):
         self.clock = self.enterContext(patch("gaze_overlay.time.monotonic", return_value=100.0))
         self.focus = self.enterContext(patch("gaze_overlay.active_x11_window_id", return_value=0x200))
         self.display = self.enterContext(patch("Xlib.display.Display")).return_value
+        self.display.get_input_focus.return_value.focus = self.display.create_resource_object.return_value
         self.desktop = object.__new__(OverlayApplication)
         self.desktop.key_hold = KeyHolds(self.desktop.assert_focused_window_allowed)
         self.desktop.timed_scroller = self.desktop.mouse_hold = Mock()
@@ -880,6 +881,7 @@ class DesktopControlTests(unittest.TestCase):
             self.enterContext(patch("gaze_overlay.active_x11_window_id", return_value=0x200))
             display = self.enterContext(patch("Xlib.display.Display")).return_value
             display.screen().root.query_pointer.return_value.mask = 0
+            display.get_input_focus.return_value.focus = display.create_resource_object.return_value
             desktop.key_hold = KeyHolds(desktop.assert_focused_window_allowed)
             desktop.mouse_hold = TimedPress()
             click_result = desktop.click("left")

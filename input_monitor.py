@@ -45,6 +45,16 @@ def synthetic(device):
     return device.name.startswith('Virtual core XTEST ') or device.name == 'BattleGazer Smooth Scroll'
 
 
+def within_window(display, window, focus):
+    for _ in range(16):
+        if not focus or focus == X.PointerRoot or focus == display.screen().root:
+            return False
+        if focus == window:
+            return True
+        focus = focus.query_tree().parent
+    return False
+
+
 class QueryDeviceState(rq.ReplyRequest):
     # XI2 lists supported keys, not held keys. XI1 exposes the per-slave down bitmaps.
     _request = rq.Struct(rq.Card8('opcode'), rq.Opcode(30), rq.RequestLength(), rq.Card8('deviceid'), rq.Pad(3))
@@ -450,14 +460,7 @@ class InputMonitor(QObject):
         w = d.create_resource_object('window', t.window)
         if active_x11_window_id(d) != t.window or t.pid == os.getpid() or _pid(d, w) != t.pid:
             return False
-        focus = d.get_input_focus().focus
-        for _ in range(16):
-            if focus == w:
-                break
-            if not focus or focus == X.PointerRoot or focus == d.screen().root:
-                return False
-            focus = focus.query_tree().parent
-        else:
+        if not within_window(d, w, d.get_input_focus().focus):
             return False
         if pointer:
             point, size = w.query_pointer(), w.get_geometry()

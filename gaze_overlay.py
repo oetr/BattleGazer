@@ -37,6 +37,7 @@ from desktop_control import (CANVAS_Z, CAPTURE_TOOLS, JOB_TOOLS, LAYER_PRESETS, 
                              CONVERSATION_COMMANDS, DesktopJob, ToolProfile, capture_options, key_identity, monitor_layout,
                              overlay_element_with_defaults, validate_z_index)
 from mouse_buttons import RELEASE_RETRY_MS, MouseHolds, button_number, check_released
+from keyboard_target import KeyboardTarget
 from python_sandbox import DEFAULT_SECONDS, MAX_PYTHON_KEYS, SandboxJob
 from screen_tools import ScreenJob
 from desktop_access import DesktopAccess
@@ -1044,6 +1045,7 @@ class KeyHolds:
     def __init__(self, check_window: Callable[[int | None], None]) -> None:
         self.check_window = check_window
         self.deadlines: dict[object, float] = {}
+        self.target: KeyboardTarget | None = None
         self.keyboard = self.display = self.window = None
         self.reaction_expired: Callable[[], bool] | None = None
         self.timer = QTimer()
@@ -1067,6 +1069,8 @@ class KeyHolds:
         self.check_window(active)
         if self.window is not None and active != self.window:
             raise ValueError("Active window changed during keyboard input")
+        if self.target is not None and not self.target.focused():
+            raise ValueError("Keyboard focus changed during keyboard input")
         self.window = active
 
     def release(self, keys: Sequence[object] = ()) -> None:
@@ -1077,7 +1081,10 @@ class KeyHolds:
             if self.deadlines[key] > now and key not in keys:
                 continue
             try:
-                self.keyboard.release(key)
+                if self.target is None:
+                    self.keyboard.release(key)
+                else:
+                    self.target.release(self.keyboard, key)
             except Exception as exc:
                 # Keep ownership, but still try every other key in the chord.
                 self.deadlines[key] = 0
@@ -1092,6 +1099,7 @@ class KeyHolds:
                 self.timer.start(delay)
         else:
             self.timer.stop()
+            self.target = None
             if self.reaction_expired is None:
                 display = self.display
                 self.keyboard = self.display = self.window = None
@@ -1130,10 +1138,14 @@ class KeyHolds:
             if self.keyboard is None:
                 self.keyboard = Controller()
             self.check_focus()
+            if duration and self.target is None:
+                self.target = KeyboardTarget(self.display, self.window)
             if self.reaction_expired is not None and self.reaction_expired():
                 raise InterruptedError("Screen reaction stopped")
             for key in keys:
                 if key not in self.deadlines:
+                    if self.target is not None:
+                        self.target.remember(key)
                     self.deadlines[key] = 0  # A backend can fail after injecting the press.
                     self.keyboard.press(key)
             end = time.monotonic() + duration
