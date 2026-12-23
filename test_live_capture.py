@@ -180,16 +180,19 @@ class CaptureTests(unittest.TestCase):
         up = d.keysym_to_keycode(XK.XK_Up)
         holds = KeyHolds(lambda _: None)
         self.addCleanup(holds.stop)
-        for applied, first, retry in product((False, True), windows, windows):
-            with self.subTest(applied=applied, first=first, retry=retry):
+        failures = 'not sent', 'lost acknowledgement', 'error after refocus'
+        for failure, first, retry in product(failures, windows, windows):
+            with self.subTest(failure=failure, first=first, retry=retry):
                 focus(self.app)
                 holds.press([resolve_key('up')], 1, sandbox=True)
                 focus(first)
                 release = holds.keyboard.release
 
                 def fail(key):
-                    if applied:
+                    if failure != 'not sent':
                         release(key)
+                    if failure == 'error after refocus':
+                        focus(retry)
                     raise RuntimeError('connection failed')
 
                 with patch.object(holds.keyboard, 'release', side_effect=fail), patch('sys.stderr'):
@@ -197,7 +200,7 @@ class CaptureTests(unittest.TestCase):
                     focus(retry)
                     with patch.object(holds.display, 'xtest_fake_input', wraps=holds.display.xtest_fake_input) as send:
                         self.assertTrue(holds.stop())
-                        self.assertEqual(send.call_count, 0 if applied else 1)
+                        self.assertEqual(send.call_count, 1 if failure == 'not sent' else 0)
                 self.assertEqual(d.get_input_focus().focus, retry)
                 self.assertFalse(d.query_keymap()[up // 8] & (1 << (up % 8)))
                 edges = [e for e in (d.next_event() for _ in range(d.pending_events()))

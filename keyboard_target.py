@@ -61,16 +61,16 @@ class KeyboardTarget:
 
     def _release_named(self, keyboard, key, code, retry):
         if not retry or self._xtest_down(code):
+            # Focus can return before acknowledgement. Sample it at dispatch,
+            # but never let a failed focus query prevent the actual key-up.
             try:
+                self.released_away[key] = not self.focused()
+            finally:
                 if retry:
                     self.display.xtest_fake_input(X.KeyRelease, code)
                     self.display.sync()
                 else:
                     keyboard.release(key)
-            finally:
-                # If only the acknowledgement was lost, focus at retry says
-                # nothing about which window received this release.
-                self.released_away[key] = not self.focused()
         if self.released_away.get(key):
             self._notify_original(code)
         self.released_away.pop(key, None)
