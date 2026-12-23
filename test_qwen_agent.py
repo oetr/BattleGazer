@@ -1509,6 +1509,19 @@ class QwenAgentTests(unittest.TestCase):
         delivered = json.loads(prompts[-1][-1]['content'])['results']
         self.assertEqual({item['name']: item['result'] for item in delivered}, results)
 
+    def test_python_failures_show_only_the_exception_unless_input_was_observed(self):
+        status = 'Isolated Python exited with status 1'
+        output = ('private output\nTraceback (most recent call last):\n'
+                  '  File "<script>", line 2, in <module>\n    private_source()\n'
+                  'RuntimeError: user\tpriority\n')
+        failed = dict(ok=False, error=status, output=output)
+        self.assertEqual(qwen_agent.tool_details('run_python', {}, failed),
+                         f'RuntimeError: user priority — {status}')
+        self.assertEqual(qwen_agent.tool_details('run_python', {}, dict(failed, input_observed=True)),
+                         'details withheld after input observation')
+        for text in ('RuntimeError: just printed\n', output + 'ValueError: unrelated output\n'):
+            self.assertEqual(qwen_agent.tool_details('run_python', {}, dict(failed, output=text)), status)
+
     def test_native_motion_routes_counts_and_reports_device_errors_without_a_pointer_target(self) -> None:
         sent = []
         def send(request):

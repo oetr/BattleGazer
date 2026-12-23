@@ -1646,12 +1646,30 @@ def maybe_compact_codex(messages: list[dict[str, object]], compact_when: int,
     )
 
 
+def _python_exception_line(output: object) -> str:
+    # The sandbox mixes stdout and stderr. Only show a traceback's final exception, never a print or frame.
+    if not isinstance(output, str):
+        return ""
+    _, _, trace = output.rpartition("Traceback (most recent call last):\n")
+    if not trace.startswith('  File "'):
+        return ""
+    *frames, last = trace.rstrip("\n").split("\n")
+    kind = last.partition(":")[0]
+    if (all(line.startswith(" ") for line in frames) and kind.endswith(("Error", "Exception"))
+            and all(part.isidentifier() for part in kind.split("."))):
+        return last
+    return ""
+
+
 def tool_failure_reason(result: dict[str, object]) -> str:
     def message(response):
         if response.get("input_observed"):
             return "details withheld after input observation"
         error = response.get("error") or response.get("reason")
         if isinstance(error, str) and error:
+            if error.startswith("Isolated Python exited with status "):
+                if cause := _python_exception_line(response.get("output")):
+                    return f"{cause} — {error}"
             return error
         return "cancelled" if response.get("cancelled") else ""
 
