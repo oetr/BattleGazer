@@ -1084,7 +1084,7 @@ class KeyHolds:
                 if self.target is None:
                     self.keyboard.release(key)
                 else:
-                    self.target.release(self.keyboard, key)
+                    self.target.release(self.keyboard, key, retry=self.deadlines[key] == 0)
             except Exception as exc:
                 # Keep ownership, but still try every other key in the chord.
                 self.deadlines[key] = 0

@@ -3,9 +3,10 @@
 import os
 
 from Xlib import X, error
+from Xlib.ext import xinput as xi
 from Xlib.protocol import event
 
-from input_monitor import within_window
+from input_monitor import QueryDeviceState, synthetic, within_window
 from live_capture import _pid
 
 
@@ -45,27 +46,50 @@ class KeyboardTarget:
                 return False
         return True
 
-    def release(self, keyboard, key):
-        code = self.codes.get(key)
-        # pynput uses XTEST for named keys. Always clear the server's down bit,
-        # even if focus has already moved. Characters are window events only.
-        if not code or not isinstance(key, str):
-            keyboard.release(key)
-        elif self.focused():
-            keyboard.release(key)
-            self.codes.pop(key)
-            return
-        if not code:
-            return
+    def _retry_xtest(self, code):
+        # A lost acknowledgement doesn't mean the key is still down. The
+        # master keymap includes the user's physical keyboard, so don't use it.
+        d = self.display
+        devices = d.xinput_query_device(xi.AllDevices).devices
+        keyboards = [v for v in devices if v.use == xi.SlaveKeyboard and v.enabled and synthetic(v)]
+        if len(keyboards) != 1:
+            raise RuntimeError('Cannot identify the XTEST keyboard for release')
+        state = QueryDeviceState(display=d.display, opcode=d.display.get_extension_major(xi.extname),
+                                 deviceid=keyboards[0].deviceid)
+        if (0, code) in state.held():
+            d.xtest_fake_input(X.KeyRelease, code)
+            d.sync()
+
+    def _notify_original(self, code):
         try:
-            if not self.focused() and self._live():
-                # XTEST follows focus, not the original press. Send only the
-                # missing up edge, without moving focus or replaying a press.
-                up = event.KeyRelease(time=X.CurrentTime, root=self.display.screen().root,
-                                      window=self.focus, child=X.NONE, same_screen=True,
-                                      root_x=0, root_y=0, event_x=0, event_y=0, state=0, detail=code)
-                self.focus.send_event(up, event_mask=X.KeyReleaseMask, onerror=error.CatchError(error.BadWindow))
-                self.display.sync()
+            if not self._live():
+                return
+            up = event.KeyRelease(time=X.CurrentTime, root=self.display.screen().root,
+                                  window=self.focus, child=X.NONE, same_screen=True,
+                                  root_x=0, root_y=0, event_x=0, event_y=0, state=0, detail=code)
+            self.focus.send_event(up, event_mask=X.KeyReleaseMask, onerror=error.CatchError(error.BadWindow))
+            self.display.sync()
         except error.BadWindow:
             self.destroyed = True
-        self.codes.pop(key)
+
+    def release(self, keyboard, key, *, retry):
+        code = self.codes.get(key)
+        if not code:
+            keyboard.release(key)
+            return
+        if isinstance(key, str):
+            # pynput sends characters as window events; don't send them to a new focus.
+            if self.focused():
+                keyboard.release(key)
+            else:
+                self._notify_original(code)
+        else:
+            # Named keys use XTEST. Clear the server bit even after focus moves,
+            # then supply just the missing up edge to the original window.
+            if retry:
+                self._retry_xtest(code)
+            else:
+                keyboard.release(key)
+            if not self.focused():
+                self._notify_original(code)
+        del self.codes[key]

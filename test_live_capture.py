@@ -158,6 +158,38 @@ class CaptureTests(unittest.TestCase):
                 self.assertEqual([(e.type, e.detail) for e in edges if e.window == child], expected)
                 self.assertFalse(any(e.type == X.KeyPress and e.window == self.cover for e in edges))
 
+    def test_failed_release_retries_only_if_xtest_still_holds_the_key(self):
+        from unittest.mock import patch
+        from PySide6.QtWidgets import QApplication
+        from Xlib import X, XK, Xatom
+        from gaze_overlay import KeyHolds, resolve_key
+
+        qt = QApplication.instance() or QApplication([])
+        self.enterContext(patch.dict(os.environ, DISPLAY=self.name, XDG_SESSION_TYPE='x11'))
+        d = self.display
+        d.screen().root.change_property(d.intern_atom('_NET_ACTIVE_WINDOW'), Xatom.WINDOW, 32, [self.app.id])
+        self.app.set_input_focus(X.RevertToParent, X.CurrentTime)
+        d.sync()
+        up = d.keysym_to_keycode(XK.XK_Up)
+        holds = KeyHolds(lambda _: None)
+        self.addCleanup(holds.stop)
+        for applied in (False, True):
+            with self.subTest(applied=applied):
+                holds.press([resolve_key('up')], 1, sandbox=True)
+                release = holds.keyboard.release
+
+                def fail(key):
+                    if applied:
+                        release(key)
+                    raise RuntimeError('connection failed')
+
+                with patch.object(holds.keyboard, 'release', side_effect=fail), patch('sys.stderr'):
+                    self.assertFalse(holds.stop())
+                    with patch.object(holds.display, 'xtest_fake_input', wraps=holds.display.xtest_fake_input) as send:
+                        self.assertTrue(holds.stop())
+                        self.assertEqual(send.call_count, 0 if applied else 1)
+                self.assertFalse(d.query_keymap()[up // 8] & (1 << (up % 8)))
+
     def test_scoped_reads_drop_outside_edges_and_holds_without_stealing_client_input(self):
         from unittest.mock import patch
         from PySide6.QtWidgets import QApplication
