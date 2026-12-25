@@ -237,7 +237,8 @@ class VoiceInput:
         return dict(status=state, audio_ms_ago=None if audio is None else round((now - audio) * 1000),
                     transcript_ms_ago=None if text is None else round((now - text) * 1000))
 
-    def set_muted(self, muted: bool, request_generation: int | None = None) -> None:
+    def set_muted(self, muted: bool, request_generation: int | None = None, *, discard: bool = False) -> None:
+        """A workspace mute discards the stream instead of continuing an interrupted utterance."""
         if not isinstance(muted, bool):
             raise ValueError("muted must be a boolean")
         with self._lock:
@@ -246,7 +247,8 @@ class VoiceInput:
                         or request_generation < self._request_generation):
                     return
                 self._request_generation = request_generation
-            unchanged = muted == self._muted.is_set()
+            cut = muted and discard
+            unchanged = muted == self._muted.is_set() and not cut
             if unchanged:
                 connection_active = False
             else:
@@ -256,7 +258,16 @@ class VoiceInput:
                 self._generation += 1
                 self._audio_generation = -1
                 self._pending_timings.clear()
-                if muted:
+                if cut:
+                    self._muted.set()
+                    self._session_ready.clear()
+                    self._available = False
+                    self._paused_source_generation = None
+                    self._pause_drain_deadline = 0.0
+                    self._events.clear()
+                    if connection_active:
+                        self._restart_for_main.set()
+                elif muted:
                     if self._transcription_drafts:
                         self._paused_had_draft = True
                         item_id, (draft_id, text) = next(reversed(self._transcription_drafts.items()))
@@ -313,6 +324,8 @@ class VoiceInput:
                     self._paused_continuation_item_id = None
                     self._pause_drain_deadline = 0.0
                     self._muted.clear()
+        if cut:
+            self._clear_transcription_drafts()
         if not unchanged:
             self._discard_audio()
             with self._diagnostic_lock:
@@ -695,13 +708,14 @@ class VoiceInput:
                         session["endpointing_ms"] = VOICE_ENDPOINTING_MS
                     connection.send(json.dumps({"type": "session.update", "session": session}))
                 elif event_type == "session.updated" and not capture_started:
-                    if self._muted.is_set() or session_generation != self._generation:
-                        break
                     if self._microphone_failed.is_set():
                         failure_status = "Voice error"
                         raise RuntimeError("Qt microphone capture is unavailable")
                     with self._lock:
+                        if self._muted.is_set() or session_generation != self._generation:
+                            break
                         self._session_started_ns = time.monotonic_ns()
+                        self._available = True
                         self._session_ready.set()
                     sender = threading.Thread(
                         target=self._send_audio, args=(connection, websocket),
@@ -709,9 +723,7 @@ class VoiceInput:
                     )
                     sender.start()
                     capture_started = True
-                    with self._lock:
-                        self._available = True
-                    self._notify_state("Muted" if self.muted else "Listening", available=True)
+                    self._notify_state("Muted" if self.muted else "Listening", available=self._available)
                 elif event_type == "conversation.item.input_audio_transcription.delta":
                     delta = event.get("delta", "")
                     item_id = event.get("item_id")

@@ -337,6 +337,31 @@ class VoiceInputTests(unittest.TestCase):
         self.assertEqual(FakeWebSocket.instances, [])
         self.assertEqual(capture_calls, [])
 
+    def test_discarding_mute_resumes_live_without_replaying_pcm_finals_or_fragments(self):
+        voice = VoiceInput()
+        voice._finalize('Unread')
+        revision = voice.revision
+        original = voice._generation
+
+        def mute_on_draft(event):
+            if event['status'] == 'draft':
+                voice.enqueue_audio(b'x' * 4000)
+                voice.set_muted(True, discard=True)
+                voice.set_muted(False)
+
+        self.run_websocket_events([
+            dict(type='conversation.item.input_audio_transcription.delta', item_id='a', delta='Earlier'),
+        ], voice=voice, on_transcription=mute_on_draft)
+        self.assertNotEqual(voice._generation, original)
+        self.assertFalse(voice._finalize('Late', original, allow_paused=True))
+        self.assertFalse(voice.events_since(0) or voice._audio_pending)
+        self.assertTrue(voice._audio_queue.empty())
+        voice._stop.clear()
+        self.run_websocket_events([
+            dict(type='conversation.item.input_audio_transcription.completed', item_id='b', transcript='Fresh'),
+        ], voice=voice)
+        self.assertEqual([(e.revision, e.text) for e in voice.events_since(0)], [(revision + 1, 'Fresh')])
+
     def test_stale_muted_fragment_is_rejected_after_unmute_and_new_audio(self) -> None:
         voice = VoiceInput()
         updates = []
