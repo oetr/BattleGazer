@@ -39,8 +39,13 @@ class WorkspaceStore:
         checked_screens(self.desktop)
         return [[name, serial, *rect, scale] for _, name, serial, rect, scale in self.desktop.monitor_layout]
 
-    def save(self, name, brief, *, blank=False, replace=False):
+    @property
+    def current(self):
+        return self.desktop.control_bridge.workspace
+
+    def save(self, name, brief, *, blank=False):
         key = self.key(name)
+        replace = not blank and self.current and self.current['name'] == name
         if not replace and any(n.casefold() == name.casefold() for n in self.names()):
             raise ValueError('That workspace already exists. Choose a different name.')
         records = [] if blank else definitions(self.desktop.tasks.tasks)
@@ -50,6 +55,8 @@ class WorkspaceStore:
         self.settings.sync()
         if self.settings.status() != QSettings.Status.NoError:
             raise OSError('Could not write workspace settings')
+        if replace:
+            self.desktop.control_bridge.workspace = dict(name=name, brief=brief)
 
     @staticmethod
     def validate(data):
@@ -67,12 +74,16 @@ class WorkspaceStore:
                 raise ValueError('Invalid or duplicate workspace task')
             seen.add(item['id'])
 
-    def stage(self, name):
+    def read(self, name):
         raw = self.settings.value(self.key(name))
         if not isinstance(raw, str):
             raise ValueError('Workspace not found')
         data = json.loads(raw)
         self.validate(data)
+        return data
+
+    def stage(self, name):
+        data = self.read(name)
         if data['tasks'] and data['layout'] != self.layout():
             raise ValueError('This workspace needs its original monitor layout')
         return dict(name=name, brief=data['brief']), self.desktop.tasks.stage_workspace(data['tasks'])

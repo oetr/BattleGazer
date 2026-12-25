@@ -348,6 +348,10 @@ def create_conversation_window(history: ConversationHistory, settings: object,
         closed = Signal()
 
         def _load_history(self):
+            if hasattr(self, 'web_channel'):
+                previous = self.view.page()
+                previous.setWebChannel(None)
+                previous.deleteLater()
             page = ConversationPage(self.web_profile, self.view)
             self.view.setPage(page)
             page.setBackgroundColor(Qt.GlobalColor.transparent)
@@ -566,6 +570,14 @@ def create_conversation_window(history: ConversationHistory, settings: object,
                 self.task_panel.reset_workspace(tasks)
             self.permission_panel.refresh(force=True)
             self.message_input.setFocus()
+
+        def install_workspaces(self, store):
+            from workspace_panel import WorkspacePanel
+            self.workspace_panel = WorkspacePanel(store, self.panels)
+            self.workspace_panel.toggle.setIcon(header_icon(18,
+                '<path d="M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z '
+                'M9 13h6m-3-3v6" fill="none" stroke="#a7e8dc" stroke-width="1.7" stroke-linecap="round"/>'))
+            self.workspace_panel.render_toggle()
 
         def install_permissions(self, bridge):
             from permission_panel import PermissionPanel

@@ -1930,6 +1930,7 @@ class OverlayApplication:
             self.tasks.open_store(self.conversation_settings, layout)
             self.conversation_window.install_tasks(self.tasks)
         self.conversation_window.install_permissions(self.control_bridge)
+        self.conversation_window.install_workspaces(self.workspaces)
         self.task_timer = QTimer()
         self.task_timer.timeout.connect(self._task_frame)
         self.task_timer.start(34)
@@ -1967,9 +1968,11 @@ class OverlayApplication:
     def check_live_layout(self):
         self.tasks.check_live_layout()
 
-    def switch_workspace(self, name):
+    def switch_workspace(self, name, *, new_brief=None):
         if getattr(self, 'capturing_clean', False):
             raise RuntimeError('Screen capture in progress. Try switching again in a moment.')
+        if new_brief is not None:
+            self.workspaces.save(name, new_brief, blank=True)
         workspace, staged = self.workspaces.stage(name)
         bridge = self.control_bridge
         try:

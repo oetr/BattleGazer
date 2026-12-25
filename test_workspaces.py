@@ -9,7 +9,7 @@ from unittest.mock import Mock
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 os.environ.setdefault('QTWEBENGINE_DISABLE_SANDBOX', '1')
 from PySide6.QtCore import QSettings
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QLineEdit, QListWidget, QPlainTextEdit, QPushButton
 
 from conversation_window import ConversationHistory, create_conversation_window
 from desktop_control import CANVAS_Z, monitor_layout
@@ -132,8 +132,45 @@ class WorkspaceTests(unittest.TestCase):
         self.addCleanup(window.close)
         window.install_tasks(d.tasks)
         window.install_permissions(self.bridge)
+        window.install_workspaces(self.store)
         window.show()
         return window
+
+    def test_native_create_save_and_reopen(self):
+        window = self.window()
+        panel = window.workspace_panel
+        d = self.desktop
+        window.resize(480, 400)
+        panel.toggle.click()
+
+        def click(text):
+            button = next(b for b in panel.scroll.widget().findChildren(QPushButton) if b.text() == text)
+            self.assertTrue(button.isEnabled())
+            button.click()
+            d.application.processEvents()
+
+        click('New workspace')
+        panel.scroll.findChild(QLineEdit).setText('Practice')
+        panel.scroll.findChild(QPlainTextEdit).setPlainText('Make a timer')
+        click('Create and open')
+        self.assertFalse(window.panels.isVisible())
+        self.assertEqual(self.store.current, dict(name='Practice', brief='Make a timer'))
+        self.assertFalse(d.tasks.tasks or d.take_typed_messages())
+        d.submit_typed_message('Help me design it')
+        timer = d.tasks.start(dict(kind='stopwatch'))
+        panel.toggle.click()
+        click('Save workspace…')
+        panel.scroll.findChild(QPlainTextEdit).setPlainText('A stopwatch')
+        click('Save')
+        self.assertEqual(self.send('agent_state')['workspace']['brief'], 'A stopwatch')
+        d.tasks.update(timer.id, timer.revision, dict(action='remove'))
+        panel.scroll.findChild(QListWidget).setCurrentRow(0)
+        click('Open workspace…')
+        self.assertEqual(len(d.conversation_history), 1)
+        click('Open')
+        self.assertEqual(d.tasks.tasks[timer.id].status, 'suspended')
+        self.assertFalse(d.conversation_history or d.take_typed_messages())
+        self.assertEqual(window.width(), 480)
 
     def test_switch_discards_web_channel_queues_and_composer(self):
         window = self.window()
