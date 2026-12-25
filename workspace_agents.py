@@ -23,6 +23,8 @@ FEEDS = ('mic', 'system')
 BACKENDS = ('local', 'codex', 'deepseek')
 REQUEST_TIMEOUT = 60
 PAGE_CHARS = 2048
+MAX_LINKS = 8
+FORWARD_CHARS = 600  # Fits the bus's 4096-byte JSON limit even with escaped control characters.
 
 
 def text_page(text, offset):
@@ -66,6 +68,7 @@ class Worker:
         self.process = None
         self.approved_ns = None
         self.bus = None
+        self.dispatch = None
         self.last_stop = None
         self.error = ''
         self.brief = ''
@@ -128,6 +131,7 @@ class Worker:
                     self.bus.disconnect(route)
             self.bus.forget(self.owner)
             self.bus = None
+            self.dispatch = None
         self.approved_ns = None
         self.pending = self.pending_final = False
         self.probing = self.probed = False
@@ -163,6 +167,9 @@ class Worker:
         elif not enabled and self.public_snapshot is not None:
             self.context, self.brief = self.public_snapshot
             self.public_snapshot = None
+            if self.bus:
+                self.bus.discard_pending(self.owner)
+                self.dispatch = None
             self.drafts.clear()
             self.inflight.clear()
             self.pending = self.pending_final = False
@@ -241,8 +248,11 @@ class Worker:
         mail = self.bus.read(self.owner) if self.bus else []
         if not mail and not self.drafts and not self.pending_final:
             return
+        if self.bus:
+            self.dispatch = self.bus.dispatch(self.owner, mail)
         for item in mail:
-            text = 'Main agent: ' + item['data']['text']
+            source = 'Main agent' if item['sender'] == AGENT else 'Worker ' + item['data']['name']
+            text = source + ': ' + item['data']['text']
             self.context.append(dict(role='user', content=text))
             self.publish(text, 'user')
             self.received = now
@@ -298,6 +308,7 @@ class Worker:
         if not isinstance(text, str):
             raise ValueError('Invalid worker reply')
         self.started = None
+        dispatch, self.dispatch = self.dispatch, None
         self.inflight.clear()
         if self.probing:
             if not text.strip():
@@ -310,6 +321,14 @@ class Worker:
                 self.replies.append((uuid.uuid4().hex, text))
             if not self.private_request or self.public_snapshot is not None:
                 self.context.append(dict(role='assistant', content=text))
+                if dispatch and (self.owner, 'replies') in self.bus.routes:
+                    excerpt = text if len(text) <= FORWARD_CHARS else text[:FORWARD_CHARS - 1] + '…'
+                    message = dict(name=self.spec['name'], text=excerpt)
+                    try:
+                        self.bus.send(self.owner, dict(channel='replies', message=message), dispatch=dispatch)
+                    except ValueError:
+                        # A revoked route or full inbox must not cost the sender its own answer.
+                        pass
             self.publish(text)
 
 
@@ -434,6 +453,31 @@ class WorkspaceAgents:
             self.start(replacement, delegated=True)
         return replacement
 
+    def targets(self, owner):
+        return self.bus.routes.get((owner, 'replies'), {})
+
+    def link(self, sender, recipient, enabled=True):
+        source, target = self.lookup(sender), self.lookup(recipient)
+        if type(enabled) is not bool or not source.delegated or not target.delegated:
+            raise ValueError('Choose running delegated workers and a boolean enabled setting')
+        outgoing = self.targets(source.owner)
+        route = outgoing.get(target.owner)
+        if enabled and not route:
+            if len(outgoing) >= MAX_LINKS:
+                raise ValueError('At most eight recipients per worker')
+            pending, seen = [target.owner], set()
+            while pending:
+                node = pending.pop()
+                if node == source.owner:
+                    raise ValueError('Worker links cannot form a cycle')
+                if node not in seen:
+                    seen.add(node)
+                    pending.extend(self.targets(node))
+            self.bus.connect(Route(source.owner, target.owner, channel='replies'))
+        elif not enabled and route:
+            self.bus.disconnect(route)
+        return dict(sender=sender, recipient=recipient, enabled=enabled)
+
     def command(self, command, args):
         if not isinstance(args, dict):
             raise ValueError('Expected worker arguments')
@@ -452,12 +496,16 @@ class WorkspaceAgents:
             return dict(name=worker.spec['name'], status=worker.status)
 
         self.require_delegation()
+        if command == 'worker_link':
+            return self.link(**args)
         worker = self.lookup(args.get('name'))
         name = worker.spec['name']
         extra = set(args) - {'name'}
         if command == 'worker_get' and extra <= {'offset'}:
             prompt, more = text_page(worker.spec['prompt'], args.get('offset', 0))
-            return dict(spec=dict(worker.spec, prompt=prompt), next_offset=more)
+            targets = self.targets(worker.owner)
+            return dict(spec=dict(worker.spec, prompt=prompt), next_offset=more,
+                        forwards_to=[n for n, w in self.items.items() if w.owner in targets])
         if command == 'worker_read' and extra <= {'reply', 'offset'}:
             return worker.read_reply(args.get('reply'), args.get('offset', 0))
         if command == 'worker_send' and extra == {'text'}:

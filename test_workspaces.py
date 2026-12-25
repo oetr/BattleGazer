@@ -198,6 +198,85 @@ class WorkspaceTests(unittest.TestCase):
         b.workers.tick()
         worker.send.assert_called_once()
 
+    def linked_workers(self, names):
+        self.prepare_session()
+        self.desktop.switch_workspace('Live', new_brief='')
+        b = self.bridge
+        self.addCleanup(b.workers.reset)
+        b.workers.delegate(['local'], ['mic'])
+        for name in names:
+            worker = b.workers.configure(dict(name=name, prompt=name, feeds=['mic'] if name == 'A' else []))
+            b.workers.start(worker, delegated=True)
+            worker.send = Mock()
+
+        def link(sender, recipient, enabled=True):
+            return self.send('worker_link', generation=b.generation,
+                             arguments=dict(sender=sender, recipient=recipient, enabled=enabled))
+
+        return link, list(b.workers.items.values())
+
+    def test_links_reject_cycles_and_do_not_retarget_inflight_or_queued_replies(self):
+        link, (a, b, c) = self.linked_workers('ABC')
+        workers = self.bridge.workers
+        self.assertTrue(link('A', 'B')['ok'])
+        self.assertTrue(link('B', 'C')['ok'])
+        self.assertFalse(link('C', 'A')['ok'])
+        self.assertFalse(link('C', 'C')['ok'])
+        self.assertEqual(workers.command('worker_get', dict(name='A'))['forwards_to'], ['B'])
+        workers.command('worker_send', dict(name='A', text='First'))
+        workers.tick()
+        self.assertTrue(link('A', 'B', False)['ok'])
+        self.assertTrue(link('A', 'B')['ok'])
+        a.complete('Before relinking')
+        workers.tick()
+        b.send.assert_not_called()
+        a.next_request = 0
+        workers.command('worker_send', dict(name='A', text='Second'))
+        workers.tick()
+        a.complete('😊' * 2000)
+        workers.tick()
+        self.assertEqual(b.send.call_args.args[0]['messages'][-1]['content'], 'Worker A: ' + '😊' * 599 + '…')
+        b.complete('Queued')
+        self.assertTrue(c.queued)
+        b.stop('Model process stopped')
+        workers.tick()
+        c.send.assert_not_called()
+        self.assertFalse(link('B', 'C')['ok'])
+        self.assertEqual(workers.command('worker_get', dict(name='A'))['forwards_to'], [])
+
+    def test_focus_links_forward_privately_without_replaying_mail_or_late_answers(self):
+        link, (a, b, c) = self.linked_workers('ABC')
+        bridge = self.bridge
+        self.assertTrue(link('A', 'B')['ok'])
+        self.assertTrue(link('B', 'C')['ok'])
+        bridge.set_focus(True)
+        self.assertTrue(link('A', 'C')['cancelled'])
+        a.receive('mic', dict(id='one', status='final', text='Private question'))
+        bridge.workers.tick()
+        a.complete('Private observation')
+        bridge.workers.tick()
+        self.assertIn('Worker A: Private observation', str(b.send.call_args))
+        b.complete('Private second hop')
+        self.assertTrue(c.queued)
+        a.next_request = 0
+        a.receive('mic', dict(id='two', status='final', text='Private follow-up'))
+        a.tick()
+        bridge.set_focus(False)
+        a.complete('Private late answer')
+        for worker in (a, b, c):
+            self.assertFalse(worker.queued)
+            self.assertIsNone(worker.read_reply()['reply'])
+            self.assertNotIn('Private', str(worker.messages()))
+            worker.next_request = 0
+        a.receive('mic', dict(id='three', status='final', text='Public question'))
+        bridge.workers.tick()
+        a.complete('Public answer')
+        bridge.workers.tick()
+        self.assertIn('Worker A: Public answer', str(b.send.call_args))
+        self.assertNotIn('Private', str(b.send.call_args))
+        b.complete(' ')
+        self.assertFalse(c.queued)
+
     def test_focus_blocks_main_without_suspending_workers_or_layout(self):
         from voice_input import VoiceInput
         self.prepare_session()
