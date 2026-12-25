@@ -156,8 +156,8 @@ class WorkspacePanel(ConversationPanel):
         self.button(row, 'Audio and preflight', self.preflight)
         row.addStretch()
         if grant := self.workers.delegation:
-            label(box, 'Delegated · ' + ', '.join(grant['backends']) + ' · ' +
-                  (', '.join(grant['feeds']) or 'no audio'), 'active')
+            label(box, 'Delegated · ' + ', '.join(sorted(grant.backends)) + ' · ' +
+                  (', '.join(sorted(grant.feeds)) or 'no audio'), 'active')
             self.button(box, 'Revoke delegation', self.revoke, 'danger')
         else:
             self.button(box, 'Delegate workers…', self.delegate)
@@ -189,7 +189,7 @@ class WorkspacePanel(ConversationPanel):
 
     def delegate(self):
         layout = self.page('Delegate workers')
-        session = self.bridge.session
+        authority = self.workers.authority
         box = card(layout)
         label(box, 'This workspace session only', 'heading')
         label(box, 'The main agent can inspect settings, edit, stop or remove workers and their histories, '
@@ -214,7 +214,7 @@ class WorkspacePanel(ConversationPanel):
         label(box, 'Revoking stops delegated workers. Opening a workspace ends delegation.', 'muted')
 
         def approve():
-            if self.bridge.session != session:
+            if self.workers.authority is not authority:
                 raise ValueError('Workspace changed; review delegation again')
             self.workers.delegate([k for k, c in backends.items() if c.isChecked()],
                                   [k for k, c in feeds.items() if c.isChecked()])
@@ -413,6 +413,8 @@ class WorkspacePanel(ConversationPanel):
         self.editing = True
         box = card(layout)
         recipients = [w for w in self.workers.items.values() if w.active]
+        runs = [w.run for w in recipients]
+        generation = self.bridge.generation
         label(box, 'Share with running workers', 'heading')
         for worker in recipients:
             label(box, worker.spec['name'] + ' · ' + model_label(worker.spec))
@@ -425,7 +427,7 @@ class WorkspacePanel(ConversationPanel):
         box.addWidget(text)
 
         def share():
-            if recipients != [w for w in self.workers.items.values() if w.active]:
+            if generation != self.bridge.generation or runs != [w.run for w in self.workers.items.values() if w.active]:
                 raise ValueError('Running workers changed. Review the recipients again before sharing.')
             self.workers.broadcast(text.toPlainText())
             self.roster(f'Briefing shared with {len(recipients)} running worker(s).')

@@ -11,6 +11,7 @@ os.environ.setdefault('QTWEBENGINE_DISABLE_SANDBOX', '1')
 
 from PySide6.QtWidgets import QApplication
 
+from permissions import Permissions, Terms, ToolProfile
 from worker_model import answer
 from workspace_agents import Worker, worker_spec
 
@@ -22,13 +23,15 @@ def speech(text, status='final', key='one'):
 class WorkerTests(unittest.TestCase):
     def setUp(self):
         self.now = 0
+        self.store = Permissions(ToolProfile.DESKTOP)
+        self.store.workers_enabled = lambda: True
         self.fast = self.worker('Ideas', prompt='Expand ideas', feeds=['mic', 'system'], model='test')
         self.slow = self.worker('Critic', prompt='Check facts', drafts=False)
 
     def worker(self, name, **settings):
         w = Worker(dict(name=name, **settings), clock=lambda: self.now)
         w.send = Mock()
-        w.start()
+        w.start(self.store.authority.start(w.owner, w.spec))
         w.briefing('Shared context')
         return w
 
@@ -111,7 +114,10 @@ class WorkerTests(unittest.TestCase):
                                      no_proxy='127.0.0.1'))
         w = Worker(dict(name='Notes', prompt='Private role', model='example',
                         capture=dict(monitor=0, region=[1, 2, 30, 40])), clock=lambda: self.now)
-        w.start()
+        self.store.current = lambda request: request.owner == w.owner
+        terms = [Terms.parse(dict(kind='capture', **w.spec['capture']))]
+        self.store.decide(self.store.propose(terms, w.owner), terms, start=True)
+        w.start(self.store.authority.start(w.owner, w.spec))
         w.briefing('Private briefing')
         w.receive('mic', speech('Private speech'))
         w.tick(lambda _: 'data:image/png;base64,sample')

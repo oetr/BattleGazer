@@ -67,7 +67,7 @@ class Worker:
         self.history = ConversationHistory()
         self.window = None
         self.process = None
-        self.approved_ns = None
+        self.run = None
         self.bus = None
         self.dispatch = None
         self.last_stop = None
@@ -94,11 +94,11 @@ class Worker:
 
     @property
     def active(self):
-        return self.approved_ns is not None
+        return self.run is not None and self.run.live
 
     @property
     def delegated(self):
-        return self.bus is not None
+        return self.active and self.run.delegation is not None
 
     @property
     def queued(self):
@@ -131,8 +131,11 @@ class Worker:
                     received_ms_ago=age(self.received), output_ms_ago=age(self.published))
 
     def stop(self, error='', *, reason='Stopped by user'):
-        if self.active or error:
+        if self.run or error:
             self.last_stop = dict(reason=error or reason, time=int(time.time()))
+        if self.run:
+            self.run.close()
+            self.run = None
         if self.bus:
             for route in list(self.bus.approved):
                 if self.owner in (route.sender, route.recipient):
@@ -140,7 +143,6 @@ class Worker:
             self.bus.forget(self.owner)
             self.bus = None
             self.dispatch = None
-        self.approved_ns = None
         self.pending = self.pending_final = False
         self.probing = self.probed = False
         self.started = None
@@ -153,12 +155,17 @@ class Worker:
             process.kill()
             process.deleteLater()
 
-    def start(self, *, bus=None):
-        self.stop()
+    def start(self, run, *, bus=None):
+        run.require()
+        if run.owner != self.owner or self.run or (run.delegation is not None) != (bus is not None):
+            raise PermissionError('Invalid worker run')
+        self.run = run
+        parent = run.delegation or run.root
+        if self.context_grant is not parent:
+            self.reset_context(parent)
         if bus:
             bus.connect(Route(AGENT, self.owner))
             self.bus = bus
-        self.approved_ns = time.monotonic_ns()
         self.next_request = 0
 
     def publish(self, text, role='assistant'):
@@ -201,7 +208,7 @@ class Worker:
         self.obsolete = True
 
     def receive(self, source, event):
-        if not self.active or source not in self.spec['feeds']:
+        if not self.active or source not in self.run.feeds:
             return
         key = (source, event['id'])
         status, text = event['status'], event['text']
@@ -283,6 +290,8 @@ class Worker:
         self.request(messages, capture)
 
     def request(self, messages, capture):
+        run = self.run
+        run.require()
         now = self.clock()
         self.private_request = self.public_snapshot is not None
         self.started = now
@@ -290,15 +299,16 @@ class Worker:
         try:
             if not self.probing and 'capture' in self.spec:
                 image = capture(self)
-                if not self.active or self.started != now:
+                if self.run is not run or not run.live or self.started != now:
                     return
                 messages.append(dict(role='user', content=[dict(type='image_url', image_url=dict(url=image))]))
             self.send(dict(backend=self.spec['backend'], model=self.spec['model'], messages=messages))
         except Exception as exc:
-            if self.started == now:
+            if self.run is run and self.started == now:
                 self.stop(f'Request failed: {type(exc).__name__}')
 
     def send(self, packet):
+        self.run.require()
         if self.process is None:
             process = self.process = QProcess()
             process.setStandardErrorFile(QProcess.nullDevice())
@@ -326,6 +336,8 @@ class Worker:
             self.stop('Invalid model response')
 
     def complete(self, text):
+        if not self.active:
+            return
         if not isinstance(text, str):
             raise ValueError('Invalid worker reply')
         self.started = None
@@ -365,13 +377,26 @@ def definitions(records):
 class WorkspaceAgents:
     def __init__(self, bridge):
         self.bridge = bridge
+        bridge.permissions.workers_enabled = self.enabled
+        bridge.permissions.retire_workers = self.retire
         self.items = {}
         self.bus = MessageBus()
         self.system = SystemFeed(self)
-        self.delegation = None
         self.public_since_ns = 0
         self.mic_since_ns = 0
         self.resume_mic = False
+
+    @property
+    def authority(self):
+        return self.bridge.permissions.authority
+
+    @property
+    def delegation(self):
+        return self.authority.delegation
+
+    def enabled(self):
+        b = self.bridge
+        return bool(b.workspace and b.profile is ToolProfile.DESKTOP and not b.stopped and not b.cancelled.is_set())
 
     def set_focus(self, enabled):
         for worker in self.items.values():
@@ -388,29 +413,33 @@ class WorkspaceAgents:
 
     def delegate(self, backends, feeds):
         """Native decision, valid for this workspace session only."""
-        b = self.bridge
-        if (not b.workspace or b.profile is not ToolProfile.DESKTOP or b.stopped or b.permissions.paused
-                or b.cancelled.is_set() or self.delegation is not None):
-            raise ValueError('Worker delegation unavailable')
         if not backends or not set(backends) <= set(BACKENDS) or not set(feeds) <= set(FEEDS):
             raise ValueError('Select at least one backend and only supported feeds')
-        self.delegation = dict(backends=sorted(backends), feeds=sorted(feeds))
+        self.authority.delegate(backends, feeds)
+        # A queued main-agent command must not acquire a replacement delegation.
+        self.bridge.generation = uuid.uuid4().hex
+        self.bus = MessageBus()
 
     def revoke_delegation(self):
-        self.delegation = None
-        for worker in self.items.values():
-            if worker.delegated:
-                self.stop(worker, reason='Delegation revoked')
+        self.retire(self.authority.end_runs(delegated_only=True), 'Delegation revoked')
 
-    def require_delegation(self, spec=None):
-        grant = self.delegation
-        if not grant:
-            raise PermissionError('Enable delegation in Workspaces → Workers')
-        if spec is not None:
-            if 'capture' in spec:
-                raise PermissionError('Worker capture requires individual native review')
-            if spec['backend'] not in grant['backends'] or not set(spec['feeds']).issubset(grant['feeds']):
-                raise PermissionError('Backend or feeds outside worker delegation')
+    def retire(self, runs, reason='Permissions revoked'):
+        # A stop may re-enter the event loop. Never tear down a replacement run.
+        if self.bridge.workspace:
+            self.bridge.generation = uuid.uuid4().hex
+            self.bridge.permission_cutoff = time.monotonic_ns()
+        expired = set(runs)
+        failures = []
+        for worker in list(self.items.values()):
+            if worker.run in expired:
+                try:
+                    worker.stop(reason=reason)
+                except Exception as exc:
+                    failures.append(exc)
+        if self.system.voice and not self.subscribed('system'):
+            self.system.stop()
+        if failures:
+            raise failures[0]
 
     @property
     def audio_paused(self):
@@ -451,7 +480,7 @@ class WorkspaceAgents:
         offset = number(offset, 'offset', 0)
         end = offset + number(limit, 'limit', 1, 20)
         matches = [w for n, w in self.items.items() if query.casefold() in n.casefold()]
-        return dict(feeds=self.feeds(), delegation=self.delegation,
+        return dict(feeds=self.feeds(), delegation=self.delegation.describe() if self.delegation else None,
                     total=len(matches), running=sum(w.active for w in matches),
                     workers=[w.health() for w in matches[offset:end]], next_offset=end if end < len(matches) else None)
 
@@ -472,7 +501,7 @@ class WorkspaceAgents:
             return worker
         active = worker.active
         if active:
-            self.require_delegation(replacement.spec)
+            self.authority.require_delegation(replacement.spec)
         # A reviewed definition is immutable. Keep the native scrollback, never send
         # another model the old context or let a stale review authorize the new spec.
         self.stop(worker, reason='Reconfigured', keep_system=active and 'system' in replacement.spec['feeds'])
@@ -510,6 +539,8 @@ class WorkspaceAgents:
         return dict(sender=sender, recipient=recipient, enabled=enabled)
 
     def command(self, command, args):
+        if not self.authority.enabled or self.bridge.focus:
+            raise PermissionError('Main agent unavailable')
         if not isinstance(args, dict):
             raise ValueError('Expected worker arguments')
         if command == 'worker_status':
@@ -520,13 +551,13 @@ class WorkspaceAgents:
             if type(start) is not bool:
                 raise ValueError('start must be a boolean')
             if start:
-                self.require_delegation(worker_spec(spec))
+                self.authority.require_delegation(worker_spec(spec))
             worker = self.configure(spec)
             if start:
                 self.start(worker, delegated=True)
             return dict(name=worker.spec['name'], status=worker.status)
 
-        self.require_delegation()
+        self.authority.require_delegation()
         if command == 'worker_link':
             return self.link(**args)
         worker = self.lookup(args.get('name'))
@@ -552,7 +583,7 @@ class WorkspaceAgents:
             worker = self.replace(worker, args['change'])
         elif command == 'worker_start' and extra <= {'fresh'} and type(args.get('fresh', False)) is bool:
             if args.get('fresh'):
-                self.require_delegation(worker.spec)
+                self.authority.require_delegation(worker.spec)
                 worker = self.replace(worker, {})
             self.start(worker, delegated=True)
         elif command == 'worker_stop' and not extra:
@@ -566,17 +597,19 @@ class WorkspaceAgents:
 
     def start(self, worker, *, delegated=False):
         b = self.bridge
-        if (b.stopped or b.permissions.paused or b.cancelled.is_set() or not b.workspace
-                or b.profile is not ToolProfile.DESKTOP or self.items.get(worker.spec['name']) is not worker):
+        root = self.authority
+        if not root.enabled or self.items.get(worker.spec['name']) is not worker:
             raise ValueError('Worker unavailable; check the current workspace, Stop and permissions')
+        grant = None
         if delegated:
-            self.require_delegation(worker.spec)
+            grant = self.authority.require_delegation(worker.spec)
             if worker.active:
                 if not worker.delegated:
                     raise PermissionError('Already running under native approval; use fresh=true for a new context')
                 return
         self.stop(worker, reason='Restarted', keep_system='system' in worker.spec['feeds'])
         desktop = b.controller.desktop
+        run = None
         try:
             if scope := worker.spec.get('capture'):
                 term = Terms.parse(dict(kind='capture', **scope, rate=4, total=0))
@@ -587,18 +620,22 @@ class WorkspaceAgents:
                 desktop.microphone.restart_capture()
             if 'system' in worker.spec['feeds']:
                 self.system.restart_capture()
+            if self.items.get(worker.spec['name']) is not worker:
+                raise ValueError('Worker changed during start')
+            run = root.start(worker.owner, worker.spec, grant)
+            worker.start(run, bus=self.bus if delegated else None)
+            worker.set_focus(b.focus)
+            for source in run.feeds:
+                voice = desktop.voice if source == 'mic' else self.system.voice
+                if voice is not None:
+                    voice.join_worker(run.since_ns)
+            run.require()
         except Exception:
-            b.permissions.invalidate(worker.owner)
+            if run is not None and worker.run is run:
+                worker.stop(reason='Start failed')
+            if worker.run is None:
+                b.permissions.invalidate(worker.owner)
             raise
-        worker.start(bus=self.bus if delegated else None)
-        grant = self.delegation if delegated else None
-        if worker.context_grant is not grant:
-            worker.reset_context(grant)
-        worker.set_focus(b.focus)
-        for source in worker.spec['feeds']:
-            voice = desktop.voice if source == 'mic' else self.system.voice
-            if voice is not None:
-                voice.join_worker(worker.approved_ns)
 
     def stop(self, worker, *, reason='Stopped by user', keep_system=False):
         if self.items.get(worker.spec['name']) is not worker:
@@ -658,13 +695,14 @@ class WorkspaceAgents:
                 worker.window.hide()
 
     def suspend(self, reason='Stop all tools'):
+        self.authority.end_runs()
         self.resume_mic = False
         self.system.stop()
         for worker in list(self.items.values()):
             self.stop(worker, reason=reason)
 
     def reset(self, records=()):
-        self.delegation = None
+        self.authority.end_runs(delegated_only=True)
         self.public_since_ns = 0
         self.mic_since_ns = 0
         self.resume_mic = False
@@ -689,7 +727,7 @@ class WorkspaceAgents:
         if utterance_ns <= self.public_since_ns or (source == 'mic' and event.get('worker_only') and not self.bridge.focus):
             return
         for worker in self.items.values():
-            if worker.active and worker.approved_ns < utterance_ns:
+            if worker.active and worker.run.since_ns < utterance_ns:
                 worker.receive(source, event)
 
     def tick(self):
@@ -701,6 +739,10 @@ class WorkspaceAgents:
                 self.bridge.permissions.invalidate(worker.owner)
 
     def capture(self, worker):
+        run = worker.run
+        if not run or run.capture is None:
+            raise PermissionError('Capture unavailable')
+        run.require()
         b = self.bridge
         desktop = b.controller.desktop
         checked_screens(desktop)
@@ -724,6 +766,6 @@ class WorkspaceAgents:
                 response = b.controller.dispatch(request)
         finally:
             response = b.access.after(env, response)
-        if not response.get('ok') or not worker.active:
+        if not response.get('ok') or not run.live:
             raise PermissionError('Capture unavailable')
         return 'data:image/png;base64,' + response['image']

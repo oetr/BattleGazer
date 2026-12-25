@@ -121,7 +121,7 @@ class DesktopAccess:
                 self.desktop.clear_overlays(temporary=True)
         if owner.startswith('worker:') and kind == 'capture' and not p.get(owner, kind):
             for worker in b.workers.items.values():
-                if worker.owner == owner and worker.active:
+                if worker.owner == owner and worker.run and worker.run.capture:
                     worker.stop('Capture revoked')
         if owner != AGENT and b.tasks:
             b.tasks.permissions_changed(owner, kind, event)

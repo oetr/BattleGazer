@@ -83,7 +83,7 @@ class SystemFeed(QObject):
         process.setStandardErrorFile(QProcess.nullDevice())
 
         def read():
-            if self.process is process:
+            if self.process is process and self.workers.subscribed('system'):
                 self.voice.enqueue_audio(bytes(process.readAllStandardOutput()))
 
         def disconnected():

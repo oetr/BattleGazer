@@ -267,6 +267,41 @@ class WorkspaceTests(unittest.TestCase):
                          ['B', 'Main agent: Continue'])
         self.assertIn('Linked reply', str(b.history.latest()))
 
+    def test_revoke_all_is_effective_even_if_worker_cleanup_never_runs(self):
+        link, (a, b) = self.linked_workers('AB')
+        bridge = self.bridge
+        workers = bridge.workers
+        native = workers.configure(dict(name='Local', prompt='Test', feeds=[]))
+        workers.start(native)
+        self.assertTrue(link('A', 'B')['ok'])
+        workers.command('worker_send', dict(name='A', text='First'))
+        workers.tick()
+        a.complete('Before revocation')
+        self.assertTrue(b.queued)
+        a.next_request = 0
+        workers.command('worker_send', dict(name='A', text='Second'))
+        a.tick()
+        self.assertFalse(bridge.permissions.grants)
+        old = bridge.generation
+        with unittest.mock.patch.object(bridge.permissions, 'retire_workers', side_effect=RuntimeError('cleanup')):
+            with self.assertRaisesRegex(RuntimeError, 'cleanup'):
+                bridge.permissions.invalidate()
+        self.assertIsNone(workers.delegation)
+        self.assertFalse(any(w.active or w.can_probe() for w in (a, b, native)))
+        a.complete('Late answer')
+        workers.tick()
+        b.send.assert_not_called()
+        self.assertNotIn('Late answer', str(a.history.latest()))
+        with self.assertRaises(PermissionError):
+            workers.command('worker_start', dict(name='A'))
+        workers.delegate(['local'], ['mic'])
+        self.assertTrue(self.send('worker_start', generation=old, arguments=dict(name='A'))['cancelled'])
+        with self.assertRaises(PermissionError):
+            workers.command('worker_read', dict(name='A'))
+        workers.start(b, delegated=True)
+        workers.tick()
+        b.send.assert_not_called()
+
     def test_links_reject_cycles_and_do_not_retarget_inflight_or_queued_replies(self):
         link, (a, b, c) = self.linked_workers('ABC')
         workers = self.bridge.workers
@@ -1051,6 +1086,24 @@ def on_frame(ctx):
         d.switch_workspace('Live')
         self.assertIsNone(w.delegation)
         self.assertFalse(any(worker.active for worker in w.items.values()))
+
+    def test_briefing_review_is_bound_to_the_run_not_the_worker_name(self):
+        panel = self.window().workspace_panel
+        self.desktop.switch_workspace('Live', new_brief='')
+        workers = self.bridge.workers
+        self.addCleanup(workers.reset)
+        a = workers.configure(dict(name='Notes', prompt='Summarize'))
+        workers.start(a)
+        panel.toggle.click()
+        self.click('Workers')
+        self.click('Shared briefing…')
+        panel.scroll.findChild(QPlainTextEdit).setPlainText('Native only')
+        workers.stop(a)
+        workers.delegate(['local'], ['mic'])
+        workers.start(a, delegated=True)
+        self.click('Share briefing')
+        self.assertIn('Review', panel.error.text())
+        self.assertNotIn('Native only', str(a.messages()))
 
     def test_native_review_starts_only_selected_worker_and_limits_briefing_to_approved_recipients(self):
         window = self.window()
