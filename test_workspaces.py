@@ -95,6 +95,20 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn(clock.id, d.overlay.task_layers)
         self.assertEqual(d.conversation_settings.value(p.settings_key), saved)
 
+    def test_workspace_rejects_launch_restore_without_consuming_key_or_revision(self):
+        self.prepare_session()
+        self.desktop.switch_workspace('Practice', new_brief='')
+        tasks = self.desktop.tasks
+        with self.assertRaisesRegex(ValueError, 'workspace'):
+            tasks.execute('task_start', dict(key='timer', spec=dict(kind='clock', restore=True)))
+        self.assertFalse(tasks.tasks or self.bridge.permissions.pending)
+        clock = tasks.execute('task_start', dict(key='timer', spec=dict(kind='clock', restore=False)))
+        with self.assertRaisesRegex(ValueError, 'workspace'):
+            tasks.execute('task_update', dict(id=clock['id'], revision=clock['revision'], change=dict(restore=True)))
+        saved, = tasks.execute('task_list', {})['tasks']
+        self.assertEqual(saved['revision'], clock['revision'])
+        self.assertFalse(saved['restore'])
+
     def test_interrupted_tool_batch_cannot_leave_new_workspace_blocked(self):
         self.prepare_session()
         self.store.save('Blank', '', blank=True)

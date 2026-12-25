@@ -265,9 +265,20 @@ class LayerTasks(TaskAccess, TaskManager):
                                         if not p.is_symlink() and p.is_file())[:100]
         return result
 
+    def _check_restore(self, fields):
+        if self.permissions.session_only and fields.get('restore') is True:
+            raise ValueError('Restore on launch is unavailable in workspaces. Only the user can save changes in Workspaces.')
+
+    def update(self, identifier, revision, change):
+        # Restore-only changes skip task preparation.
+        if isinstance(change, dict):
+            self._check_restore(change)
+        return super().update(identifier, revision, change)
+
     def prepare(self, task):
         super().prepare(task)
         spec = task.spec
+        self._check_restore(spec)
         if spec.get("monitor", 0) >= len(self.screens):
             raise ValueError("Unknown monitor")
         if task.kind == "live":

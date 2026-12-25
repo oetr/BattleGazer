@@ -566,7 +566,8 @@ def task_tools(profile, python_enabled=False):
     description = ("Define an activity; saved permissions apply, missing grants need native approval. Optional retry key. "
                    "Clock uses strftime format; countdown requires duration_ms. Drawing requires elements; "
                    "picture needs a task_list image name. Delivery defaults to local; immediate wakes on a "
-                   "transition, batched after 10 events or 5 seconds. Restore is opt-in.")
+                   "transition, batched after 10 events or 5 seconds. Restore on launch is opt-in and "
+                   "unavailable in workspaces.")
     if desktop:
         kinds.extend(["pointer_trail", *screen_tools.WATCHERS, "live"])
         fields.update(LIVE_FIELDS)
@@ -628,7 +629,7 @@ def task_tools(profile, python_enabled=False):
     change = {"type": "object", "properties": {**placement, "restore": {"type": "boolean"}, "action": {"type": "string", "enum": [
         "move", "hide", "show", "pause", "resume", "remove"]}}, "additionalProperties": False}
     update_help = ("Apply one action at the current revision; move takes placement fields. Set z_index alone to "
-                   "reorder any drawing task. Set restore separately.")
+                   "reorder any drawing task. Set restore separately; workspaces cannot enable it.")
     catalog = dict(query=label, include=dict(type='array', items=dict(type='string', enum=list(local_tasks.LIST_SECTIONS))),
                    offset=dict(type='integer', minimum=0), limit=dict(type='integer', minimum=1, maximum=100))
     if desktop:
