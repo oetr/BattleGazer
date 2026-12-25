@@ -81,6 +81,8 @@ class VoiceInput:
         self._captured_bytes = 0
         self._sent_bytes = 0
         self._diagnostic_lock = threading.Lock()
+        self._listening_since = time.monotonic()
+        self._last_pcm = self._last_sent = self._last_transcript = self._awaiting_text = None
         self._overruns = 0
         self._diagnostic_time = time.monotonic()
         self._events: list[SpeechEvent] = []
@@ -182,6 +184,28 @@ class VoiceInput:
                 self._close_requested.set()
         self._notify_state(available=self._available and available)
 
+    def health(self):
+        now = time.monotonic()
+        with self._diagnostic_lock:
+            audio, sent, text = self._last_pcm, self._last_sent, self._last_transcript
+            waiting, since = self._awaiting_text, self._listening_since
+        if self.muted or self._stop.is_set():
+            state = 'Muted' if self.muted else 'Stopped'
+        elif self._microphone_failed.is_set() or self._capture_failed.is_set():
+            state = 'Capture error'
+        elif now - (audio or since) > 3:
+            state = 'No audio data'
+        elif not self._session_ready.is_set():
+            state = 'ASR reconnecting'
+        elif now - (sent or since) > 3:
+            state = 'Audio sender stalled'
+        elif waiting is not None and now - waiting > 12:
+            state = 'Audio activity without transcription'
+        else:
+            state = 'Listening' if audio else 'Waiting for audio'
+        return dict(status=state, audio_ms_ago=None if audio is None else round((now - audio) * 1000),
+                    transcript_ms_ago=None if text is None else round((now - text) * 1000))
+
     def set_muted(self, muted: bool, request_generation: int | None = None) -> None:
         if not isinstance(muted, bool):
             raise ValueError("muted must be a boolean")
@@ -255,6 +279,9 @@ class VoiceInput:
                     self._muted.clear()
         if not unchanged:
             self._discard_audio()
+            with self._diagnostic_lock:
+                self._listening_since = time.monotonic()
+                self._last_pcm = self._last_sent = self._last_transcript = self._awaiting_text = None
             if muted:
                 self._clear_requested.set()
             if muted and connection_active:
@@ -333,6 +360,10 @@ class VoiceInput:
                 self._log(f"voice state callback failed: {exc}")
 
     def _notify_transcription(self, event: dict[str, object]) -> None:
+        if event['status'] != 'clear':
+            with self._diagnostic_lock:
+                self._last_transcript = time.monotonic()
+                self._awaiting_text = None
         with self._lock:
             if not self._main_delivery or event['id'] in self._private_drafts:
                 event = dict(event, worker_only=True)
@@ -361,6 +392,7 @@ class VoiceInput:
             return
         with self._diagnostic_lock:
             self._captured_bytes += len(pcm)
+            self._last_pcm = time.monotonic()
         if (self._stop.is_set() or self._muted.is_set() or self._capture_failed.is_set()
                 or not self._session_ready.is_set()):
             return
@@ -429,14 +461,14 @@ class VoiceInput:
         parts = urlsplit(self.url)
         return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
 
-    def stop(self) -> None:
+    def stop(self, *, wait=True) -> None:
         self._log("stop requested")
         self._stop.set()
         self._session_ready.clear()
         self._discard_audio()
         with self._speech_condition:
             self._speech_condition.notify_all()
-        if self._thread is not None:
+        if wait and self._thread is not None:
             self._thread.join(timeout=5)
             if self._thread.is_alive():
                 self._log("warning: worker thread did not exit within 5 seconds")
@@ -969,8 +1001,14 @@ class VoiceInput:
                 if not still_current:
                     continue
                 total_bytes += len(chunk)
+                sample_count = len(chunk) // 2
+                samples = struct.unpack(f"<{sample_count}h", chunk[:sample_count * 2]) if sample_count else ()
+                rms = (sum(sample * sample for sample in samples) / max(1, sample_count)) ** 0.5
                 with self._diagnostic_lock:
                     self._sent_bytes += len(chunk)
+                    self._last_sent = sent_at
+                    if rms >= VOICE_RMS_THRESHOLD and self._awaiting_text is None:
+                        self._awaiting_text = sent_at
                 stream_bytes += len(chunk)
                 now = sent_at
                 if self.endpointing_mode == "server":
@@ -981,9 +1019,6 @@ class VoiceInput:
                             last_report_sent = self._sent_bytes
                         last_report = now
                     continue
-                sample_count = len(chunk) // 2
-                samples = struct.unpack(f"<{sample_count}h", chunk[:sample_count * 2]) if sample_count else ()
-                rms = (sum(sample * sample for sample in samples) / max(1, sample_count)) ** 0.5
                 if rms >= VOICE_RMS_THRESHOLD:
                     if not speech_active:
                         speech_start_ms = chunk_start_ms

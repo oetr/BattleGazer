@@ -69,6 +69,19 @@ class VoiceInputTests(unittest.TestCase):
             voice._listen_session()
         return voice, updates, FakeWebSocket.instances[-1]
 
+    def test_feed_health_distinguishes_silence_from_lost_audio_and_stalled_transcription(self):
+        voice = VoiceInput()
+        voice._session_ready.set()
+        with patch('voice_input.time.monotonic', return_value=40):
+            voice._last_pcm = voice._last_sent = 39
+            self.assertEqual(voice.health()['status'], 'Listening')
+            voice._awaiting_text = 20
+            self.assertIn('without transcription', voice.health()['status'])
+            voice._finalize('Here')
+            self.assertEqual(voice.health()['status'], 'Listening')
+            voice._last_pcm = 30
+            self.assertEqual(voice.health()['status'], 'No audio data')
+
     def test_audio_handoff_is_nonblocking_and_chunks_variable_qt_buffers(self) -> None:
         voice = VoiceInput()
         voice._session_ready.set()

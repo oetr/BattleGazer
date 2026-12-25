@@ -2140,6 +2140,8 @@ class OverlayApplication:
             self.conversation_window.set_microphone_state(self.current_microphone_state())
 
     def _microphone_error(self, error: str) -> None:
+        if hasattr(self, 'workspaces'):
+            self.control_bridge.workers.clear_drafts('mic')
         self.microphone_available = False
         self.microphone_status = "Voice error"
         if self.voice is not None:
@@ -2203,6 +2205,8 @@ class OverlayApplication:
             if getattr(self, "voice", None) is not None:
                 self.voice.set_microphone_available(False)
         self.microphone_request_generation = generation
+        if muted and hasattr(self, 'workspaces'):
+            self.control_bridge.workers.clear_drafts('mic')
         self._microphone_requested_muted = muted
         voice = getattr(self, "voice", None)
         if voice is not None:

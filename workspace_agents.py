@@ -15,6 +15,7 @@ from PySide6.QtCore import QProcess
 from conversation_window import ConversationHistory
 from desktop_control import ToolProfile, checked_screens
 from permissions import Terms, number
+from workspace_audio import SystemFeed
 
 
 FEEDS = ('mic', 'system')
@@ -218,6 +219,20 @@ class WorkspaceAgents:
     def __init__(self, bridge):
         self.bridge = bridge
         self.items = {}
+        self.system = SystemFeed(self)
+
+    def subscribed(self, source):
+        return any(w.active and source in w.spec['feeds'] for w in self.items.values())
+
+    def clear_drafts(self, source):
+        for w in self.items.values():
+            for feed, key in list(w.drafts):
+                if feed == source:
+                    w.receive(feed, dict(id=key, text='', status='clear'))
+
+    def feeds(self):
+        mic = self.bridge.controller.desktop.voice
+        return dict(mic=mic.health() if mic else dict(status='Unavailable'), system=self.system.health())
 
     def configure(self, raw):
         if not self.bridge.workspace or self.bridge.profile is not ToolProfile.DESKTOP:
@@ -238,7 +253,7 @@ class WorkspaceAgents:
         now = time.monotonic()
         def age(t):
             return None if t is None else round((now - t) * 1000)
-        return dict(workers=[dict(name=name, status=w.status, feeds=w.spec['feeds'],
+        return dict(feeds=self.feeds(), workers=[dict(name=name, status=w.status, feeds=w.spec['feeds'],
                                   received_ms_ago=age(w.received), output_ms_ago=age(w.published))
                              for name, w in self.items.items()])
 
@@ -268,10 +283,12 @@ class WorkspaceAgents:
         del self.items[worker.spec['name']]
 
     def suspend(self):
+        self.system.stop()
         for worker in list(self.items.values()):
             self.stop(worker)
 
     def reset(self, records=()):
+        self.system.stop()
         for worker in list(self.items.values()):
             self.remove(worker)
         self.items = {s['name']: Worker(s) for s in records}
@@ -287,9 +304,11 @@ class WorkspaceAgents:
             worker.receive(source, event)
 
     def tick(self):
+        if self.system.voice and not self.subscribed('system'):
+            self.system.stop()
         for worker in list(self.items.values()):
             worker.tick(self.capture)
-            if worker.error:
+            if worker.error and (worker.owner, 'capture') in self.bridge.permissions.grants:
                 self.bridge.permissions.invalidate(worker.owner)
 
     def capture(self, worker):
