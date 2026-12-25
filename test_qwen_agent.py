@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from io import StringIO
+from itertools import product
 from pathlib import Path
 from threading import Barrier, Event
 from unittest.mock import ANY, patch
@@ -756,6 +757,68 @@ class QwenAgentTests(unittest.TestCase):
                 self.assertEqual(actions, [])
                 self.assertEqual(len(requests), 2)
 
+    def test_reflex_defers_typed_and_spoken_stop_until_after_the_batch(self):
+        state = dict(reflex_mode=False)
+        typed, voice, actions, requests = [], FakeVoice(), [], []
+
+        def ask(messages, tools):
+            requests.append(list(messages))
+            if len(requests) == 1:
+                state['reflex_mode'] = True
+                typed.append(dict(id='chat', text='stop'))
+                return dict(tool_calls=[tool_call('moves', 'run_tools', mode='sequential', calls=[
+                    dict(name='press_keys', arguments=dict(keys=[key])) for key in ('left', 'up')])])
+            return dict(content='Done.')
+
+        def desktop(name, args):
+            actions.append((name, args['keys']))
+            if len(actions) == 1:
+                voice.add('stop')
+            return dict(ok=True)
+
+        run_turn([], ask, desktop, check_running=state.copy, voice=voice,
+                 take_typed_messages=lambda: [typed.pop()] if typed else [])
+        self.assertEqual(actions, [('press_keys', ['left']), ('press_keys', ['up'])])
+        self.assertEqual(len(requests), 2)
+        delivered = requests[1]
+        result = next(m for m in delivered if m.get('tool_call_id') == 'moves')
+        self.assertTrue(json.loads(result['content'])['ok'])
+        self.assertEqual(delivered.count(dict(role='user', content='stop')), 1)
+        speech = [json.loads(m['content']) for m in delivered if m.get('role') == 'user'
+                  and m['content'].startswith('{"type":"speech"')]
+        self.assertEqual(len(speech), 1)
+        utterance, = speech[0]['utterances']
+        self.assertEqual(utterance['text'], 'stop')
+        self.assertEqual(utterance['gaze'], voice.events[0].gaze)
+        self.assertEqual(utterance['pointer'], voice.events[0].pointer)
+
+    def test_reflex_blocks_listen_until_switched_off_and_restores_reconsideration(self):
+        state = dict(reflex_mode=True)
+        voice, requests = FakeVoice(), []
+
+        def ask(messages, tools):
+            requests.append(list(messages))
+            if len(requests) == 1:
+                return dict(tool_calls=[tool_call('blocked', 'listen', silence_timeout_ms=900)])
+            if len(requests) == 2:
+                state['reflex_mode'] = False
+                voice.add('Actually, wait.')
+                return dict(content='Superseded')
+            if len(requests) == 3:
+                self.assertIn(qwen_agent.REUSE_TOOL, tools)
+                return dict(tool_calls=[tool_call('allowed', 'listen', silence_timeout_ms=100)])
+            return dict(content='')
+
+        with patch.object(voice, 'wait_for_events_since', wraps=voice.wait_for_events_since) as wait:
+            answer = run_turn([], ask, self.fail, voice=voice, check_running=state.copy,
+                              profile=qwen_agent.ToolProfile.CHAT)
+        self.assertIsNone(answer)
+        wait.assert_called_once_with(1, 100)
+        blocked = next(m for m in requests[1] if m.get('tool_call_id') == 'blocked')
+        result = json.loads(blocked['content'])
+        self.assertEqual(result['status'], 'disabled')
+        self.assertIn('Reflex', result['error'])
+
     def test_reconsideration_logs_when_speech_arrives_but_tool_is_kept(self) -> None:
         voice = FakeVoice()
         candidate = {"tool_calls": [{"id": "save", "function": {
@@ -1051,8 +1114,8 @@ class QwenAgentTests(unittest.TestCase):
                 self.assertTrue(released.is_set())
 
     def test_kill_discards_inference_and_cancels_active_batches(self) -> None:
-        for phase in ("inference", "tools"):
-            with self.subTest(phase=phase):
+        for phase, reflex in product(("inference", "tools"), (False, True)):
+            with self.subTest(phase=phase, reflex=reflex):
                 killed = Event()
                 stopped = Event()
                 actions = []
@@ -1060,6 +1123,7 @@ class QwenAgentTests(unittest.TestCase):
                 def check():
                     if killed.is_set():
                         raise qwen_agent.AgentStopped()
+                    return dict(reflex_mode=reflex)
 
                 def ask(messages, tools):
                     self.assertFalse(actions, "Cancelled turns must not request more model work")

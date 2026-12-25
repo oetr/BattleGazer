@@ -2133,7 +2133,7 @@ def run_turn(messages: list[dict[str, object]],
              speech_cursor: list[int] | None = None,
              on_conversation_event: Callable[[dict[str, object]], None] | None = None,
              take_typed_messages: Callable[[], list[dict[str, str]]] | None = None,
-             check_running: Callable[[], None] = lambda: None,
+             check_running: Callable[[], dict[str, object] | None] = lambda: None,
              profile: ToolProfile = ToolProfile.DESKTOP, python_mode: str | None = None,
              metrics: TurnMetrics | None = None, permissions_paused: bool = False,
              on_fresh_plan: Callable[[bool], None] | None = None,
@@ -2592,7 +2592,7 @@ def run_turn(messages: list[dict[str, object]],
     with ExitStack() as cleanup, ThreadPoolExecutor(max_workers=4, thread_name_prefix="agent-tool") as executor:
         try:
             while True:
-                check_running()
+                state = check_running() or {}
                 if running:
                     wait(running, timeout=0.02, return_when=FIRST_COMPLETED)
                 for future in list(running):
@@ -2607,7 +2607,10 @@ def run_turn(messages: list[dict[str, object]],
                     desktop_paused = False
 
                 stop_pending = any(is_stop(call) for call in pending_calls)
-                if not stop_pending and (pending_response is not None or running) and collect_input():
+                # Leave input unread in Reflex Mode so even a final answer or silent
+                # yield lets the next turn pick it up through the normal queues.
+                if (not stop_pending and not state.get("reflex_mode")
+                        and (pending_response is not None or running) and collect_input()):
                     queued = [call for call in pending_calls if "batch_id" in call]
                     unexecuted = [call for call in pending_calls if "batch_id" not in call]
                     pending_response = reconsider(pending_response or {"content": ""}, unexecuted)
@@ -2673,7 +2676,7 @@ def run_turn(messages: list[dict[str, object]],
                     continue
                 if not is_stop(call) and calls + 1 > max_calls:
                     raise TurnBudgetExceeded(f"Maximum of {max_calls} desktop tool calls reached")
-                check_running()
+                state = check_running() or {}
                 pending_calls.pop(0)
                 calls += 1
                 if (name == "finish_mouse_turn" or not profile.allows_action(name)
@@ -2705,6 +2708,7 @@ def run_turn(messages: list[dict[str, object]],
                         continue
                 event_id = event_identity(call)
                 gate_result = ("this call was returned by reconsideration" if event_id in reconsidered_ids
+                               else "Reflex Mode: live input deferred" if state.get("reflex_mode")
                                else "no new user input observed at the execution gate")
                 reconsidered_ids.discard(event_id)
                 emit({"type": "tool", "id": event_id, "name": str(name),
@@ -2759,6 +2763,10 @@ def run_turn(messages: list[dict[str, object]],
                         if on_thinking is not None:
                             on_thinking(message.strip())
                         result = {"ok": True}
+                elif name == "listen" and state.get("reflex_mode"):
+                    result = {"status": "disabled", "utterances": [],
+                              "error": "Reflex Mode disables listen. Act now or yield silently; "
+                                       "new input arrives automatically."}
                 elif name == "listen":
                     result = listen(arguments)
                 else:
