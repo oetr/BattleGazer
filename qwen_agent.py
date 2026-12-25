@@ -699,9 +699,11 @@ LISTEN_TOOL = tool("listen", "Wait briefly for newly finalized speech. A timeout
                    "the user to finish speaking.", {
                        "silence_timeout_ms": {"type": "integer", "minimum": 0, "maximum": 1000}},
                    ["silence_timeout_ms"])
-REUSE_TOOL = tool("reuse_candidate", "Keep the current unexecuted candidate exactly as proposed, including a "
-                  "pending text answer. Use once, alone, instead of regenerating an unchanged response. "
-                  "Does not repeat submitted work.")
+REUSE_TOOL = tool("reuse_candidate", "Keep the pending answer or all unexecuted actions with {}. "
+                  "To keep only some actions, give their numbers in keep. Original order and batch settings "
+                  "are preserved. Use once, alone, never inside run_tools.", {
+                      "keep": {"type": "array", "minItems": 1, "uniqueItems": True,
+                               "items": {"type": "integer", "minimum": 1}}})
 STOP_TOOL = tool("stop_all_tools", "Suspend background tasks and cancel queued calls, desktop jobs, typing, scrolling, motion and key or button holds. "
                  "Use immediately when the user asks to stop, including while tools or batches are running. "
                  "This also cancels remaining calls in this response. Already-sent input cannot be undone; "
@@ -1983,6 +1985,42 @@ def batch_error(steps: list, actions: dict) -> str | None:
     return None
 
 
+class PendingCandidate:
+    """Use the same action numbers for the reconsideration prompt and its reply."""
+
+    def __init__(self, response: dict):
+        self.response = response
+        self.labels: list[str] = []
+        self.groups: list[tuple[dict, dict | None, range]] = []
+        for call in response.get("tool_calls") or []:
+            function = call["function"]
+            batch = None
+            if function.get("name") == "run_tools":
+                try:
+                    args = json.loads(function.get("arguments") or "{}")
+                except (TypeError, ValueError):
+                    args = None
+                if isinstance(args, dict) and isinstance(args.get("calls"), list) and args["calls"]:
+                    batch = args
+            steps = batch["calls"] if batch else [function]
+            first = len(self.labels) + 1
+            numbers = range(first, first + len(steps))
+            self.groups.append((call, batch, numbers))
+            for number, step in zip(numbers, steps):
+                name = step.get("name") if isinstance(step, dict) else None
+                self.labels.append(f"{number}. {name or '?'}")
+
+    def selection(self, arguments: dict) -> set[int]:
+        if not isinstance(arguments, dict) or set(arguments) != {"keep"}:
+            raise ValueError("expected {} or a keep list")
+        keep = arguments["keep"]
+        if (not isinstance(keep, list) or not keep
+                or any(type(n) is not int or not 1 <= n <= len(self.labels) for n in keep)
+                or len(set(keep)) != len(keep)):
+            raise ValueError("keep must list distinct pending action numbers")
+        return set(keep)
+
+
 def tool_call_signature(call: dict[str, object]) -> tuple[str, str]:
     function = call.get("function", {})
     name = str(function.get("name", ""))
@@ -2264,7 +2302,25 @@ def run_turn(messages: list[dict[str, object]],
             messages.extend(pending_screenshots)
             pending_screenshots.clear()
 
-    def request_response(prompt, candidate=None):
+    def reuse_candidate(candidate: PendingCandidate, arguments: dict):
+        if arguments == {}:
+            return candidate.response, "reused the pending candidate"
+        keep = candidate.selection(arguments)
+        selected = []
+        for call, batch, numbers in candidate.groups:
+            if keep.isdisjoint(numbers):
+                continue
+            if batch and not keep.issuperset(numbers):
+                steps = [step for n, step in zip(numbers, batch["calls"]) if n in keep]
+                raw = json.dumps(dict(batch, calls=steps), ensure_ascii=False, separators=(",", ":"))
+                filtered = dict(call, function=dict(call["function"], arguments=raw))
+                if not call.get("id"):
+                    anonymous_event_ids[id(filtered)] = event_identity(call)
+                call = filtered
+            selected.append(call)
+        return dict(candidate.response, tool_calls=selected), f"reused {len(keep)} of {len(candidate.labels)} pending actions"
+
+    def request_response(prompt, candidate: PendingCandidate | None = None):
         tools = model_profile.tools
         if candidate is not None:
             tools = [*tools, REUSE_TOOL]
@@ -2281,12 +2337,10 @@ def run_turn(messages: list[dict[str, object]],
         try:
             if candidate is None or len(returned) != 1 or (response.get("content") or "").strip():
                 raise ValueError("expected a single decision about a pending candidate")
-            if json.loads(controls[0]["function"].get("arguments", "{}")) != {}:
-                raise ValueError("expected an empty object")
+            return reuse_candidate(candidate, json.loads(controls[0]["function"].get("arguments", "{}")))
         except (TypeError, ValueError) as exc:
             print(f"[reconsider] rejected reuse_candidate: {exc}", flush=True)
             return {"content": ""}, "discarded invalid reuse decision"
-        return candidate, "reused the pending candidate"
 
     def reconsider(candidate: dict[str, object], unexecuted: list[dict[str, object]]) -> dict[str, object]:
         nonlocal reconsidered_ids
@@ -2296,11 +2350,16 @@ def run_turn(messages: list[dict[str, object]],
         if candidate.get("tool_calls"):
             candidate_copy["tool_calls"] = unexecuted
         text_only = not candidate.get("tool_calls") and (candidate.get("content") or "").strip()
-        reusable = not permissions_paused and (unexecuted or text_only)
+        reusable = None
         instruction = model_profile.reconsideration
-        if reusable:
+        if not permissions_paused and (unexecuted or text_only):
+            reusable = PendingCandidate(candidate_copy)
             instruction += (" If the new input leaves the pending work unchanged, return only "
                             "reuse_candidate({}) instead of copying the calls or answer. Respect corrections.")
+            if reusable.labels:
+                instruction += (' To keep a subset, return only reuse_candidate({"keep":[1,2]}) with the '
+                                'desired numbers. Each run_tools step counts separately.\n\n'
+                                'UNEXECUTED ACTIONS:\n' + '\n'.join(reusable.labels))
         print("[reconsider] PAUSING before executing pending work", flush=True)
         print(f"[reconsider] candidate calls: {describe_tool_calls(unexecuted)}", flush=True)
         if not unexecuted and candidate.get("content"):
@@ -2322,7 +2381,7 @@ def run_turn(messages: list[dict[str, object]],
         if attachments:
             reconsideration["content"] = [{"type": "text", "text": reconsideration["content"]}, *attachments]
         print("[reconsider] sending conversation + live input + candidate to LLM", flush=True)
-        response, decision = request_response([*next_prompt(), reconsideration], candidate_copy if reusable else None)
+        response, decision = request_response([*next_prompt(), reconsideration], reusable)
         returned_calls = list(response.get("tool_calls") or [])
         if decision is None:
             if unexecuted and list(map(tool_call_signature, unexecuted)) == list(map(tool_call_signature, returned_calls)):

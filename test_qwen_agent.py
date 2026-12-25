@@ -796,6 +796,67 @@ class QwenAgentTests(unittest.TestCase):
                          ["proposed", "running", "completed"])
         self.assertNotIn("tool-decision", [e["id"] for e in events])
 
+    def test_selective_reuse_keeps_order_and_batch_settings_without_copying_python(self):
+        typed, history, actions, events = [], [], [], []
+        metrics = qwen_agent.TurnMetrics()
+        script = dict(purpose="Checking totals", code="print('sample total')\n" * 100)
+        steps = [dict(name="desktop_state", arguments={}),
+                 dict(name="click", arguments=dict(button="left")),
+                 dict(name="run_python", arguments=script)]
+
+        def call(identifier, name, **args):
+            return dict(id=identifier, function=dict(name=name, arguments=json.dumps(args)))
+
+        batch = call("plan", "run_tools", mode="sequential", delay_ms=1, calls=steps)
+
+        def ask(messages, tools):
+            if metrics.model_requests == 1:
+                typed.append(dict(id="edit", text="Skip both clicks."))
+                return dict(tool_calls=[call("check", "worker_status"), batch, call("drop", "click", button="right")])
+            if metrics.model_requests == 2:
+                prompt = messages[-1]["content"]
+                self.assertIn("Skip both clicks.", messages[-2]["content"])
+                self.assertIn("4. run_python", prompt)
+                return dict(tool_calls=[call("choice", "reuse_candidate", keep=[4, 1, 2])])
+            return dict(role="assistant", content="Done.")
+
+        def desktop(name, args):
+            actions.append((name, args))
+            return dict(ok=True)
+
+        with redirect_stdout(StringIO()) as log:
+            run_turn(history, ask, desktop, max_calls=3, python_mode="observe", metrics=metrics,
+                     take_typed_messages=lambda: [typed.pop()] if typed else [], on_conversation_event=events.append)
+        self.assertEqual(actions, [("worker_status", {}), ("desktop_state", {}), ("run_python", script)])
+        self.assertEqual(metrics.model_requests, 3)
+        self.assertNotIn("sample total", log.getvalue())
+        calls = [c for m in history for c in m.get("tool_calls", [])]
+        self.assertEqual([c["id"] for c in calls], ["check", "plan"])
+        self.assertEqual(json.loads(calls[1]["function"]["arguments"]),
+                         dict(mode="sequential", delay_ms=1, calls=[steps[0], steps[2]]))
+        self.assertEqual(json.loads(batch["function"]["arguments"])["calls"], steps)
+        self.assertEqual([e["status"] for e in events if e["id"] == "tool-drop"], ["proposed", "cancelled"])
+        self.assertEqual([e["status"] for e in events if e["id"] == "tool-plan"],
+                         ["proposed", "running", "completed"])
+
+    def test_submitted_batch_steps_are_not_numbered_again(self):
+        voice, actions = FakeVoice(), []
+        steps = [dict(name="thinking_about", arguments=dict(message="Checking")),
+                 dict(name="desktop_state", arguments={})]
+        plan = dict(id="plan", function=dict(name="run_tools", arguments=json.dumps(dict(mode="sequential", calls=steps))))
+        pending = dict(id="status", function=dict(name="worker_status", arguments="{}"))
+        skip = dict(id="skip", function=dict(name="click", arguments='{"button":"left"}'))
+        reuse = dict(id="choice", function=dict(name="reuse_candidate", arguments='{"keep":[1]}'))
+        replies = iter([dict(tool_calls=[plan, pending, skip]), dict(tool_calls=[reuse]), dict(content="Done.")])
+
+        def desktop(name, args):
+            actions.append(name)
+            return dict(ok=True)
+
+        run_turn([], lambda *_: next(replies), desktop, voice=voice, max_calls=3,
+                 on_thinking=lambda _: voice.add("Keep the status check but skip the click."))
+        self.assertEqual(actions, ["desktop_state", "worker_status"])
+
     def test_speech_between_calls_reconsiders_only_remaining_work(self) -> None:
         voice = FakeVoice()
         requests = []
