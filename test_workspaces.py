@@ -117,6 +117,39 @@ class WorkspaceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             b.workers.start(worker)
 
+    def test_focus_blocks_main_without_suspending_workers_or_layout(self):
+        from voice_input import VoiceInput
+        self.prepare_session()
+        d, b = self.desktop, self.bridge
+        d.switch_workspace('Live', new_brief='')
+        worker = b.workers.configure(dict(name='Helper', prompt='Suggest'))
+        b.workers.start(worker)
+        d._refresh_voice_snapshot = Mock()
+        d.voice = VoiceInput(on_transcription=d._apply_voice_update)
+        d.microphone = Mock()
+        b.permissions.enable_microphone()
+        d.submit_typed_message('old')
+        current = b.generation
+        with unittest.mock.patch.object(d.tasks, 'suspend') as suspend:
+            b.set_focus(True)
+            self.assertTrue(self.send('agent_state')['stopped'])
+            self.assertNotEqual(current, b.generation)
+            for command in ('stop_all_tools', 'permission_status', 'speech_events', 'take_typed_messages'):
+                self.assertTrue(self.send(command, generation=b.generation)['cancelled'])
+            self.assertFalse(b.cancelled.is_set())
+            d.voice._finalize('Only the helper hears this')
+            self.assertIn('Only the helper hears this', worker.messages()[-1]['content'])
+            self.assertEqual(len(d.conversation_history), 1)
+            b.set_focus(False)
+            suspend.assert_not_called()
+        self.assertFalse(d.voice.events_since(0) or d.take_typed_messages())
+        d.voice._finalize('Both hear this')
+        d.voice.acknowledge(d.voice.revision)
+        self.assertIn('Both hear this', worker.messages()[-1]['content'])
+        self.assertFalse(self.send('agent_state')['stopped'])
+        b.pause_permissions(True)
+        self.assertFalse(worker.active)
+
     def test_native_worker_capture_contract_is_fixed_and_revocable(self):
         self.prepare_session()
         d, b = self.desktop, self.bridge

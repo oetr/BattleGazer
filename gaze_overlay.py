@@ -477,6 +477,7 @@ class DesktopControlBridge(QObject):
         self.job_done.connect(self.finish_job, Qt.ConnectionType.QueuedConnection)
         self.lock = Lock()
         self.stopped = False
+        self.focus = False
         self.permission_cutoff = 0
         self.workspace = None
         self.session = uuid.uuid4().hex
@@ -543,11 +544,36 @@ class DesktopControlBridge(QObject):
             old.layers.clear()
             staged.bind_permissions()
             self.workspace = workspace
+            self.focus = False
             self.session = uuid.uuid4().hex
             self.permission_cutoff = time.monotonic_ns()
             # A turn-local stop_all_tools is paired with a resume from the now-expired generation.
             if not (self.stopped or self.permissions.paused):
                 self.cancelled = Event()
+
+    def set_focus(self, enabled):
+        """Native only. Invalidate the main turn, not the live task cancellation token."""
+        if self.focus == enabled:
+            return
+        if not self.workspace or self.profile is not ToolProfile.DESKTOP or self.stopped:
+            raise ValueError('Focus requires an active desktop workspace')
+        with self.lock:
+            self.focus = enabled
+            self.generation = uuid.uuid4().hex
+            self.permission_cutoff = time.monotonic_ns()
+        desktop = self.controller.desktop
+        desktop.take_typed_messages()
+        if desktop.voice is not None:
+            desktop.voice.set_main_delivery(not enabled)
+        if self.active_job is not None:
+            self.finish_job(self.active_job, dict(ok=False, cancelled=True))
+        for device, grant in list(self.access.holders.items()):
+            if grant.request.owner == AGENT:
+                self.access.release(device)
+        from local_tasks import EventQueue
+        self.tasks.events = EventQueue()
+        self.tasks.read_mail(AGENT)
+        desktop.conversation_window.set_focus_mode(enabled)
 
     def pause_permissions(self, paused):
         """Native only. Invalidate in-flight turns without stopping chat or microphone input."""
@@ -920,12 +946,15 @@ class DesktopControlBridge(QObject):
             terminal_tool = event.get('type') == 'tool' and event.get('status') in ('completed', 'failed', 'cancelled')
             response = None
             if command == "agent_state":
-                response = {"ok": True, "stopped": self.stopped, "generation": self.generation, "session": self.session,
+                response = {"ok": True, "stopped": self.stopped or self.focus, "focus": self.focus,
+                            "generation": self.generation, "session": self.session,
                             "profile": self.profile.value, "permissions_paused": self.permissions.paused}
                 if self.workspace:
                     response['workspace'] = self.workspace
                 if self.python_mode:
                     response["python_sandbox"] = self.python_mode
+            elif self.focus and not (command == 'conversation_window' and 'generation' not in request):
+                response = dict(ok=False, cancelled=True)
             elif command == 'conversation_event' and request.get('session', self.session) != self.session:
                 response = dict(ok=False, cancelled=True)
             elif self.workspace and stale and not (terminal_tool and request.get('session') == self.session):
@@ -1338,7 +1367,7 @@ class DesktopSocketServer:
                         request = json.loads(line)
                         with self.bridge.lock:
                             generation, cancelled = self.bridge.generation, self.bridge.cancelled
-                            if (isinstance(request, dict) and request.get("command") == "stop_all_tools"
+                            if (not self.bridge.focus and isinstance(request, dict) and request.get("command") == "stop_all_tools"
                                     and request.get("generation", generation) == generation):
                                 cancelled.set()
                         envelope = {"request": request, "posted": posted, "done": Event(), "expired": Event(),
@@ -1994,6 +2023,8 @@ class OverlayApplication:
         self.overlay.clear_flash()
         self.voice_updates.epoch += 1
         self.set_microphone_muted(True)
+        if self.voice is not None:
+            self.voice.set_main_delivery(True)
         self.clear_pending_input()
         self.conversation_metadata_state.clear()
         self.conversation_window.reset_workspace(name, self.tasks, not bridge.stopped)
@@ -2089,7 +2120,9 @@ class OverlayApplication:
             self.conversation_window.set_microphone_state(self.current_microphone_state())
             return
         if self.control_bridge.permissions.get(AGENT, 'microphone'):
-            self.conversation_event({"event": update})
+            self.control_bridge.workers.receive('mic', update)
+            if not self.control_bridge.focus and not update.get('worker_only'):
+                self.conversation_event({"event": update})
 
     def _microphone_state_changed(self, state: str) -> None:
         if state not in ("ActiveState", "IdleState"):
@@ -2214,7 +2247,7 @@ class OverlayApplication:
                 self.voice._events.clear()
 
     def submit_typed_message(self, text: str) -> None:
-        if self.control_bridge.stopped:
+        if self.control_bridge.stopped or self.control_bridge.focus:
             return
         text = text.strip()
         if text:

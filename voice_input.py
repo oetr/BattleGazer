@@ -110,6 +110,8 @@ class VoiceInput:
         self._utterance_number = 0
         self._legacy_transcription_id: str | None = None
         self._audio_generation = -1
+        self._main_delivery = True
+        self._private_drafts = set()
         if muted:
             self._muted.set()
 
@@ -144,6 +146,16 @@ class VoiceInput:
     def acknowledge(self, revision: int) -> None:
         with self._lock:
             self._events = [event for event in self._events if event.revision > revision]
+
+    def set_main_delivery(self, enabled):
+        """The Qt transcript signal also feeds workers, independently of the main agent's queue."""
+        with self._lock:
+            self._main_delivery = enabled
+            self._events.clear()
+            # A draft can span the transition out of Focus. Don't replay it to the main agent.
+            self._private_drafts.update(identifier for identifier, _ in self._transcription_drafts.values())
+            if self._paused_fragment:
+                self._private_drafts.add(self._paused_fragment[0])
 
     def _log(self, message: str, always: bool = False) -> None:
         if self.debug or always:
@@ -321,6 +333,11 @@ class VoiceInput:
                 self._log(f"voice state callback failed: {exc}")
 
     def _notify_transcription(self, event: dict[str, object]) -> None:
+        with self._lock:
+            if not self._main_delivery or event['id'] in self._private_drafts:
+                event = dict(event, worker_only=True)
+            if event['status'] in ('clear', 'final'):
+                self._private_drafts.discard(event['id'])
         if self._transcription_callback is not None:
             try:
                 result = self._transcription_callback(event)
@@ -470,10 +487,11 @@ class VoiceInput:
             self._revision += 1
             event_id = event_id or f"voice-draft-{self._utterance_number + 1}"
             start_ms, end_ms, silence_before_ms = timing or (None, None, None)
-            self._events.append(_QueuedSpeech(
-                self._revision, text, event_id=event_id, start_ms=start_ms, end_ms=end_ms,
-                silence_before_ms=silence_before_ms, **snapshot,
-            ))
+            if self._main_delivery and event_id not in self._private_drafts:
+                self._events.append(_QueuedSpeech(
+                    self._revision, text, event_id=event_id, start_ms=start_ms, end_ms=end_ms,
+                    silence_before_ms=silence_before_ms, **snapshot,
+                ))
             revision = self._revision
             if transcription_key is not None:
                 self._transcription_drafts.pop(transcription_key, None)

@@ -387,6 +387,7 @@ def create_conversation_window(history: ConversationHistory, settings: object,
         def __init__(self) -> None:
             super().__init__()
             self.setWindowTitle("BattleGazer — Conversation")
+            self.focus_mode = False
             self.setMinimumSize(480, 400)
             self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
 
@@ -557,6 +558,7 @@ def create_conversation_window(history: ConversationHistory, settings: object,
             self._load_history()
 
         def reset_workspace(self, name, tasks, enabled):
+            self.focus_mode = False
             self.panels.dismiss()
             self.workspace_panel.clear_page()
             history.clear()
@@ -656,6 +658,10 @@ def create_conversation_window(history: ConversationHistory, settings: object,
                 set_agent_enabled(enabled)
             self.set_agent_enabled(enabled)
 
+        def set_focus_mode(self, enabled):
+            self.focus_mode = enabled
+            self.set_agent_enabled(self.agent_toggle_button.isChecked())
+
         def set_agent_enabled(self, enabled: bool) -> None:
             self.agent_toggle_button.setChecked(enabled)
             self.agent_toggle_button.setText("■ Stop" if enabled else "▶ Start")
@@ -664,14 +670,16 @@ def create_conversation_window(history: ConversationHistory, settings: object,
                 "Stop model work and suspend background tasks" if enabled
                 else "Resume the agent; suspended tasks stay suspended"
             )
-            self.message_input.setEnabled(enabled)
-            self.send_button.setEnabled(enabled)
+            self.message_input.setEnabled(enabled and not self.focus_mode)
+            self.send_button.setEnabled(enabled and not self.focus_mode)
             self.microphone_button.setEnabled(enabled)
             self.reset_agent_activity()
 
         def reset_agent_activity(self) -> None:
             self._python_activity = None
             self._status_label = "● Ready" if self.agent_toggle_button.isChecked() else "■ Stopped"
+            if self.focus_mode and self.agent_toggle_button.isChecked():
+                self._status_label = 'Focus · main agent off'
             self._render_agent_status()
 
         def _submit_message(self) -> None:
