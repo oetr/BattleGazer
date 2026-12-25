@@ -128,7 +128,7 @@ class DesktopAccess:
         self.refresh_inputs(replacing=event == 'Replaced')
         self.updated(owner, kind, event)
 
-    def refresh_inputs(self, *, replacing=False, starting=None):
+    def refresh_inputs(self, *, replacing=False, starting=None, restore_main=False):
         p, tasks = self.store, self.bridge.tasks
         if p.paused or starting is None and not any(k in INPUT and g.enabled for (_, k), g in p.grants.items()):
             if not replacing:
@@ -139,7 +139,7 @@ class DesktopAccess:
         for (owner, kind), g in p.grants.items():
             if kind not in ('keyboard_read', 'mouse_read') or p.get(owner, kind) is not g:
                 continue
-            if owner == AGENT and self.bridge.focus:
+            if owner == AGENT and self.bridge.focus and not restore_main:
                 continue
             if owner == AGENT or owner in streams:
                 active.append(g)

@@ -478,7 +478,6 @@ class DesktopControlBridge(QObject):
         self.job_done.connect(self.finish_job, Qt.ConnectionType.QueuedConnection)
         self.lock = Lock()
         self.stopped = False
-        self.focus = False
         self.permission_cutoff = 0
         self.workspace = None
         self.session = uuid.uuid4().hex
@@ -527,6 +526,8 @@ class DesktopControlBridge(QObject):
             print(f'{exc}; using Ask as needed', file=sys.stderr, flush=True)
 
     def activate_workspace(self, workspace, staged):
+        if self.permissions.privacy.changing:
+            raise RuntimeError('Finish changing Focus before switching workspaces')
         with self.lock:
             self.generation = uuid.uuid4().hex
             old = self.tasks
@@ -546,45 +547,54 @@ class DesktopControlBridge(QObject):
             old.layers.clear()
             staged.bind_permissions()
             self.workspace = workspace
-            self.focus = False
             self.session = uuid.uuid4().hex
             self.permission_cutoff = time.monotonic_ns()
             # A turn-local stop_all_tools is paired with a resume from the now-expired generation.
             if not (self.stopped or self.permissions.paused):
                 self.cancelled = Event()
 
+    @property
+    def focus(self):
+        return self.permissions.privacy.private
+
     def set_focus(self, enabled):
-        """Native only. Invalidate the main turn, not the live task cancellation token."""
+        """Close main delivery first; only commit a prepared public view."""
         if self.focus == enabled:
             return
         if not self.workspace or self.profile is not ToolProfile.DESKTOP or self.stopped:
             raise ValueError('Focus requires an active desktop workspace')
-        with self.lock:
-            if self.cancelled.is_set() and not self.permissions.paused:
-                # The socket may have signalled Stop before Qt receives it. Finish the
-                # stop here: both that command and its paired Resume will become stale.
-                if not self.stop_tools():
-                    raise RuntimeError('Input release pending. Try changing Focus again in a moment.')
-                self.cancelled = Event()
-            self.focus = enabled
-            self.generation = uuid.uuid4().hex
-            self.permission_cutoff = time.monotonic_ns()
         desktop = self.controller.desktop
-        desktop.take_typed_messages()
-        if desktop.voice is not None:
-            desktop.voice.set_main_delivery(not enabled)
-        self.workers.set_focus(enabled)
-        if self.active_job is not None:
-            self.finish_job(self.active_job, dict(ok=False, cancelled=True))
-        for device, grant in list(self.access.holders.items()):
-            if grant.request.owner == AGENT:
-                self.access.release(device)
-        from local_tasks import EventQueue
-        self.tasks.events = EventQueue()
-        self.tasks.bus.discard_pending(AGENT)
-        desktop.conversation_window.set_focus_mode(enabled)
-        # Drop the main agent's input queues, not the live layouts' subscriptions.
-        self.access.refresh_inputs()
+        with self.permissions.privacy.transition(enabled):
+            with self.lock:
+                self.generation = uuid.uuid4().hex
+                self.permission_cutoff = time.monotonic_ns()
+                if self.cancelled.is_set() and not self.permissions.paused:
+                    # The socket may have signalled Stop before Qt receives it.
+                    if not self.stop_tools():
+                        raise RuntimeError('Input release pending. Try changing Focus again in a moment.')
+                    self.cancelled = Event()
+            if desktop.voice is not None:
+                desktop.voice.set_main_delivery(False)
+            desktop.take_typed_messages()
+            if self.active_job is not None:
+                self.finish_job(self.active_job, dict(ok=False, cancelled=True))
+            for device, grant in list(self.access.holders.items()):
+                if grant.request.owner == AGENT:
+                    self.access.release(device)
+            # Always detach old readers, even on a retry after partial preparation.
+            self.access.refresh_inputs()
+            if not enabled:
+                self.workers.prepare_public_audio()
+                self.access.refresh_inputs(restore_main=True)
+            desktop.conversation_window.set_focus_mode(enabled)
+            from local_tasks import EventQueue
+            self.tasks.events = EventQueue()
+            self.tasks.bus.discard_pending(AGENT)
+            if not enabled:
+                if desktop.voice is not None:
+                    desktop.voice.set_main_delivery(True)
+                self.generation = uuid.uuid4().hex
+                self.permission_cutoff = time.monotonic_ns()
 
     def pause_permissions(self, paused):
         """Native only. Invalidate in-flight turns without stopping chat or microphone input."""

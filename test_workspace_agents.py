@@ -142,7 +142,7 @@ class WorkerTests(unittest.TestCase):
         w.probe()
         w.receive('mic', speech('Next turn', key='two'))
         wait_for_reply()
-        self.assertTrue(w.probed and w.pending)
+        self.assertTrue(w.probed and w.memory.pending)
         message, = requests[1]['messages']
         self.assertEqual(message['role'], 'user')
         self.assertIsInstance(message['content'], str)

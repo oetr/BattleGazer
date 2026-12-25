@@ -115,7 +115,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertFalse(worker.active)
         restored = b.workers.items['Ideas']
         self.assertEqual(restored.spec, worker.spec)
-        self.assertFalse(restored.active or restored.history or restored.brief)
+        self.assertFalse(restored.active or restored.history or restored.memory.brief)
         with self.assertRaises(ValueError):
             b.workers.start(worker)
 
@@ -452,6 +452,44 @@ class WorkspaceTests(unittest.TestCase):
         b.workers.delegate(['codex'], ['mic', 'system'])
         self.assertFalse(read(reply=last['reply'])['ok'])
 
+    def test_failed_focus_transitions_stay_closed_and_retry_without_replaying_work(self):
+        from task_messages import Route
+        from voice_input import VoiceInput
+        _, (worker,) = self.linked_workers('A')
+        d, b = self.desktop, self.bridge
+        d.voice = VoiceInput(on_transcription=d._apply_voice_update)
+        d._refresh_voice_snapshot = Mock()
+        d.microphone = Mock()
+        b.permissions.enable_microphone()
+        b.tasks.bus.connect(Route('timer', AGENT, delivery='immediate'))
+
+        def fail(*args, **kwargs):
+            self.assertTrue(self.send('agent_state')['stopped'])
+            self.assertTrue(self.send('take_task_events', generation=b.generation)['cancelled'])
+            raise RuntimeError('interrupted')
+
+        with unittest.mock.patch.object(d, 'take_typed_messages', side_effect=fail):
+            with self.assertRaisesRegex(RuntimeError, 'interrupted'):
+                b.set_focus(True)
+        self.assertTrue(b.focus)
+        for owner, method in [(d, 'take_typed_messages'), (b.access, 'refresh_inputs'),
+                              (d.microphone, 'restart_capture'), (d.conversation_window, 'set_focus_mode')]:
+            with self.subTest(stage=method):
+                b.tasks.bus.send('timer', dict(id=AGENT, message=dict(text='Private mail')))
+                with unittest.mock.patch.object(owner, method, side_effect=fail):
+                    with self.assertRaisesRegex(RuntimeError, 'interrupted'):
+                        b.set_focus(False)
+                self.assertTrue(b.focus and worker.active)
+                self.assertTrue(self.send('task_receive', arguments={}, generation=b.generation)['cancelled'])
+                d.voice._finalize('Private audio')
+                self.assertFalse(d.voice.events_since(0))
+                self.assertIn('Private audio', str(worker.messages()))
+                b.set_focus(False)
+                self.assertFalse(b.focus)
+                self.assertNotIn('Private', str(worker.messages()))
+                self.assertFalse(self.send('take_task_events', generation=b.generation).get('messages'))
+                b.set_focus(True)
+
     def test_focus_discards_all_main_mail_without_dropping_task_mail_or_routes(self):
         from task_messages import MAX_PENDING, Route
         self.prepare_session()
@@ -522,7 +560,7 @@ class WorkspaceTests(unittest.TestCase):
         workers.start(late)
         d.application.processEvents()
         for worker in (restarted, late):
-            self.assertFalse(worker.pending)
+            self.assertFalse(worker.memory.pending)
             self.assertEqual(len(worker.messages()), 1)
 
         for voice in (d.voice, feed.voice):
@@ -1133,7 +1171,7 @@ def on_frame(ctx):
         panel.scroll.findChild(QPlainTextEdit).setPlainText('Private notes')
         self.click('Share briefing')
         self.assertIn('Private notes', [m['content'] for m in a.messages()])
-        self.assertFalse(other.history or other.brief or d.conversation_history)
+        self.assertFalse(other.history or other.memory.brief or d.conversation_history)
         self.click('Show window')
         self.assertTrue(a.window.isVisible())
         self.click('Hide')
@@ -1184,7 +1222,7 @@ def on_frame(ctx):
             self.assertCountEqual([m['content'] for m in worker.messages()[1:]], ['system: From the call', 'mic: From me'])
             self.assertFalse(d.voice.events_since(0) or d.conversation_history)
             self.click('Mute all audio')
-            self.assertTrue(d.voice.muted and feed.muted and worker.active and worker.pending)
+            self.assertTrue(d.voice.muted and feed.muted and worker.active and worker.memory.pending)
             self.assertIsNone(feed.process)
             self.click('Resume audio')
             self.assertFalse(d.voice.muted or feed.muted)

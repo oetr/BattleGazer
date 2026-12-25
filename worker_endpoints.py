@@ -21,6 +21,7 @@ class ModelConnection:
     def __init__(self, run, complete, failed):
         run.require()
         self.run = run
+        self.scope = run.root.store.privacy.scope
         self.process = process = QProcess()
         process.setStandardErrorFile(QProcess.nullDevice())
 
@@ -47,6 +48,8 @@ class ModelConnection:
 
     def submit(self, messages):
         self.run.require()
+        if self.scope is not self.run.root.store.privacy.scope:
+            raise PermissionError('Model connection belongs to another privacy scope')
         packet = dict(backend=self.run.backend, model=self.run.model, messages=messages)
         if self.process is None or self.process.write(json.dumps(packet).encode() + b'\n') < 0:
             raise OSError('Model pipe closed')
@@ -95,10 +98,25 @@ def capture_image(bridge, run):
 class WorkerLinks:
     """One graph per delegation. A run, not a reusable worker name, owns each route."""
 
-    def __init__(self, delegation):
+    def __init__(self, delegation, privacy):
         self.delegation = delegation
+        self.privacy = privacy
+        self.scope = privacy.scope
         self._bus = MessageBus()
         self._runs = {}
+
+    def connection(self, run):
+        run.require()
+        if self._runs.get(run.owner) is not run:
+            raise PermissionError('Worker mailbox closed')
+        if self.scope is not self.privacy.scope:
+            # Preserve approved links, never the old inboxes or receipts.
+            fresh = MessageBus()
+            for route in self._bus.approved:
+                fresh.connect(route)
+            self._bus = fresh
+            self.scope = self.privacy.scope
+        return self._bus
 
     def open(self, run):
         run.require()
@@ -153,29 +171,22 @@ class Mailbox:
     def close(self):
         self._links.close(self.run)
 
-    def _connection(self):
-        self.run.require()
-        if self._links._runs.get(self.run.owner) is not self.run:
-            raise PermissionError('Worker mailbox closed')
-        return self._links._bus
-
     def assign(self, text):
-        return self._connection().send(AGENT, dict(id=self.run.owner, message=dict(text=text)))
+        if self._links.privacy.private:
+            raise PermissionError('Assignments unavailable in Focus')
+        return self._links.connection(self.run).send(AGENT, dict(id=self.run.owner, message=dict(text=text)))
 
     def pending(self):
-        box = self._connection().boxes.get(self.run.owner)
+        box = self._links.connection(self.run).boxes.get(self.run.owner)
         return bool(box and box.pending)
 
     def receive(self):
-        bus = self._connection()
+        bus = self._links.connection(self.run)
         messages = bus.read(self.run.owner)
         return messages, bus.dispatch(self.run.owner, messages)
 
-    def discard(self):
-        self._connection().discard_pending(self.run.owner)
-
     def forward(self, dispatch, name, text):
-        bus = self._connection()
+        bus = self._links.connection(self.run)
         if not self._links.targets(self.run.owner):
             return
         excerpt = text if len(text) <= FORWARD_CHARS else text[:FORWARD_CHARS - 1] + '…'

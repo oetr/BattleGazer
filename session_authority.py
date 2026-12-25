@@ -1,7 +1,52 @@
 """Non-persistent authority. Only the current Permissions root can issue live runs."""
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+from enum import Enum, auto
 import time
+
+
+class Phase(Enum):
+    PUBLIC = auto()
+    ENTERING = auto()
+    FOCUS = auto()
+    LEAVING = auto()
+
+
+class Privacy:
+    """Independent of grants: revoking permissions must never end Focus."""
+
+    def __init__(self):
+        self.phase = Phase.PUBLIC
+        self.scope = object()
+        self.public_since_ns = 0
+
+    @property
+    def private(self):
+        return self.phase is not Phase.PUBLIC
+
+    @property
+    def changing(self):
+        return self.phase in (Phase.ENTERING, Phase.LEAVING)
+
+    @contextmanager
+    def transition(self, entering):
+        if self.changing:
+            raise RuntimeError('Focus transition in progress')
+        if entering:
+            self.phase = Phase.ENTERING
+            self.scope = object()
+        else:
+            self.phase = Phase.LEAVING
+        try:
+            yield
+            if not entering:
+                self.scope = object()
+                self.public_since_ns = time.monotonic_ns()
+                self.phase = Phase.PUBLIC
+        finally:
+            if self.changing:
+                self.phase = Phase.FOCUS
 
 
 @dataclass(frozen=True, eq=False)

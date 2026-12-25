@@ -53,6 +53,18 @@ def worker_spec(raw):
     return spec
 
 
+class WorkerMemory:
+    """Only settled public turns and the public briefing can seed a new scope."""
+
+    def __init__(self, scope, public=None):
+        self.scope = scope
+        self.brief = public.brief if public else ''
+        self.context = public.context.copy() if public else deque(maxlen=128)
+        self.drafts = {}
+        self.interrupted = deque(maxlen=16)
+        self.pending = self.pending_final = False
+
+
 class Worker:
     def __init__(self, spec, *, clock=time.monotonic):
         self.spec = worker_spec(spec)
@@ -66,13 +78,11 @@ class Worker:
         self.dispatch = None
         self.last_stop = None
         self.error = ''
+        self.privacy = self.request_scope = None
         self.reset_context(None)
-        self.drafts = {}
-        self.interrupted = deque(maxlen=16)
         self.received = self.published = self.started = None
         self.probing = self.probed = False
         self.next_request = 0
-        self.pending = self.pending_final = False
         self.obsolete = False
         self.inflight = {}
 
@@ -80,11 +90,16 @@ class Worker:
         # A linked reply may contain inputs not listed in this worker's own spec.
         # Keep the native scrollback, but never reuse model data across approvals.
         self.context_grant = grant
-        self.brief = ''
-        self.context = deque(maxlen=128)
+        self._public = self._memory = WorkerMemory(None)
         self.replies = deque(maxlen=32)
-        self.public_snapshot = None
-        self.private_request = False
+
+    @property
+    def memory(self):
+        if self.privacy and self._memory.scope is not self.privacy.scope:
+            self._memory = WorkerMemory(self.privacy.scope, self._public)
+            if not self.privacy.private:
+                self._public = self._memory
+        return self._memory
 
     @property
     def active(self):
@@ -96,7 +111,7 @@ class Worker:
 
     @property
     def queued(self):
-        return self.active and (self.pending or bool(self.mail and self.mail.pending()))
+        return self.active and (self.memory.pending or bool(self.mail and self.mail.pending()))
 
     @property
     def status(self):
@@ -133,12 +148,13 @@ class Worker:
             self.mail.close()
             self.mail = None
             self.dispatch = None
-        self.pending = self.pending_final = False
+        memory = self.memory
+        memory.pending = memory.pending_final = False
         self.probing = self.probed = False
-        self.started = None
+        self.started = self.request_scope = None
         self.error = error
-        self.drafts.clear()
-        self.interrupted.clear()
+        memory.drafts.clear()
+        memory.interrupted.clear()
         self.inflight.clear()
         if self.model:
             self.model.close()
@@ -149,6 +165,7 @@ class Worker:
         if run.owner != self.owner or self.run or (run.delegation is not None) != (mail is not None):
             raise PermissionError('Invalid worker run')
         self.run = run
+        self.privacy = run.root.store.privacy
         parent = run.delegation or run.root
         if self.context_grant is not parent:
             self.reset_context(parent)
@@ -160,25 +177,9 @@ class Worker:
         if self.window is not None:
             self.window.publish(event)
 
-    def set_focus(self, enabled):
-        # A later answer could quote private turns, even if the private replies
-        # themselves were hidden. Restore the pre-Focus model context on exit.
-        if enabled and self.public_snapshot is None:
-            self.public_snapshot = self.context.copy(), self.brief
-            if self.started is not None:
-                self.private_request = True
-        elif not enabled and self.public_snapshot is not None:
-            self.context, self.brief = self.public_snapshot
-            self.public_snapshot = None
-            if self.mail and self.active:
-                self.mail.discard()
-                self.dispatch = None
-            self.drafts.clear()
-            self.interrupted.clear()
-            self.inflight.clear()
-            self.pending = self.pending_final = False
-
     def read_reply(self, reply=None, offset=0):
+        if self.privacy is None or self.privacy.private:
+            raise PermissionError('Replies unavailable in Focus')
         if not self.replies and reply is None:
             return dict(status=self.status, reply=None)
         for i in range(len(self.replies) - 1, -1, -1):
@@ -190,7 +191,8 @@ class Worker:
         raise ValueError('Unknown or expired worker reply')
 
     def briefing(self, text):
-        self.brief = text
+        self.run.require()
+        self.memory.brief = text
         self.publish(text, 'user')
         self.obsolete = True
 
@@ -198,44 +200,47 @@ class Worker:
         if not self.active or source not in self.run.feeds:
             return
         key = (source, event['id'])
+        memory = self.memory
         status, text = event['status'], event['text']
-        if key in self.inflight and not text.startswith(self.inflight[key]):
+        if self.request_scope is memory.scope and key in self.inflight and not text.startswith(self.inflight[key]):
             self.obsolete = True
         if status == 'draft':
-            if not self.spec['drafts'] or self.drafts.get(key) == text:
+            if not self.spec['drafts'] or memory.drafts.get(key) == text:
                 return
-            self.drafts[key] = text
+            memory.drafts[key] = text
         else:
-            self.drafts.pop(key, None)
+            memory.drafts.pop(key, None)
             if status != 'final':
                 return
-            self.context.append(dict(role='user', content=f'{source}: {text}'))
-            self.pending_final = True
+            memory.context.append(dict(role='user', content=f'{source}: {text}'))
+            memory.pending_final = True
         self.received = self.clock()
-        self.pending = True
+        memory.pending = True
 
     def cut_audio(self, source):
         # A mute isn't a correction. Finish accepted work, but never carry the
         # unfinished transcript into subsequent requests as a live draft.
-        for key in list(self.drafts):
+        memory = self.memory
+        for key in list(memory.drafts):
             if key[0] == source:
-                text = self.drafts.pop(key)
-                if self.pending and self.inflight.get(key) != text:
-                    self.interrupted.append((key, text[-16000:]))
+                text = memory.drafts.pop(key)
+                if memory.pending and (self.request_scope is not memory.scope or self.inflight.get(key) != text):
+                    memory.interrupted.append((key, text[-16000:]))
 
     def messages(self):
+        memory = self.memory
         messages = [dict(role='system', content=self.spec['prompt'])]
-        if self.brief:
-            messages.append(dict(role='user', content=self.brief))
+        if memory.brief:
+            messages.append(dict(role='user', content=memory.brief))
         # Bound model context separately from scrollback. Never retain captured images.
         tail, remaining = [], 48000
-        for item in reversed(self.context):
+        for item in reversed(memory.context):
             tail.append(dict(item, content=item['content'][-remaining:]))
             remaining -= len(item['content'])
             if remaining <= 0:
                 break
         messages.extend(reversed(tail))
-        for (feed, _), text in chain(self.interrupted, self.drafts.items()):
+        for (feed, _), text in chain(memory.interrupted, memory.drafts.items()):
             messages.append(dict(role='user', content=f'{feed} (unfinished): {text[-16000:]}'))
         return messages
 
@@ -257,28 +262,31 @@ class Worker:
             return
         if now < self.next_request or not self.queued:
             return
-        self.pending = False
+        memory, run = self.memory, self.run
+        memory.pending = False
         mail, self.dispatch = self.mail.receive() if self.mail else ([], None)
-        if not (mail or self.drafts or self.interrupted or self.pending_final):
+        if not (mail or memory.drafts or memory.interrupted or memory.pending_final):
             return
         for item in mail:
             source = 'Main agent' if item['sender'] == AGENT else 'Worker ' + item['data']['name']
             text = source + ': ' + item['data']['text']
-            self.context.append(dict(role='user', content=text))
+            memory.context.append(dict(role='user', content=text))
             self.publish(text, 'user')
+            if run is not self.run or not run.live or memory is not self.memory:
+                return
             self.received = now
-        self.pending_final = False
+        memory.pending_final = False
         self.obsolete = False
-        self.inflight = self.drafts.copy()
+        self.inflight = memory.drafts.copy()
         messages = self.messages()
-        self.interrupted.clear()
+        memory.interrupted.clear()
         self.request(messages, capture)
 
     def request(self, messages, capture):
         run = self.run
         run.require()
         now = self.clock()
-        self.private_request = self.public_snapshot is not None
+        self.request_scope = self.privacy.scope
         self.started = now
         self.next_request = now + self.spec['interval_ms'] / 1000
         try:
@@ -286,6 +294,12 @@ class Worker:
                 image = capture(self)
                 if self.run is not run or not run.live or self.started != now:
                     return
+                if self.request_scope is not self.privacy.scope:
+                    if not self.privacy.private:
+                        self.started = self.dispatch = None
+                        return
+                    self.request_scope = self.privacy.scope
+                    self.dispatch = None
                 messages.append(dict(role='user', content=[dict(type='image_url', image_url=dict(url=image))]))
             self.send(dict(backend=run.backend, model=run.model, messages=messages))
         except Exception as exc:
@@ -293,6 +307,9 @@ class Worker:
                 self.stop(f'Request failed: {type(exc).__name__}')
 
     def send(self, packet):
+        if self.model and self.model.scope is not self.request_scope:
+            self.model.close()
+            self.model = None
         if self.model is None:
             self.model = ModelConnection(self.run, self.complete, self.stop)
         self.model.submit(packet['messages'])
@@ -311,11 +328,12 @@ class Worker:
                 return
             self.probing, self.probed = False, True
         elif text.strip() and not self.obsolete:
-            self.published = self.clock()
-            if not self.private_request and self.public_snapshot is None:
-                self.replies.append((uuid.uuid4().hex, text))
-            if not self.private_request or self.public_snapshot is not None:
-                self.context.append(dict(role='assistant', content=text))
+            memory = self.memory
+            if self.request_scope is memory.scope:
+                self.published = self.clock()
+                if not self.privacy.private:
+                    self.replies.append((uuid.uuid4().hex, text))
+                memory.context.append(dict(role='assistant', content=text))
                 if dispatch:
                     self.mail.forward(dispatch, self.spec['name'], text)
             self.publish(text)
@@ -338,7 +356,6 @@ class WorkspaceAgents:
         self.items = {}
         self.links = None
         self.system = SystemFeed(self)
-        self.public_since_ns = 0
         self.mic_since_ns = 0
         self.resume_mic = False
 
@@ -354,18 +371,13 @@ class WorkspaceAgents:
         b = self.bridge
         return bool(b.workspace and b.profile is ToolProfile.DESKTOP and not b.stopped and not b.cancelled.is_set())
 
-    def set_focus(self, enabled):
-        for worker in self.items.values():
-            worker.set_focus(enabled)
-        if not enabled:
-            # Discard delayed audio just like an entirely new subscriber.
-            self.public_since_ns = time.monotonic_ns()
-            desktop = self.bridge.controller.desktop
-            if desktop.microphone is not None and self.subscribed('mic'):
-                desktop.microphone.restart_capture()
-            if self.system.voice:
-                self.system.restart_capture()
-                self.system.voice.join_worker(self.public_since_ns)
+    def prepare_public_audio(self):
+        desktop = self.bridge.controller.desktop
+        if desktop.microphone is not None:
+            desktop.microphone.restart_capture()
+        if self.system.voice:
+            self.system.restart_capture()
+            self.system.voice.join_worker(time.monotonic_ns())
 
     def delegate(self, backends, feeds):
         """Native decision, valid for this workspace session only."""
@@ -374,7 +386,7 @@ class WorkspaceAgents:
         self.authority.delegate(backends, feeds)
         # A queued main-agent command must not acquire a replacement delegation.
         self.bridge.generation = uuid.uuid4().hex
-        self.links = WorkerLinks(self.delegation)
+        self.links = WorkerLinks(self.delegation, self.bridge.permissions.privacy)
 
     def revoke_delegation(self):
         self.retire(self.authority.end_runs(delegated_only=True), 'Delegation revoked')
@@ -410,7 +422,7 @@ class WorkspaceAgents:
 
     def clear_drafts(self, source):
         for w in self.items.values():
-            for feed, key in list(w.drafts):
+            for feed, key in list(w.memory.drafts):
                 if feed == source:
                     w.receive(feed, dict(id=key, text='', status='clear'))
 
@@ -562,7 +574,6 @@ class WorkspaceAgents:
                 raise ValueError('Worker changed during start')
             run = root.start(worker.owner, worker.spec, grant)
             worker.start(run, mail=self.links.open(run) if delegated else None)
-            worker.set_focus(b.focus)
             for source in run.feeds:
                 voice = desktop.voice if source == 'mic' else self.system.voice
                 if voice is not None:
@@ -641,7 +652,6 @@ class WorkspaceAgents:
 
     def reset(self, records=()):
         self.authority.end_runs(delegated_only=True)
-        self.public_since_ns = 0
         self.mic_since_ns = 0
         self.resume_mic = False
         self.system.stop()
@@ -662,7 +672,8 @@ class WorkspaceAgents:
     def receive(self, source, event):
         # Qt can deliver speech after a Start, including a restart of the same worker.
         utterance_ns = event.pop('_utterance_ns', 0)
-        if utterance_ns <= self.public_since_ns or (source == 'mic' and event.get('worker_only') and not self.bridge.focus):
+        privacy = self.bridge.permissions.privacy
+        if utterance_ns <= privacy.public_since_ns or (source == 'mic' and event.get('worker_only') and not privacy.private):
             return
         for worker in self.items.values():
             if worker.active and worker.run.since_ns < utterance_ns:

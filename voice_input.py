@@ -114,6 +114,7 @@ class VoiceInput:
         self._legacy_transcription_id: str | None = None
         self._audio_generation = -1
         self._main_delivery = True
+        self._main_since_ns = 0
         self._restart_for_main = threading.Event()
         self._session_started_ns: int | None = None
         self._session_invalidated = False
@@ -163,6 +164,8 @@ class VoiceInput:
                 self._restart_for_main.set()
                 self._session_ready.clear()
                 self._pending_timings.clear()
+            if enabled and not self._main_delivery:
+                self._main_since_ns = time.monotonic_ns()
             self._main_delivery = enabled
             self._events.clear()
             # A draft can span the transition out of Focus. Don't replay it to the main agent.
@@ -170,8 +173,12 @@ class VoiceInput:
             if self._paused_fragment:
                 self._private_drafts.add(self._paused_fragment[0])
 
-    def _for_main(self, identifier):
-        return self._main_delivery and not self._restart_for_main.is_set() and identifier not in self._private_drafts
+    def _for_main(self, identifier, observed_ns):
+        # Finalization can pause for a desktop snapshot across a privacy boundary.
+        origin = min(observed_ns, self._draft_started_ns.get(identifier, observed_ns),
+                     self._session_started_ns or observed_ns)
+        return (self._main_delivery and origin > self._main_since_ns
+                and not self._restart_for_main.is_set() and identifier not in self._private_drafts)
 
     def join_worker(self, approved_ns: int) -> None:
         # ASR may hold audio without a draft or timestamp. Only a fresh session
@@ -430,7 +437,7 @@ class VoiceInput:
             else:
                 started_ns = self._draft_started_ns.pop(event['id'], observed_ns)
             event = dict(event, _utterance_ns=min(observed_ns, started_ns))
-            if not self._for_main(event['id']):
+            if not self._for_main(event['id'], event['_utterance_ns']):
                 event['worker_only'] = True
                 if event['status'] == 'draft' and self._restart_for_main.is_set():
                     self._private_drafts.add(event['id'])
@@ -587,7 +594,7 @@ class VoiceInput:
             self._revision += 1
             event_id = event_id or f"voice-draft-{self._utterance_number + 1}"
             start_ms, end_ms, silence_before_ms = timing or (None, None, None)
-            if self._for_main(event_id):
+            if self._for_main(event_id, observed_ns):
                 self._events.append(_QueuedSpeech(
                     self._revision, text, event_id=event_id, start_ms=start_ms, end_ms=end_ms,
                     silence_before_ms=silence_before_ms, **snapshot,

@@ -231,7 +231,13 @@ class WorkspacePanel(ConversationPanel):
         self.roster('Delegation revoked.')
 
     def focus(self, enabled):
-        self.bridge.set_focus(enabled)
+        try:
+            self.bridge.set_focus(enabled)
+        except Exception as exc:
+            self.roster()
+            if self.bridge.focus:
+                raise RuntimeError('Focus is still protecting this workspace. Retry Leave Focus. ' + str(exc)) from exc
+            raise
         self.roster()
 
     def layout_tasks(self):

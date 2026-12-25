@@ -7,7 +7,7 @@ import time
 import uuid
 
 from desktop_control import ToolProfile, key_identity
-from session_authority import SessionAuthority
+from session_authority import Privacy, SessionAuthority
 
 
 AGENT = 'agent'
@@ -278,6 +278,7 @@ class Permissions:
     def __init__(self, profile, python_mode=None, clock=time.monotonic):
         self.profile, self.python_mode, self.clock = profile, python_mode, clock
         self.authority = SessionAuthority(self)
+        self.privacy = Privacy()
         self.workers_enabled = lambda: False
         self.retire_workers = lambda runs: None
         self.pending = {}
@@ -722,6 +723,7 @@ class Permissions:
         # Keep the global pause and explicit Revoke all, but never import or overwrite launch rules.
         self.session_only = True
         self.invalidate(clear_saved=False)
+        self.privacy = Privacy()
         self.history.clear()
         self.cutoff.clear()
 
