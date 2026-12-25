@@ -1003,7 +1003,7 @@ class TaskContracts(unittest.TestCase):
         self.p.configure('custom', [Terms('task'), Terms('capture'), tap])
         task = self.tasks.start(dict(kind='color_watcher', monitor=0, region=[2, 4, 20, 10], color='red', press='x'))
 
-        def capture(monitor, *, request, raw, check_task):
+        def capture(monitor, *, request, raw, check_task, viewer):
             check_task()
             return dict(monitor=monitor, region=request, width=20, height=10, pixel_format='RGBA', captured_at=now)
 

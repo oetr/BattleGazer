@@ -111,6 +111,7 @@ class LayerTasks(TaskAccess, TaskManager):
         self.origin = QPoint(*desktop.geometry[:2])
         self.positions = deque(maxlen=150)
         self.pointer = None
+        self.pointer_scope = None
         self.captures = None
         self.settings = None
         self.bulk_removal = False
@@ -343,6 +344,9 @@ class LayerTasks(TaskAccess, TaskManager):
         task.state["text"] = text
         return True
 
+    def public_layers(self, layers):
+        return {owner: layer for owner, layer in layers.items() if owner in self.tasks and not self.local_only(owner)}
+
     def position(self, task):
         spec, image = task.spec, task.asset
         if 'monitors' in spec:
@@ -354,7 +358,7 @@ class LayerTasks(TaskAccess, TaskManager):
             point = screen.topLeft() + QPoint(*spec.get("output", [0, 0])[:2])
             return [(image, point - self.origin, screen.translated(-self.origin))]
         if anchor == "pointer":
-            if self.pointer is None:
+            if self.pointer is None or self.pointer_scope is not self.privacy.scope:
                 return []
             screen = next((s for s in self.screens if s.contains(self.pointer)), None)
             if screen is None:
@@ -486,6 +490,10 @@ class LayerTasks(TaskAccess, TaskManager):
             return
         if any(t.kind == 'live' and t.status == 'paused' and t.asset is not None for t in self.tasks.values()):
             self.check_live_layout()
+        if self.pointer_scope is not self.privacy.scope:
+            self.positions.clear()
+            self.pointer = None
+            self.pointer_scope = self.privacy.scope
         self.pointer_moved = point != self.pointer
         self.pointer = point
         if any(t.kind == "pointer_trail" and t.visible and not t.waiting and t.status == "running" for t in self.tasks.values()):
@@ -509,7 +517,8 @@ class LayerTasks(TaskAccess, TaskManager):
         x, y, w, h = task.spec["region"]
         layers, color = task.capture
         # A shared observation has no proof of focus at the instant of capture.
-        key = monitor, x, y, w, h, layers, color, task.id if "press" in task.spec else None
+        key = (monitor, x, y, w, h, layers, color, self.privacy.scope, self.local_only(task.id),
+               task.id if "press" in task.spec else None)
         grant = None
         bridge = desktop.control_bridge
         stopped = bridge.cancelled
@@ -535,7 +544,7 @@ class LayerTasks(TaskAccess, TaskManager):
             request = dict(generation=bridge.generation, x=x, y=y, width=w, height=h,
                            layers=sorted(layers), color_mode=color)
             try:
-                result = desktop.capture_monitor(monitor, request=request, raw=True, check_task=check_task)
+                result = desktop.capture_monitor(monitor, request=request, raw=True, check_task=check_task, viewer=task.id)
             except InterruptedError:
                 if cancelled():
                     return None

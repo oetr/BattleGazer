@@ -2803,7 +2803,7 @@ class OverlayApplication:
 
     def _capture_screenshot(self, rect: tuple[int, int, int, int],
                             request: dict[str, object], *, raw: bool = False,
-                            check_task: Callable[[], None] | None = None) -> dict[str, object]:
+                            check_task: Callable[[], None] | None = None, viewer=None) -> dict[str, object]:
         # AgentControl tags its requests with a generation; manual CLI captures are untagged.
         # Snapshot the toggle before clean capture pumps the Qt event loop.
         selected, color = capture_options(request, "inherit" if "generation" in request else "original")
@@ -2821,8 +2821,11 @@ class OverlayApplication:
                     task = tasks.tasks.get(name[5:]) if tasks else None
                     if task is None or task.detector:
                         raise ValueError(f"Unknown drawing layer: {name}")
+            layers = tasks.layers if tasks else None
+            if tasks and not tasks.local_only(viewer):
+                layers = tasks.public_layers(layers)
             return screenshot_image(selected, background, self.overlay.annotation_canvas, rect, self.geometry,
-                                    self.overlay.temporary_canvas, tasks.layers if tasks else None, self.overlay.canvas_z)
+                                    self.overlay.temporary_canvas, layers, self.overlay.canvas_z)
 
         desktop = "desktop" in selected
         mode = ("overlays" if not desktop else "desktop" if len(selected) == 1 else "combined")
@@ -2892,7 +2895,7 @@ class OverlayApplication:
         return result
 
     def capture_monitor(self, monitor: object, request: dict[str, object] | None = None, *, raw: bool = False,
-                        check_task: Callable[[], None] | None = None) -> dict[str, object]:
+                        check_task: Callable[[], None] | None = None, viewer=None) -> dict[str, object]:
         if isinstance(monitor, bool) or not isinstance(monitor, int) or not 0 <= monitor < len(self.screen_geometries):
             raise ValueError("monitor must be a valid zero-based index")
         screen = self.application.screens()[monitor]
@@ -2923,7 +2926,7 @@ class OverlayApplication:
             local_x = local_y = 0
             width, height = geometry.width(), geometry.height()
         bounds = (left + local_x, top + local_y, width, height)
-        result = self._capture_screenshot(bounds, args, raw=raw, check_task=check_task)
+        result = self._capture_screenshot(bounds, args, raw=raw, check_task=check_task, viewer=viewer)
         result["gaze"] = gaze_position
         pointer = global_to_monitor_local(self.screen_geometries, mouse_position.x(), mouse_position.y())
         result["pointer"] = pointer

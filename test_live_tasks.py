@@ -191,6 +191,25 @@ def on_frame(ctx):
         self.wait(lambda: task.status == 'failed')
         self.assertIsNone(task.asset)
 
+    def test_focus_layers_stay_visible_locally_but_not_in_public_crops_or_shared_frames(self):
+        tasks = self.desktop.tasks = self.manager
+        ink = tasks.start(dict(kind='drawing', monitor=0, elements=[
+            dict(type='line', x1=0, x2=20, y1=5, y2=5, stroke_width=6, color='blue')]))
+        spec = dict(self.spec, sources=[dict(name='work', monitor=0, layers=['tasks'])])
+        local = tasks.start(spec)
+        with tasks.privacy.transition(True):
+            pass
+        with tasks.privacy.transition(False):
+            pass
+        public = tasks.start(spec)
+        self.wait(lambda: local.asset and public.asset)
+        self.assertEqual(local.asset.pixelColor(5, 5), QColor('blue'))
+        self.assertEqual(public.asset.pixelColor(5, 5).alpha(), 0)
+        for layer in ('tasks', f'task:{ink.id}'):
+            request = dict(layers=[layer], viewer=local.id)
+            crop = self.desktop._capture_screenshot((-95, 5, 1, 1), request, raw=True)
+            self.assertEqual(crop['pixels'], bytes(4))
+
     def test_late_frame_after_edit_and_stop_is_discarded(self):
         gate = Event()
         self.addCleanup(gate.set)

@@ -90,6 +90,8 @@ class Scene:
     temporary: QImage | None
     drawing_ids: set
     layers: dict
+    public_layers: dict
+    local_viewers: set
     order: dict
     clown: bool
     excluded: set
@@ -211,13 +213,14 @@ class FrameBatch:
             if any(_desktop_key(src) in surfaces for src in stream.task.spec['sources']):
                 self.acquired.add(stream)
 
-    def source(self, src, desktop):
+    def source(self, src, desktop, viewer):
         layers, color = capture_options(src, 'original')
         scene = self.scene
         clown = color == 'clown' or color == 'inherit' and scene.clown
         window = 'window' in src
         key = (src['window'], src['pid']) if window else src['monitor']
-        cache_key = key, tuple(src.get('region', ())), layers, clown
+        local = viewer in scene.local_viewers and layers != {'desktop'}
+        cache_key = key, tuple(src.get('region', ())), layers, clown, local
         if cache_key in self.cache:
             return self.cache[cache_key]
         image = None
@@ -240,8 +243,9 @@ class FrameBatch:
                 if layer.startswith('task:') and layer[5:] not in scene.drawing_ids:
                     raise ValueError('Expected a non-live drawing task; live feedback is disabled')
             rect = _region(src, self.screens).getRect()
+            drawings = scene.layers if local else scene.public_layers
             image = desktop.compose_capture(layers, image, scene.annotations, rect, desktop.geometry,
-                                            scene.temporary, scene.layers, scene.order)
+                                            scene.temporary, drawings, scene.order)
         if clown:
             image = desktop.recolor_capture(image)
         self.cache[cache_key] = image
@@ -325,9 +329,11 @@ class LiveEngine(QObject):
         # All live layers are excluded, including indirect cycles through other monitors.
         drawing_ids = {k for k, t in self.manager.tasks.items() if t.kind != 'live' and not t.detector}
         layers = {k: v for k, v in self.manager.layers.items() if k in drawing_ids}
+        local = {s.task.id for s, _ in streams if self.manager.local_only(s.task.id)}
         inherit = any(src.get('color_mode') == 'inherit' for stream, _ in streams
                       for src in stream.task.spec['sources'])
         return Scene(_snapshot(overlay.annotation_canvas), _snapshot(overlay.temporary_canvas), drawing_ids, layers,
+                     self.manager.public_layers(layers), local,
                      overlay.canvas_z.copy(), inherit and self.desktop.conversation_window.clown_vision_enabled(),
                      self.desktop.capture_exclusions())
 
@@ -349,7 +355,7 @@ class LiveEngine(QObject):
                 _check_sources(sources, batch.screens, batch.images)
                 frames = {}
                 for src in sources:
-                    frames[src['name']] = batch.source(src, self.desktop)
+                    frames[src['name']] = batch.source(src, self.desktop, stream.task.id)
                     batch.acquired.add(stream)  # Includes layer-only sources without an X11 grab.
                 result = stream.render(frames, self.manager.paint, self.gpu)
                 if stream.worker and stream.pending is None:

@@ -508,7 +508,7 @@ class LayerTests(unittest.TestCase):
         bar[:, :, 3] = 255
         bar[:, :72, 0] = 255
 
-        def capture(monitor, *, request, raw, check_task):
+        def capture(monitor, *, request, raw, check_task, viewer):
             check_task()
             self.assertTrue(raw)
             self.assertEqual(request, dict(generation="current", x=8, y=12, width=100, height=4,
