@@ -542,6 +542,28 @@ class VoiceInputTests(unittest.TestCase):
         self.assertEqual([event["id"] for event in resumed_updates], ["voice-draft-1"] * 2)
         self.assertIsNone(voice._paused_fragment)
 
+    def test_repeated_pause_keeps_overlapping_speech_older_than_worker_approval(self):
+        voice = VoiceInput()
+        for texts in [('First',), ('Continuation', 'Private')]:
+            def pause(event):
+                if event['text'] == texts[-1]:
+                    voice.set_muted(True)
+
+            self.run_websocket_events([
+                dict(type='conversation.item.input_audio_transcription.delta', item_id=text, transcript=text)
+                for text in texts
+            ], voice=voice, on_transcription=pause)
+            voice._stop.clear()
+            voice.set_muted(False)
+
+        approval = time.monotonic_ns()
+        voice.join_worker(approval)
+        _, updates, _ = self.run_websocket_events([
+            dict(type='conversation.item.input_audio_transcription.completed', item_id='new', transcript='continued')
+        ], voice=voice)
+        self.assertEqual(updates[-1]['text'], 'Private continued')
+        self.assertLess(updates[-1]['_utterance_ns'], approval)
+
     def test_mute_discards_queued_and_partial_audio_without_socket_io(self) -> None:
         voice = VoiceInput()
         voice._session_ready.set()

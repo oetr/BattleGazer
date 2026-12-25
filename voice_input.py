@@ -115,6 +115,8 @@ class VoiceInput:
         self._audio_generation = -1
         self._main_delivery = True
         self._restart_for_main = threading.Event()
+        self._session_started_ns: int | None = None
+        self._worker_drain_deadline: float | None = None
         self._private_drafts = set()
         if muted:
             self._muted.set()
@@ -170,6 +172,23 @@ class VoiceInput:
     def _for_main(self, identifier):
         return self._main_delivery and not self._restart_for_main.is_set() and identifier not in self._private_drafts
 
+    def join_worker(self, approved_ns: int) -> None:
+        # ASR may hold audio without a draft or timestamp. Only a fresh session
+        # can safely serve the new subscriber. Let existing listeners finish first.
+        with self._lock:
+            if (self._session_started_ns is not None and self._session_started_ns <= approved_ns
+                    and self._worker_drain_deadline is None):
+                self._worker_drain_deadline = time.monotonic() + 2.0
+
+    def _restart_due(self) -> bool:
+        if self._restart_for_main.is_set():
+            return True
+        deadline = self._worker_drain_deadline
+        if deadline is None:
+            return False
+        return (time.monotonic() >= deadline or
+                not (self._transcription_drafts or self._pending_timings or self._awaiting_text is not None))
+
     def _log(self, message: str, always: bool = False) -> None:
         if self.debug or always:
             print(f"[voice {time.strftime('%H:%M:%S')}] {message}", file=sys.stderr, flush=True)
@@ -206,7 +225,7 @@ class VoiceInput:
             state = 'Capture error'
         elif now - (audio or since) > 3:
             state = 'No audio data'
-        elif not self._session_ready.is_set():
+        elif not self._session_ready.is_set() or self._worker_drain_deadline is not None:
             state = 'ASR reconnecting'
         elif now - (sent or since) > 3:
             state = 'Audio sender stalled'
@@ -257,6 +276,10 @@ class VoiceInput:
                             event_id = draft_id
                             base_text = ""
                             source_text = text
+                        if event_id != draft_id:
+                            # The newest draft takes the paused ID but keeps its original timestamp.
+                            self._draft_started_ns[event_id] = self._draft_started_ns.pop(
+                                draft_id, self._session_started_ns or 0)
                         self._paused_base_text = base_text
                         self._paused_source_base_text = base_text
                         self._paused_source_text = source_text
@@ -379,6 +402,8 @@ class VoiceInput:
                 self._last_transcript = time.monotonic()
                 self._awaiting_text = None
         with self._lock:
+            if self._session_started_ns is not None:
+                observed_ns = min(observed_ns, self._session_started_ns)
             # A queued revision or final still belongs to the original utterance.
             if event['status'] == 'draft':
                 observed_ns = self._draft_started_ns.setdefault(event['id'], observed_ns)
@@ -580,7 +605,8 @@ class VoiceInput:
             if not self._muted.is_set():
                 self._notify_state("Connecting to voice service", available=False)
             self._listen_session()
-            if not self._stop.is_set() and not self._restart_for_main.is_set():
+            if (not self._stop.is_set() and not self._restart_for_main.is_set()
+                    and self._worker_drain_deadline is None):
                 self._stop.wait(0.1 if self._muted.is_set() else 1)
         self._notify_state("Voice stopped", available=False)
 
@@ -594,8 +620,12 @@ class VoiceInput:
         self._discard_audio()
         self._clear_requested.clear()
         self._capture_failed.clear()
+        with self._diagnostic_lock:
+            self._awaiting_text = None
         with self._lock:
             self._restart_for_main.clear()
+            self._worker_drain_deadline = None
+            self._pending_timings.clear()
             session_generation = self._generation
         try:
             import websocket
@@ -621,7 +651,7 @@ class VoiceInput:
             connection.settimeout(0.5)
             self._log("WebSocket connected; waiting for ASR session.created")
             capture_started = False
-            while not self._stop.is_set() and not self._restart_for_main.is_set():
+            while not self._stop.is_set() and not self._restart_due():
                 try:
                     payload = connection.recv()
                 except websocket.WebSocketTimeoutException:
@@ -662,7 +692,9 @@ class VoiceInput:
                     if self._microphone_failed.is_set():
                         failure_status = "Voice error"
                         raise RuntimeError("Qt microphone capture is unavailable")
-                    self._session_ready.set()
+                    with self._lock:
+                        self._session_started_ns = time.monotonic_ns()
+                        self._session_ready.set()
                     sender = threading.Thread(
                         target=self._send_audio, args=(connection, websocket),
                         name="battlegazer-audio-sender", daemon=True,
@@ -934,7 +966,7 @@ class VoiceInput:
             self._discard_audio()
             with self._lock:
                 self._available = False
-            with self._lock:
+                self._session_started_ns = None
                 same_session = session_generation == self._generation
                 if (not self._muted.is_set()
                         and self._paused_source_generation is not None

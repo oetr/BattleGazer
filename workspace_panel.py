@@ -309,6 +309,7 @@ class WorkspacePanel(ConversationPanel):
         prompt.setFixedHeight(prompt.fontMetrics().lineSpacing() * 6 + 24)
         box.addWidget(prompt)
         label(box, 'Starting allows this model to receive the prompt, shared briefings and selected inputs. '
+              'Active transcription feeds reconnect to exclude earlier audio. Speech during reconnection may be missed. '
               'Restarting keeps this session’s context. Workers return text only and cannot use tools.', 'muted')
 
         def start():

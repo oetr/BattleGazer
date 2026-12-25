@@ -298,6 +298,10 @@ class WorkspaceAgents:
                 b.permissions.invalidate(worker.owner)
                 raise
         worker.start()
+        for source in worker.spec['feeds']:
+            voice = b.controller.desktop.voice if source == 'mic' else self.system.voice
+            if voice is not None:
+                voice.join_worker(worker.approved_ns)
 
     def stop(self, worker):
         worker.stop()

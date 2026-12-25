@@ -239,6 +239,43 @@ class WorkspaceTests(unittest.TestCase):
             self.assertCountEqual([m['content'] for m in messages[1:]], expected)
         self.assertEqual([e.text for e in d.voice.events_since(0)], ['Queued', 'Earlier revised'])
 
+    def test_worker_join_waits_for_fresh_audio_even_without_an_asr_draft(self):
+        self.prepare_session()
+        d, workers = self.desktop, self.bridge.workers
+        d.switch_workspace('Live', new_brief='')
+        early = workers.configure(dict(name='Early', prompt='A', feeds=['mic', 'system']))
+        workers.start(early)
+        feed = self.start_audio()
+
+        def result(item, text, kind='completed'):
+            return json.dumps(dict(type='conversation.item.input_audio_transcription.' + kind,
+                                   item_id=item, transcript=text))
+
+        def replies(voice, joining=None):
+            yield json.dumps(dict(type='session.updated'))
+            voice._audio_generation = voice._generation
+            if joining:
+                yield result('a', 'Draft', 'delta')
+                workers.start(joining)
+                yield result('b', 'Already recorded')
+                yield result('a', 'Draft finished')
+            yield result('c', 'Fresh')
+            yield None
+
+        for source, voice in [('mic', d.voice), ('system', feed.voice)]:
+            late = workers.configure(dict(name=source, prompt='B', feeds=[source]))
+            socket = Mock()
+            ws = Mock(WebSocket=Mock(return_value=socket), WebSocketTimeoutException=TimeoutError)
+            with unittest.mock.patch.dict('sys.modules', websocket=ws), unittest.mock.patch.object(voice, '_send_audio'):
+                socket.recv.side_effect = replies(voice, late)
+                voice._listen_session()
+                socket.recv.side_effect = replies(voice)
+                voice._listen_session()
+            d.application.processEvents()
+            self.assertEqual([m['content'] for m in late.messages()], ['B', f'{source}: Fresh'])
+            self.assertEqual([m['content'] for m in early.messages()[-3:]],
+                             [f'{source}: Already recorded', f'{source}: Draft finished', f'{source}: Fresh'])
+
     def test_monitor_disconnect_does_not_interrupt_mic_or_replay_old_output(self):
         self.prepare_session()
         d, b = self.desktop, self.bridge
