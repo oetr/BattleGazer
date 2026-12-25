@@ -1993,7 +1993,7 @@ class PendingCandidate:
         self.labels: list[str] = []
         self.groups: list[tuple[dict, dict | None, range]] = []
         for call in response.get("tool_calls") or []:
-            function = call["function"]
+            function = call.get("function", {})
             batch = None
             if function.get("name") == "run_tools":
                 try:
@@ -2318,7 +2318,8 @@ def run_turn(messages: list[dict[str, object]],
                     anonymous_event_ids[id(filtered)] = event_identity(call)
                 call = filtered
             selected.append(call)
-        return dict(candidate.response, tool_calls=selected), f"reused {len(keep)} of {len(candidate.labels)} pending actions"
+        decision = f"reused {len(keep)} of {len(candidate.labels)} pending actions"
+        return dict(candidate.response, tool_calls=selected), decision
 
     def request_response(prompt, candidate: PendingCandidate | None = None):
         tools = model_profile.tools
@@ -2335,7 +2336,7 @@ def run_turn(messages: list[dict[str, object]],
         if any(is_stop(call) for call in returned):
             return dict(response, tool_calls=[call for call in returned if is_stop(call)]), None
         try:
-            if candidate is None or len(returned) != 1 or (response.get("content") or "").strip():
+            if candidate is None or len(returned) != 1 or str(response.get("content") or "").strip():
                 raise ValueError("expected a single decision about a pending candidate")
             return reuse_candidate(candidate, json.loads(controls[0]["function"].get("arguments", "{}")))
         except (TypeError, ValueError) as exc:
@@ -2349,7 +2350,8 @@ def run_turn(messages: list[dict[str, object]],
         candidate_copy = dict(candidate)
         if candidate.get("tool_calls"):
             candidate_copy["tool_calls"] = unexecuted
-        text_only = not candidate.get("tool_calls") and (candidate.get("content") or "").strip()
+        text = candidate.get("content")
+        text_only = not candidate.get("tool_calls") and isinstance(text, str) and text.strip()
         reusable = None
         instruction = model_profile.reconsideration
         if not permissions_paused and (unexecuted or text_only):
@@ -2357,9 +2359,8 @@ def run_turn(messages: list[dict[str, object]],
             instruction += (" If the new input leaves the pending work unchanged, return only "
                             "reuse_candidate({}) instead of copying the calls or answer. Respect corrections.")
             if reusable.labels:
-                instruction += (' To keep a subset, return only reuse_candidate({"keep":[1,2]}) with the '
-                                'desired numbers. Each run_tools step counts separately.\n\n'
-                                'UNEXECUTED ACTIONS:\n' + '\n'.join(reusable.labels))
+                instruction += (" To keep only some actions, pass their numbers in keep. Each run_tools "
+                                "step counts separately.\n\nUNEXECUTED ACTIONS:\n" + "\n".join(reusable.labels))
         print("[reconsider] PAUSING before executing pending work", flush=True)
         print(f"[reconsider] candidate calls: {describe_tool_calls(unexecuted)}", flush=True)
         if not unexecuted and candidate.get("content"):

@@ -36,6 +36,10 @@ class FakeVoice:
                                        {"monitor": 1, "x": 30, "y": 40}))
 
 
+def tool_call(identifier, name, **arguments):
+    return dict(id=identifier, function=dict(name=name, arguments=json.dumps(arguments)))
+
+
 class QwenAgentTests(unittest.TestCase):
     def setUp(self) -> None:
         self.enterContext(patch.object(qwen_agent, "publish_conversation_event", return_value=True))
@@ -764,7 +768,7 @@ class QwenAgentTests(unittest.TestCase):
             if len(offered) == 1:
                 voice.add("Sounds good")
                 return answer
-            return dict(tool_calls=[dict(id="keep", function=dict(name="reuse_candidate", arguments="{}"))])
+            return dict(tool_calls=[tool_call("keep", "reuse_candidate")])
 
         self.assertEqual(run_turn(history, ask, lambda *args: self.fail(args), voice=voice), answer["content"])
         self.assertEqual(len(offered), 2)
@@ -776,9 +780,9 @@ class QwenAgentTests(unittest.TestCase):
 
     def test_reuse_after_first_call_runs_only_the_remaining_proposal_once(self):
         voice, history, events, actions = FakeVoice(), [], [], []
-        first = dict(id="first", function=dict(name="desktop_state", arguments="{}"))
-        remaining = dict(id="next", function=dict(name="worker_status", arguments="{}"))
-        reuse = dict(id="decision", function=dict(name="reuse_candidate", arguments="{}"))
+        first = tool_call("first", "desktop_state")
+        remaining = tool_call("next", "worker_status")
+        reuse = tool_call("decision", "reuse_candidate")
         replies = iter([dict(tool_calls=[first, remaining]), dict(tool_calls=[reuse]),
                         dict(role="assistant", content="Done.")])
 
@@ -804,20 +808,18 @@ class QwenAgentTests(unittest.TestCase):
                  dict(name="click", arguments=dict(button="left")),
                  dict(name="run_python", arguments=script)]
 
-        def call(identifier, name, **args):
-            return dict(id=identifier, function=dict(name=name, arguments=json.dumps(args)))
-
-        batch = call("plan", "run_tools", mode="sequential", delay_ms=1, calls=steps)
+        batch = tool_call("plan", "run_tools", mode="sequential", delay_ms=1, calls=steps)
 
         def ask(messages, tools):
             if metrics.model_requests == 1:
                 typed.append(dict(id="edit", text="Skip both clicks."))
-                return dict(tool_calls=[call("check", "worker_status"), batch, call("drop", "click", button="right")])
+                return dict(tool_calls=[tool_call("check", "worker_status"), batch,
+                                        tool_call("drop", "click", button="right")])
             if metrics.model_requests == 2:
                 prompt = messages[-1]["content"]
                 self.assertIn("Skip both clicks.", messages[-2]["content"])
                 self.assertIn("4. run_python", prompt)
-                return dict(tool_calls=[call("choice", "reuse_candidate", keep=[4, 1, 2])])
+                return dict(tool_calls=[tool_call("choice", "reuse_candidate", keep=[4, 1, 2])])
             return dict(role="assistant", content="Done.")
 
         def desktop(name, args):
@@ -843,10 +845,10 @@ class QwenAgentTests(unittest.TestCase):
         voice, actions = FakeVoice(), []
         steps = [dict(name="thinking_about", arguments=dict(message="Checking")),
                  dict(name="desktop_state", arguments={})]
-        plan = dict(id="plan", function=dict(name="run_tools", arguments=json.dumps(dict(mode="sequential", calls=steps))))
-        pending = dict(id="status", function=dict(name="worker_status", arguments="{}"))
-        skip = dict(id="skip", function=dict(name="click", arguments='{"button":"left"}'))
-        reuse = dict(id="choice", function=dict(name="reuse_candidate", arguments='{"keep":[1]}'))
+        plan = tool_call("plan", "run_tools", mode="sequential", calls=steps)
+        pending = tool_call("status", "worker_status")
+        skip = tool_call("skip", "click", button="left")
+        reuse = tool_call("choice", "reuse_candidate", keep=[1])
         replies = iter([dict(tool_calls=[plan, pending, skip]), dict(tool_calls=[reuse]), dict(content="Done.")])
 
         def desktop(name, args):
@@ -856,6 +858,46 @@ class QwenAgentTests(unittest.TestCase):
         run_turn([], lambda *_: next(replies), desktop, voice=voice, max_calls=3,
                  on_thinking=lambda _: voice.add("Keep the status check but skip the click."))
         self.assertEqual(actions, ["desktop_state", "worker_status"])
+
+    def test_invalid_reuse_cancels_the_proposal_without_dispatching_a_control(self):
+        pending = tool_call("pending", "click", button="left")
+        reuse = tool_call("choice", "reuse_candidate")
+        invalid = [[tool_call("choice", "reuse_candidate", keep=keep)]
+                   for keep in ([], [0], [True], [1, 1], [1, 2], "1")]
+        for calls in [*invalid, [reuse, reuse], [reuse, pending]]:
+            with self.subTest(calls=calls):
+                voice, history, events = FakeVoice(), [], []
+
+                def ask(messages, tools):
+                    if not voice.revision:
+                        voice.add("Wait.")
+                        return dict(tool_calls=[pending])
+                    return dict(tool_calls=calls)
+
+                result = run_turn(history, ask, lambda *args: self.fail(args), voice=voice, max_calls=0,
+                                  on_conversation_event=events.append)
+                self.assertIsNone(result)
+                self.assertEqual([e["status"] for e in events if e["type"] == "tool"], ["proposed", "cancelled"])
+                self.assertEqual([m["role"] for m in history], ["user"])
+
+    def test_stop_overrides_reuse_even_with_no_remaining_budget(self):
+        voice, actions, history = FakeVoice(), [], []
+
+        def ask(messages, tools):
+            if not voice.revision:
+                voice.add("Stop!")
+                return dict(tool_calls=[tool_call("drop", "click", button="left")])
+            if not actions:
+                return dict(tool_calls=[tool_call("choice", "reuse_candidate"), tool_call("stop", "stop_all_tools")])
+            return dict(role="assistant", content="Stopped.")
+
+        def desktop(name, args):
+            actions.append(name)
+            return dict(ok=True)
+
+        run_turn(history, ask, desktop, voice=voice, max_calls=0)
+        self.assertEqual(actions, ["stop_all_tools", "resume_tools"])
+        self.assertEqual([m["tool_call_id"] for m in history if m["role"] == "tool"], ["stop"])
 
     def test_speech_between_calls_reconsiders_only_remaining_work(self) -> None:
         voice = FakeVoice()
@@ -1084,6 +1126,7 @@ class QwenAgentTests(unittest.TestCase):
                 return {"tool_calls": [{"id": "working", "function": {
                     "name": "desktop_state", "arguments": "{}"}}]}
             if len(requests) == 2:
+                self.assertNotIn("reuse_candidate", {t["function"]["name"] for t in tools})
                 release.set()
                 return {"content": ""}
             result = next(message for message in messages if message.get("tool_call_id") == "working")
