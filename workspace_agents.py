@@ -193,8 +193,8 @@ class Worker:
     def briefing(self, text):
         self.run.require()
         self.memory.brief = text
-        self.publish(text, 'user')
         self.obsolete = True
+        self.publish(text, 'user')
 
     def receive(self, source, event):
         if not self.active or source not in self.run.feeds:
@@ -366,6 +366,10 @@ class WorkspaceAgents:
     @property
     def delegation(self):
         return self.authority.delegation
+
+    @property
+    def review_context(self):
+        return self.authority, self.bridge.generation, self.bridge.permissions.privacy.scope
 
     def enabled(self):
         b = self.bridge
@@ -664,13 +668,21 @@ class WorkspaceAgents:
         self.links = None
         self.items = {s['name']: Worker(s) for s in records}
 
-    def broadcast(self, text):
+    def review_briefing(self):
+        return self.review_context, {w: w.run for w in self.items.values() if w.active}
+
+    def broadcast(self, text, review):
         if not text.strip() or len(text) > 32000:
             raise ValueError('Enter a shared briefing of up to 32,000 characters')
-        recipients = [w for w in self.items.values() if w.active]
+        context, recipients = review
         if not recipients:
             raise ValueError('Approve and start a worker before sharing a briefing')
-        for worker in recipients:
+        if review != self.review_briefing():
+            raise ValueError('Running workers changed. Review the recipients again before sharing.')
+        for worker, run in recipients.items():
+            # Publishing to an earlier window can run native actions before the next delivery.
+            if context != self.review_context or worker.run is not run or not run.live:
+                raise ValueError('Sharing interrupted. Review the recipients again before continuing.')
             worker.briefing(text)
 
     def receive(self, source, event):

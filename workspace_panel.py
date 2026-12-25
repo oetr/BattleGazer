@@ -189,7 +189,7 @@ class WorkspacePanel(ConversationPanel):
 
     def delegate(self):
         layout = self.page('Delegate workers')
-        authority = self.workers.authority
+        context = self.workers.review_context
         box = card(layout)
         label(box, 'This workspace session only', 'heading')
         label(box, 'The main agent can inspect settings, edit, stop or remove workers and their histories, '
@@ -214,7 +214,7 @@ class WorkspacePanel(ConversationPanel):
         label(box, 'Revoking stops delegated workers. Opening a workspace ends delegation.', 'muted')
 
         def approve():
-            if self.workers.authority is not authority:
+            if context != self.workers.review_context:
                 raise ValueError('Workspace changed; review delegation again')
             self.workers.delegate([k for k, c in backends.items() if c.isChecked()],
                                   [k for k, c in feeds.items() if c.isChecked()])
@@ -366,6 +366,7 @@ class WorkspacePanel(ConversationPanel):
 
     def review_worker(self, worker):
         spec = worker.spec
+        context = self.workers.review_context
         layout = self.page('Review worker')
         box = card(layout)
         label(box, spec['name'], 'heading')
@@ -388,6 +389,8 @@ class WorkspacePanel(ConversationPanel):
               'Workers return text only and cannot use tools.', 'muted')
 
         def start():
+            if context != self.workers.review_context or worker.active:
+                raise ValueError('Worker approval changed. Review the worker again before starting.')
             self.workers.start(worker)
             self.roster(f"Started {spec['name']}.")
 
@@ -418,14 +421,14 @@ class WorkspacePanel(ConversationPanel):
         layout = self.page('Shared briefing')
         self.editing = True
         box = card(layout)
-        recipients = [w for w in self.workers.items.values() if w.active]
-        runs = [w.run for w in recipients]
-        generation = self.bridge.generation
+        review = self.workers.review_briefing()
+        _, recipients = review
         label(box, 'Share with running workers', 'heading')
-        for worker in recipients:
-            label(box, worker.spec['name'] + ' · ' + model_label(worker.spec))
-        label(box, 'Replaces the briefing for future replies. Not sent to the main agent or saved in the workspace.',
-              'muted')
+        for worker, run in recipients.items():
+            approval = 'delegated' if run.delegation else 'native'
+            label(box, f"{worker.spec['name']} · {model_label(worker.spec)} · {approval}")
+        label(box, 'Replaces the briefing for future replies. Not saved in the workspace. The main agent can '
+              'read delegated replies outside Focus, and linked workers can share reply excerpts even in Focus.', 'muted')
         text = QPlainTextEdit()
         text.setAccessibleName('Shared briefing')
         text.setTabChangesFocus(True)
@@ -433,9 +436,7 @@ class WorkspacePanel(ConversationPanel):
         box.addWidget(text)
 
         def share():
-            if generation != self.bridge.generation or runs != [w.run for w in self.workers.items.values() if w.active]:
-                raise ValueError('Running workers changed. Review the recipients again before sharing.')
-            self.workers.broadcast(text.toPlainText())
+            self.workers.broadcast(text.toPlainText(), review)
             self.roster(f'Briefing shared with {len(recipients)} running worker(s).')
 
         row = line(box)

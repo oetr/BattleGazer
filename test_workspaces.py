@@ -108,7 +108,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertFalse(worker.active)
         self.assertFalse(self.send('worker_propose', arguments=dict(spec, prompt='Other'), generation=b.generation)['ok'])
         b.workers.start(worker)
-        b.workers.broadcast('Private interview details')
+        b.workers.broadcast('Private interview details', b.workers.review_briefing())
         self.store.save('Live', 'brief')
         self.assertNotIn('Private interview', str(self.store.read('Live')))
         d.switch_workspace('Live')
@@ -206,7 +206,7 @@ class WorkspaceTests(unittest.TestCase):
         worker = workers.configure(dict(name='A', prompt='Summarize'))
         workers.start(worker)
         worker.send = Mock()
-        workers.broadcast('Native briefing')
+        workers.broadcast('Native briefing', workers.review_briefing())
         worker.receive('mic', dict(status='final', id='one', text='Native question'))
         workers.tick()
         worker.complete('Native reply')
@@ -1239,6 +1239,33 @@ def on_frame(ctx):
         d.switch_workspace('Live')
         self.assertIsNone(w.delegation)
         self.assertFalse(any(worker.active for worker in w.items.values()))
+
+    def test_native_review_cannot_restart_a_worker_after_revoke_all(self):
+        panel = self.window().workspace_panel
+        self.desktop.switch_workspace('Live', new_brief='')
+        workers = self.bridge.workers
+        self.addCleanup(workers.reset)
+        worker = workers.configure(dict(name='Notes', prompt='Summarize'))
+        panel.toggle.click()
+        self.click('Workers')
+        self.click('Review…')
+        self.bridge.permissions.invalidate()
+        self.click('Approve and start')
+        self.assertIn('Review', panel.error.text())
+        self.assertFalse(worker.active)
+
+    def test_briefing_never_retargets_a_new_run_or_scope_during_publication(self):
+        _, (a, b) = self.linked_workers('AB')
+        bridge = self.bridge
+        workers = bridge.workers
+        bridge.set_focus(True)
+        for change in (lambda: workers.start(b), lambda: bridge.set_focus(False)):
+            review = workers.review_briefing()
+            with unittest.mock.patch.object(a, 'publish', side_effect=lambda *_: change()):
+                with self.assertRaisesRegex(ValueError, 'interrupted'):
+                    workers.broadcast('Private notes', review)
+            self.assertNotIn('Private notes', str(b.messages()))
+            self.assertFalse(b.history)
 
     def test_briefing_review_is_bound_to_the_run_not_the_worker_name(self):
         panel = self.window().workspace_panel
