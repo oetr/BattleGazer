@@ -95,6 +95,13 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn(clock.id, d.overlay.task_layers)
         self.assertEqual(d.conversation_settings.value(p.settings_key), saved)
 
+    def test_interrupted_tool_batch_cannot_leave_new_workspace_blocked(self):
+        self.prepare_session()
+        self.store.save('Blank', '', blank=True)
+        self.assertTrue(self.send('stop_all_tools')['ok'])
+        self.desktop.switch_workspace('Blank')
+        self.assertTrue(self.send('task_list', generation=self.bridge.generation, arguments={})['ok'])
+
     def test_switch_preserves_native_pause_and_stop(self):
         self.prepare_session()
         self.store.save('Blank', '', blank=True)

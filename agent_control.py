@@ -27,10 +27,11 @@ class AgentControl:
             pass
         return {"stopped": True, "generation": None}
 
-    def check(self) -> None:
+    def check(self) -> dict[str, object]:
         state = self.state()
         if state.get("stopped", True) or state.get("generation") != self.generation:
             raise AgentStopped()
+        return state
 
     def send(self, request: dict[str, object]) -> dict[str, object]:
         return send_command({**request, "generation": self.generation}, self.path)

@@ -523,7 +523,6 @@ class DesktopControlBridge(QObject):
     def activate_workspace(self, workspace, staged):
         with self.lock:
             self.generation = uuid.uuid4().hex
-            was_cancelled = self.cancelled.is_set()
             old = self.tasks
             old.save()
             settings, old.settings = old.settings, None
@@ -543,7 +542,8 @@ class DesktopControlBridge(QObject):
             self.workspace = workspace
             self.session = uuid.uuid4().hex
             self.permission_cutoff = time.monotonic_ns()
-            if not (was_cancelled or self.stopped or self.permissions.paused):
+            # A turn-local stop_all_tools is paired with a resume from the now-expired generation.
+            if not (self.stopped or self.permissions.paused):
                 self.cancelled = Event()
 
     def pause_permissions(self, paused):

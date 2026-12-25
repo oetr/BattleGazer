@@ -237,6 +237,47 @@ class QwenAgentTests(unittest.TestCase):
         self.assertEqual(plans, [False, True])
         self.assertEqual(actions, ['one', 'two'])
 
+    def test_workspace_switch_replaces_brief_and_history_without_adding_tools(self):
+        seen, pending = [], ['First', 'Second']
+        current = 'First'
+
+        def send(request, *args, **kwargs):
+            nonlocal current
+            command = request['command']
+            if command == 'agent_state':
+                return dict(ok=True, stopped=False, generation=current, session=current, profile='chat',
+                            workspace=dict(name=current, brief=f'{current} design'))
+            if command == 'speech_events':
+                self.assertEqual(request['generation'], current)
+                return dict(ok=True, instance_id='mic', revision=0, events=[], muted=True)
+            if command == 'take_typed_messages' and pending and pending[0] == current:
+                return dict(ok=True, messages=[dict(text=f'{pending.pop(0)} question')])
+            if command == 'conversation_metadata' and len(seen) == 1:
+                current = 'Second'
+            return dict(ok=True)
+
+        def chat(messages, tools, *args):
+            self.assertEqual(tools, qwen_agent.MODEL_PROFILES[qwen_agent.ToolProfile.CHAT].tools)
+            self.assertNotIn(current + ' design', messages[0]['content'])
+            seen.append(messages[1:])
+            return dict(content='A reply')
+
+        with (tempfile.TemporaryFile(mode='w+') as stdin,
+              patch('agent_control.send_command', side_effect=send),
+              patch.object(qwen_agent, 'send_command', side_effect=send),
+              patch.object(qwen_agent.model_requests, 'check', None),
+              patch.object(qwen_agent, 'estimate_tokens', return_value=100),
+              patch.object(qwen_agent, 'chat', side_effect=chat),
+              patch.object(qwen_agent.sys, 'argv', ['qwen_agent.py', '--model', 'test']),
+              patch.object(qwen_agent.sys, 'stdin', stdin),
+              patch.object(qwen_agent.select, 'select', return_value=([stdin], [], []))):
+            qwen_agent.main()
+        self.assertEqual(len(seen), 2)
+        for name, (brief, question) in zip(('First', 'Second'), seen):
+            self.assertEqual(brief['role'], 'user')
+            self.assertEqual(json.loads(brief['content']), dict(type='workspace', name=name, brief=f'{name} design'))
+            self.assertEqual(question, dict(role='user', content=f'{name} question'))
+
     def test_idle_task_event_wakes_one_normal_turn_without_faking_typed_input(self):
         seen, published = [], []
 
