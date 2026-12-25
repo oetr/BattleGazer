@@ -60,6 +60,26 @@ class Contracts(unittest.TestCase):
             self.p.decide(req, terms, start=True)
         self.assertFalse(self.p.grants)
 
+    def test_revoke_all_during_approval_wins_over_the_interrupted_decision(self):
+        terms = [Terms('overlay')]
+        for stage in ('prepare', 'admit', 'replace', 'settings'):
+            with self.subTest(stage=stage):
+                p = Permissions(ToolProfile.DESKTOP)
+                if stage in ('replace', 'settings'):
+                    p.decide(p.propose(terms), terms)
+                    p.changed = lambda owner, kind, event: p.invalidate() if event in ('Replaced', 'Policy changed') else None
+                elif stage == 'prepare':
+                    p.prepare = lambda term: p.invalidate()
+                else:
+                    p.admit = lambda grant: p.invalidate() or True
+                with self.assertRaisesRegex(ValueError, 'Permissions changed'):
+                    if stage == 'replace':
+                        p.decide(p.propose(terms), terms)
+                    else:
+                        p.configure('custom', terms)
+                self.assertEqual(p.mode, 'ask')
+                self.assertFalse(p.grants or p.pending or p.rules or p.budgets)
+
     def test_start_limits_window_and_expiry(self):
         self.p.decide(self.p.propose([self.tap]), [self.tap])
         with self.assertRaises(PermissionError):

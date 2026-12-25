@@ -215,6 +215,7 @@ class Terms:
 
 @dataclass(frozen=True)
 class Request:
+    authority: SessionAuthority
     id: str
     owner: str
     revision: int
@@ -313,6 +314,11 @@ class Permissions:
             return {'microphone', 'task', 'overlay'}
         return set(NAMES) - (set() if self.python_mode else {'python'})
 
+    def _check_authority(self, authority, rules=None):
+        # Device preparation and withdrawal callbacks may run other native decisions.
+        if self.authority is not authority or rules is not None and self.rules is not rules:
+            raise StaleGrantError('Permissions changed during approval')
+
     @property
     def settings_key(self):
         return f'permissions/v1/{self.profile.value}/{self.python_mode or "off"}'
@@ -362,6 +368,7 @@ class Permissions:
             raise ValueError('Invalid saved permissions')
         if mode == 'full' and rules != {k: Terms.unrestricted(k) for k in self.available}:
             raise ValueError('Full access requires all available capabilities')
+        authority, previous = self.authority, self.rules
         changed = {k for k in rules.keys() | self.rules.keys() if rules.get(k) != self.rules.get(k)}
         for (owner, kind), grant in list(self.grants.items()):
             if kind in changed or grant.automatic and not grant.terms.messaging <= choices:
@@ -369,6 +376,7 @@ class Permissions:
                     # Saving access is neither a mute nor an unmute command.
                     continue
                 self.revoke(owner, kind, 'Policy changed')
+                self._check_authority(authority, previous)
         self.excluded = {key for key in self.excluded if key[1] not in changed}
         self.unavailable = {key for key in self.unavailable if key[1] not in changed}
         self.budgets = {k: Usage(count=(used or {}).get(k, 0)) if k in changed else self.budgets[k]
@@ -377,7 +385,9 @@ class Permissions:
         self.version += 1
         self.save_rules()
         self.refresh_links()
+        self._check_authority(authority, rules)
         self.apply_rules()
+        self._check_authority(authority, rules)
         if used is None:  # Reloading settings is not a new native decision.
             for kind in sorted(changed):
                 self.status_changed(AGENT, 0, kind, 'Saved' if kind in rules else 'Removed')
@@ -510,7 +520,8 @@ class Permissions:
 
     def cover(self, terms, owner=AGENT, revision=0, label='Main agent', *, native_watcher=False, pending=None):
         """Issue new revision-bound grants only for the parts covered by native rules."""
-        req = Request(uuid.uuid4().hex, owner, revision, label, tuple(terms))
+        rules = self.rules
+        req = Request(self.authority, uuid.uuid4().hex, owner, revision, label, tuple(terms))
         covered, candidates = self._coverage(req, native_watcher)
 
         def missing(preparing=()):
@@ -528,6 +539,7 @@ class Permissions:
         selected = {k for k, valid in checks.items() if valid is None or valid()}
         remaining = missing(selected)
         try:
+            self._check_authority(req.authority, rules)
             self._check_pending(pending, req.terms, remaining)
         except ValueError:
             self.discard_preparation()
@@ -552,6 +564,7 @@ class Permissions:
             else:
                 self.changed(owner, None, 'Automatic')
             # Native device activation can synchronously revoke a grant.
+            self._check_authority(req.authority, rules)
             remaining = missing()
             self._check_pending(pending, req.terms, remaining)
         except Exception as exc:
@@ -607,7 +620,9 @@ class Permissions:
     def propose(self, terms, owner=AGENT, revision=0, label='Main agent', *, native_watcher=False, resume=False):
         if self.paused:
             raise PermissionError('Permissions paused')
+        authority = self.authority
         self.expire()
+        self._check_authority(authority)
         terms = tuple(terms)
         if not terms or len(terms) > len(NAMES) or len({t.kind for t in terms}) != len(terms):
             raise ValueError('Request each permission once')
@@ -639,9 +654,10 @@ class Permissions:
             terms = missing
         if previous:
             return self.pending[owner]
-        return self._pend(Request(uuid.uuid4().hex, owner, revision, label, terms))
+        return self._pend(Request(authority, uuid.uuid4().hex, owner, revision, label, terms))
 
     def _pend(self, request):
+        self._check_authority(request.authority)
         if not self.current(request):
             raise ValueError('Stale permission request')
         self.pending[request.owner] = request
@@ -693,17 +709,25 @@ class Permissions:
         grant = Grant(uuid.uuid4().hex, request, terms, self.clock(), enabled, automatic)
         if automatic:
             # Admission can drain device events. Never displace a binding installed during that drain.
-            if not self.admit(grant) or key in self.grants or not self.current(request):
+            rules = self.rules
+            admitted = self.admit(grant)
+            self._check_authority(request.authority, rules)
+            if not admitted or key in self.grants or not self.current(request):
                 return None
         else:
             self.revoke(*key, 'Replaced')
+            self._check_authority(request.authority)
+            if key in self.grants or not self.current(request):
+                raise StaleGrantError('Permission recipient changed during approval')
         self.grants[key] = grant
         self._record(request, 'Automatic' if automatic else 'Allowed' if grant.enabled else 'Ready', grant)
         return grant
 
     def enable_microphone(self):
         """The native Unmute button consents to audio, never to the rest of a request."""
+        authority = self.authority
         self.expire()
+        self._check_authority(authority)
         pending = self.pending.get(AGENT)
         terms = next((t for t in pending.terms if t.kind == 'microphone'), None) if pending else None
         grant = self.grants.get((AGENT, 'microphone'))
@@ -711,7 +735,7 @@ class Permissions:
             self.manage(grant, enabled=True)
         else:
             terms = terms or Terms('microphone')
-            request = Request(uuid.uuid4().hex, AGENT, 0, 'Main agent', (terms,))
+            request = Request(authority, uuid.uuid4().hex, AGENT, 0, 'Main agent', (terms,))
             self._grant(request, terms)
             self.changed(AGENT, 'microphone', 'Allowed')
             if pending and self.pending.get(AGENT) is pending and self.get(AGENT, 'microphone'):
