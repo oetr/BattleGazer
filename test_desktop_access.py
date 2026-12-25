@@ -205,6 +205,30 @@ class Access(unittest.TestCase):
         self.assertEqual(self.call('screenshot_pointer')['pointer'], 'inside')
         self.assertEqual(grant.count, 1)
 
+    def test_reflex_ends_active_listen_without_consuming_new_speech(self):
+        from pathlib import Path
+        from unittest.mock import patch
+        from qwen_agent import RemoteVoice
+        from voice_input import VoiceInput
+
+        authorize(self.b, [dict(kind='microphone')])
+        self.desktop.voice = VoiceInput(muted=False)
+        self.desktop.voice._available = True
+        listening = []
+
+        def send(request, *args, **kwargs):
+            return self.call(request['command'], since=request['since'])
+
+        def toggle(_):
+            self.b.set_reflex_mode(True)
+            self.desktop.voice._finalize('Next move')
+
+        with patch('qwen_agent.send_command', side_effect=send), patch('qwen_agent.time.sleep', side_effect=toggle):
+            voice = RemoteVoice(Path('unused.sock'), listening.append)
+            self.assertEqual(voice.wait_for_events_since(0, 1000), ('disabled', []))
+            self.assertEqual(listening, [True, False])
+            self.assertEqual([e.text for e in voice.events_since(0)], ['Next move'])
+
     def test_speech_checks_sample_and_turn_independently_for_each_device(self):
         import time
         from voice_input import VoiceInput

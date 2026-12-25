@@ -1118,6 +1118,9 @@ class DesktopControlBridge(QObject):
                 if command == "move" and "click_button" in request:
                     check_clickable(request["click_button"])
                 response = self.dispatch_job(job, request) if job is not None else self.controller.dispatch(request)
+                if command == "speech_events":
+                    # Let an active listen wait notice a toggle on its existing poll.
+                    response["reflex_mode"] = self.reflex_mode
         except Exception as exc:
             response = {"ok": False, "error": str(exc)}
             if command == 'task_send':

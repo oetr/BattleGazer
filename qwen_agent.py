@@ -56,6 +56,7 @@ class RemoteVoice:
         self._instance_id: str | None = None
         self._available = False
         self._service_available = False
+        self._reflex_mode = False
         self._ever_connected = False
         self.muted = False
         try:
@@ -96,6 +97,7 @@ class RemoteVoice:
                 return []
             self._available = True
             self._service_available = response.get("available") is True
+            self._reflex_mode = response.get("reflex_mode") is True
             self.muted = response.get("muted") is True
             instance_id = response.get("instance_id")
             events = response.get("events", [])
@@ -151,6 +153,8 @@ class RemoteVoice:
         try:
             while True:
                 events = self.events_since(revision)
+                if self._available and self._reflex_mode:
+                    return "disabled", []
                 if events:
                     return "speech", events
                 remaining = deadline - time.monotonic()
@@ -2785,12 +2789,11 @@ def run_turn(messages: list[dict[str, object]],
                         if on_thinking is not None:
                             on_thinking(message.strip())
                         result = {"ok": True}
-                elif name == "listen" and state.get("reflex_mode"):
-                    result = {"status": "disabled", "utterances": [],
-                              "error": "Reflex Mode disables listen. Act now or yield silently; "
-                                       "new input arrives automatically."}
                 elif name == "listen":
-                    result = listen(arguments)
+                    result = {"status": "disabled", "utterances": []} if state.get("reflex_mode") else listen(arguments)
+                    if result["status"] == "disabled":
+                        result["error"] = ("Reflex Mode disables listen. Act now or yield silently; "
+                                           "new input arrives automatically.")
                 else:
                     # Register before submission: the desktop may press even if its reply is lost.
                     if not mouse_cleanup and (name == "mouse_down"
