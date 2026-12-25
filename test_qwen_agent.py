@@ -56,7 +56,8 @@ class QwenAgentTests(unittest.TestCase):
                 return {"id": name, "function": {"name": name, "arguments": json.dumps(arguments)}}
 
             def ask(messages, tools):
-                self.assertEqual({item["function"]["name"] for item in tools}, expected)
+                controls = {"reuse_candidate"} if len(requests) == 1 else set()
+                self.assertEqual({item["function"]["name"] for item in tools}, expected | controls)
                 requests.append(list(messages))
                 if len(requests) == 1:
                     voice.add("Actually, just a sketch.")
@@ -753,6 +754,47 @@ class QwenAgentTests(unittest.TestCase):
         self.assertIn("LLM decision: kept the same pending calls", log)
         self.assertIn("ABOUT TO EXECUTE", log)
         self.assertIn("(this call was returned by reconsideration)", log)
+
+    def test_reuse_pending_answer_keeps_new_speech_without_an_extra_request(self):
+        voice, history, offered = FakeVoice(), [], []
+        answer = dict(role="assistant", content="The layout is ready.")
+
+        def ask(messages, tools):
+            offered.append({t["function"]["name"] for t in tools})
+            if len(offered) == 1:
+                voice.add("Sounds good")
+                return answer
+            return dict(tool_calls=[dict(id="keep", function=dict(name="reuse_candidate", arguments="{}"))])
+
+        self.assertEqual(run_turn(history, ask, lambda *args: self.fail(args), voice=voice), answer["content"])
+        self.assertEqual(len(offered), 2)
+        self.assertNotIn("reuse_candidate", offered[0])
+        self.assertEqual(offered[1], offered[0] | {"reuse_candidate"})
+        self.assertEqual(len(history), 2)
+        self.assertIn("Sounds good", history[0]["content"])
+        self.assertEqual(history[1], answer)
+
+    def test_reuse_after_first_call_runs_only_the_remaining_proposal_once(self):
+        voice, history, events, actions = FakeVoice(), [], [], []
+        first = dict(id="first", function=dict(name="desktop_state", arguments="{}"))
+        remaining = dict(id="next", function=dict(name="worker_status", arguments="{}"))
+        reuse = dict(id="decision", function=dict(name="reuse_candidate", arguments="{}"))
+        replies = iter([dict(tool_calls=[first, remaining]), dict(tool_calls=[reuse]),
+                        dict(role="assistant", content="Done.")])
+
+        def desktop(name, args):
+            actions.append(name)
+            if name == "desktop_state":
+                voice.add("Continue.")
+            return dict(ok=True)
+
+        run_turn(history, lambda *_: next(replies), desktop, voice=voice, max_calls=2,
+                 on_conversation_event=events.append)
+        self.assertEqual(actions, ["desktop_state", "worker_status"])
+        self.assertEqual([m["tool_call_id"] for m in history if m["role"] == "tool"], ["first", "next"])
+        self.assertEqual([e["status"] for e in events if e["id"] == "tool-next"],
+                         ["proposed", "running", "completed"])
+        self.assertNotIn("tool-decision", [e["id"] for e in events])
 
     def test_speech_between_calls_reconsiders_only_remaining_work(self) -> None:
         voice = FakeVoice()

@@ -699,6 +699,9 @@ LISTEN_TOOL = tool("listen", "Wait briefly for newly finalized speech. A timeout
                    "the user to finish speaking.", {
                        "silence_timeout_ms": {"type": "integer", "minimum": 0, "maximum": 1000}},
                    ["silence_timeout_ms"])
+REUSE_TOOL = tool("reuse_candidate", "Keep the current unexecuted candidate exactly as proposed, including a "
+                  "pending text answer. Use once, alone, instead of regenerating an unchanged response. "
+                  "Does not repeat submitted work.")
 STOP_TOOL = tool("stop_all_tools", "Suspend background tasks and cancel queued calls, desktop jobs, typing, scrolling, motion and key or button holds. "
                  "Use immediately when the user asks to stop, including while tools or batches are running. "
                  "This also cancels remaining calls in this response. Already-sent input cannot be undone; "
@@ -1825,9 +1828,8 @@ RECONSIDERATION_INSTRUCTION = (
     "cancellation, changed referents, or additional instructions should modify the candidate appropriately. "
     "Speech recognition can be imperfect; do not turn ambiguous mumbling into consequential actions. "
     "RUNNING CALLS have already started; do not return them again. To stop running work, call "
-    "stop_all_tools immediately. Omitting running calls does not stop them. Only UNEXECUTED "
-    "candidate calls may be kept or replaced by returning them. "
-    "Return the reconsidered response normally, using tool calls for any remaining work. Examples: "
+    "stop_all_tools immediately. Omitting running calls does not stop them. "
+    "Return a new response normally for changed work. Examples: "
     "candidate click Save + 'great job' -> keep it; candidate click Save + 'wait, don't save yet' -> "
     "cancel or change it; candidate click Save + 'and then open Firefox' -> keep Save and incorporate "
     "the additional instruction; candidate clicks a gaze target + 'no, the one on the left' -> reconsider "
@@ -1997,7 +1999,12 @@ def describe_tool_calls(calls: list[dict[str, object]]) -> str:
         return "(none)"
     descriptions = []
     for call in calls:
-        name, arguments = tool_call_signature(call)
+        function = call.get("function", {})
+        raw = function.get("arguments")
+        if isinstance(raw, str) and len(raw) > 300:
+            name, arguments = function.get("name"), f"<{len(raw)} chars>"
+        else:
+            name, arguments = tool_call_signature(call)
         call_id = call.get("id")
         descriptions.append(f"{name}({arguments})" + (f" [id={call_id}]" if call_id else ""))
     return "; ".join(descriptions)
@@ -2091,8 +2098,7 @@ def run_turn(messages: list[dict[str, object]],
     pending_calls: list[dict[str, object]] = []
     pending_response: dict[str, object] | None = None
     pending_screenshots: list[dict[str, object]] = []
-    last_reconsideration: str | None = None
-    last_reconsideration_calls: list[tuple[str, str]] = []
+    reconsidered_ids: set[str] = set()
     proposed_event_ids: set[str] = set()
     anonymous_call_number = 0
     anonymous_event_ids: dict[int, str] = {}
@@ -2258,12 +2264,43 @@ def run_turn(messages: list[dict[str, object]],
             messages.extend(pending_screenshots)
             pending_screenshots.clear()
 
+    def request_response(prompt, candidate=None):
+        tools = model_profile.tools
+        if candidate is not None:
+            tools = [*tools, REUSE_TOOL]
+        check_running()
+        response = metrics.request(ask, prompt, tools)
+        check_running()
+        returned = response.get("tool_calls") or []
+        controls = [call for call in returned if call.get("function", {}).get("name") == "reuse_candidate"]
+        if not controls:
+            return response, None
+        # Consume this decision locally, before proposals, history or desktop dispatch.
+        if any(is_stop(call) for call in returned):
+            return dict(response, tool_calls=[call for call in returned if is_stop(call)]), None
+        try:
+            if candidate is None or len(returned) != 1 or (response.get("content") or "").strip():
+                raise ValueError("expected a single decision about a pending candidate")
+            if json.loads(controls[0]["function"].get("arguments", "{}")) != {}:
+                raise ValueError("expected an empty object")
+        except (TypeError, ValueError) as exc:
+            print(f"[reconsider] rejected reuse_candidate: {exc}", flush=True)
+            return {"content": ""}, "discarded invalid reuse decision"
+        return candidate, "reused the pending candidate"
+
     def reconsider(candidate: dict[str, object], unexecuted: list[dict[str, object]]) -> dict[str, object]:
-        nonlocal last_reconsideration, last_reconsideration_calls
+        nonlocal reconsidered_ids
         flush_screenshots()
         prepare_prompt()
         candidate_copy = dict(candidate)
-        candidate_copy["tool_calls"] = unexecuted
+        if candidate.get("tool_calls"):
+            candidate_copy["tool_calls"] = unexecuted
+        text_only = not candidate.get("tool_calls") and (candidate.get("content") or "").strip()
+        reusable = not permissions_paused and (unexecuted or text_only)
+        instruction = model_profile.reconsideration
+        if reusable:
+            instruction += (" If the new input leaves the pending work unchanged, return only "
+                            "reuse_candidate({}) instead of copying the calls or answer. Respect corrections.")
         print("[reconsider] PAUSING before executing pending work", flush=True)
         print(f"[reconsider] candidate calls: {describe_tool_calls(unexecuted)}", flush=True)
         if not unexecuted and candidate.get("content"):
@@ -2271,7 +2308,7 @@ def run_turn(messages: list[dict[str, object]],
         reconsideration = {
             "role": "user",
             "content": (
-                model_profile.reconsideration
+                instruction
                 + "\n\nUNEXECUTED CANDIDATE RESPONSE JSON:\n"
                 + json.dumps(candidate_copy, ensure_ascii=False, separators=(",", ":"))
                 + "\n\nRUNNING CALLS (already started; do not repeat):\n"
@@ -2285,29 +2322,25 @@ def run_turn(messages: list[dict[str, object]],
         if attachments:
             reconsideration["content"] = [{"type": "text", "text": reconsideration["content"]}, *attachments]
         print("[reconsider] sending conversation + live input + candidate to LLM", flush=True)
-        check_running()
-        response = metrics.request(ask, [*next_prompt(), reconsideration], model_profile.tools)
-        check_running()
+        response, decision = request_response([*next_prompt(), reconsideration], candidate_copy if reusable else None)
         returned_calls = list(response.get("tool_calls") or [])
-        before_signature = [tool_call_signature(call) for call in unexecuted]
-        after_signature = [tool_call_signature(call) for call in returned_calls]
-        last_reconsideration_calls = after_signature
-        if before_signature == after_signature and unexecuted:
-            last_reconsideration = "kept the same pending calls"
-        elif not returned_calls and unexecuted:
-            last_reconsideration = "returned no tool calls; pending tool work was cancelled or deferred"
-        elif not returned_calls:
-            last_reconsideration = "returned a normal answer; no pending tool calls"
-        else:
-            last_reconsideration = "changed or extended the pending calls"
-        print(f"[reconsider] LLM decision: {last_reconsideration}", flush=True)
-        print(f"[reconsider] returned calls: {describe_tool_calls(returned_calls)}", flush=True)
-        if response.get("content"):
-            print(f"[reconsider] returned text: {str(response['content'])[:300]!r}", flush=True)
-        returned_ids = {event_identity(call) for call in returned_calls}
+        if decision is None:
+            if unexecuted and list(map(tool_call_signature, unexecuted)) == list(map(tool_call_signature, returned_calls)):
+                decision = "kept the same pending calls"
+            elif not returned_calls and unexecuted:
+                decision = "returned no tool calls; pending tool work was cancelled or deferred"
+            elif not returned_calls:
+                decision = "returned a normal answer; no pending tool calls"
+            else:
+                decision = "changed or extended the pending calls"
+            print(f"[reconsider] returned calls: {describe_tool_calls(returned_calls)}", flush=True)
+            if response.get("content"):
+                print(f"[reconsider] returned text: {str(response['content'])[:300]!r}", flush=True)
+        print(f"[reconsider] LLM decision: {decision}", flush=True)
+        reconsidered_ids = {event_identity(call) for call in returned_calls}
         for pending in unexecuted:
             event_id = event_identity(pending)
-            if event_id not in returned_ids:
+            if event_id not in reconsidered_ids:
                 pending_name = str(pending.get("function", {}).get("name", "tool"))
                 try:
                     pending_args = json.loads(pending.get("function", {}).get("arguments") or "{}")
@@ -2507,9 +2540,7 @@ def run_turn(messages: list[dict[str, object]],
                     collect_input()
                     prepare_prompt()
                     debug_voice(f"sending LLM request with {len(messages)} conversation messages")
-                    check_running()
-                    pending_response = metrics.request(ask, next_prompt(), model_profile.tools)
-                    check_running()
+                    pending_response, _ = request_response(next_prompt())
                     pending_calls = response_calls(pending_response)
                     continue
 
@@ -2582,12 +2613,11 @@ def run_turn(messages: list[dict[str, object]],
                         if not pending_calls:
                             pending_response = None
                         continue
-                signature = tool_call_signature(call)
-                gate_result = ("this call was returned by reconsideration" if signature in last_reconsideration_calls
+                event_id = event_identity(call)
+                gate_result = ("this call was returned by reconsideration" if event_id in reconsidered_ids
                                else "no new user input observed at the execution gate")
-                if signature in last_reconsideration_calls:
-                    last_reconsideration_calls.remove(signature)
-                emit({"type": "tool", "id": event_identity(call), "name": str(name),
+                reconsidered_ids.discard(event_id)
+                emit({"type": "tool", "id": event_id, "name": str(name),
                       "description": event_tool_description(str(name), arguments), "status": "running"})
                 if name != "listen":
                     print(f"[tool] ABOUT TO EXECUTE {describe_tool_calls([call])} ({gate_result})", flush=True)
