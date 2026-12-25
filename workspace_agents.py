@@ -334,7 +334,10 @@ class WorkspaceAgents:
     def broadcast(self, text):
         if not text.strip() or len(text) > 32000:
             raise ValueError('Enter a shared briefing of up to 32,000 characters')
-        for worker in self.items.values():
+        recipients = [w for w in self.items.values() if w.active]
+        if not recipients:
+            raise ValueError('Approve and start a worker before sharing a briefing')
+        for worker in recipients:
             worker.briefing(text)
 
     def receive(self, source, event):
