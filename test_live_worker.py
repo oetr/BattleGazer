@@ -102,7 +102,8 @@ def on_frame(ctx):
 ''')
         _, _, actions, _ = worker.submit({}, (1, 1), 0, 0, {'keyboard': {'pressed': ['right']}}).result(3)
         self.assertEqual(actions, [['set_keys', ['right']], ['tap', ['x']], ['move', [2, 1]]])
-        for forged in ("[['approve', 'task']]", "[['tap',['x']]] * 17", "[['move', [1, True]]]"):
+        for forged in ("[['approve', 'task']]", "[['tap',['x']]] * 17", "[['move', [1, True]]]",
+                       "[['window', ['A', [False, 0, 400, 300], True]]]", "[['window', ['A', None, 1]]]"):
             w = self.launch('def on_frame(ctx): ctx._intents = ' + forged)
             with self.assertRaises(ValueError):
                 w.submit({}, (1, 1), 0, 0).result(3)

@@ -772,6 +772,18 @@ def create_conversation_window(history: ConversationHistory, settings: object,
                 self.context_tokens.setText("Context unavailable")
             self.provider_model.setToolTip(f'<qt>{escape(self.provider_model.text())}<br>{self.context_tokens.text()}</qt>')
 
+        def dispose(self):
+            self.hide()
+            # A Hide during teardown must not query a replacement page. Delete the
+            # current page before its window-owned WebEngine profile.
+            page = self.view.page()
+            for target in (self.agent_status, self.view, self.view.focusProxy()):
+                if target is not None:
+                    target.removeEventFilter(self)
+                    target.removeEventFilter(page)
+            page.deleteLater()
+            self.deleteLater()
+
         def closeEvent(self, event: object) -> None:
             if output_name:
                 self.hide()

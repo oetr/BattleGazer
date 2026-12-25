@@ -19,7 +19,8 @@ from task_messages import NATIVE_EVENTS, Route, address, encode, identifier, val
 
 VISUAL = ("clock", "countdown", "stopwatch", "drawing", "picture")
 PLACEMENT = {"monitor", "anchor", "offset", "z_index"}
-LIVE_CHANGE = {"monitor", "monitors", "output", "sources", "views", "code", "sync", "fps", "z_index", "inputs", "simulate", "interface"}
+LIVE_CHANGE = {"monitor", "monitors", "output", "sources", "views", "code", "sync", "fps", "z_index", "inputs",
+               "simulate", "interface", "worker_windows"}
 LIST_SECTIONS = ('status', 'permissions', 'details', 'messages', 'links', 'assets')
 ANCHORS = ("top_left", "top_right", "bottom_left", "bottom_right", "center", "pointer")
 DELIVERY = ("local", "immediate", "batched")

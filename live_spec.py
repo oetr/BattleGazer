@@ -12,6 +12,12 @@ MAX_VIEWS = 100
 MAX_SOURCES = 16
 
 
+def worker_name(name):
+    if not isinstance(name, str) or not re.fullmatch(r'[\w -]{1,48}', name) or name.strip() != name:
+        raise ValueError('Use 1–48 letters, digits, spaces, hyphens or underscores for the worker name')
+    return name
+
+
 def check_size(width, height):
     if min(width, height) < 1 or max(width, height) > 32768 or width * height > MAX_PIXELS:
         raise ValueError("Live image must fit 32 megapixels and 32768 pixels per side")
@@ -105,6 +111,10 @@ def validate_live(spec, python_enabled):
     kinds = [Terms.parse(i).kind for i in inputs]
     if not set(kinds) <= INPUT or len(set(kinds)) != len(kinds) or inputs and 'code' not in spec:
         raise ValueError('Specify each input capability once, with live code')
+    windows = spec.get('worker_windows', [])
+    if (not isinstance(windows, list) or len(windows) > 16 or windows and 'code' not in spec
+            or len({worker_name(n).casefold() for n in windows}) != len(windows)):
+        raise ValueError('Specify up to 16 distinct worker windows with live code')
     names = set()
     for src in sources:
         if not isinstance(src, dict):
@@ -133,7 +143,8 @@ def validate_live(spec, python_enabled):
         validate_script(spec['code'], 1)
     elif not spec.get('views'):
         raise ValueError("Live tasks require views or code")
-    return {'monitor', 'monitors', 'output', 'sources', 'views', 'code', 'fps', 'sync', 'inputs', 'simulate'}
+    return {'monitor', 'monitors', 'output', 'sources', 'views', 'code', 'fps', 'sync', 'inputs', 'simulate',
+            'worker_windows'}
 
 
 def validate_intents(intents):
@@ -143,7 +154,12 @@ def validate_intents(intents):
         if not isinstance(pair, list) or len(pair) != 2:
             raise ValueError('Expected an input operation and value')
         op, value = pair
-        if op in ('set_keys', 'tap'):
+        if op == 'window':
+            valid = (isinstance(value, list) and len(value) == 3 and worker_name(value[0])
+                     and type(value[2]) is bool)
+            if valid and value[1] is not None:
+                box(value[1], placement=True)
+        elif op in ('set_keys', 'tap'):
             valid = (isinstance(value, list) and (op != 'tap' or value) and len(value) <= 8 and
                      all(isinstance(k, str) and k.isprintable() and 1 <= len(k) <= 40 for k in value))
         elif op == 'type':

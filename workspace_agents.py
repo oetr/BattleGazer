@@ -4,7 +4,6 @@ from collections import deque
 from contextlib import closing
 import json
 from pathlib import Path
-import re
 import sys
 from threading import Event
 import time
@@ -14,6 +13,7 @@ from PySide6.QtCore import QProcess, QRect
 
 from conversation_window import ConversationHistory, create_conversation_window
 from desktop_control import ToolProfile, checked_screens
+from live_spec import worker_name
 from permissions import Terms, number
 from workspace_audio import SystemFeed
 
@@ -27,9 +27,7 @@ def worker_spec(raw):
     if not isinstance(raw, dict) or set(raw) - {
             'name', 'prompt', 'backend', 'model', 'feeds', 'drafts', 'interval_ms', 'capture'}:
         raise ValueError('Unexpected worker settings')
-    name, prompt = raw.get('name'), raw.get('prompt')
-    if not isinstance(name, str) or not re.fullmatch(r'[\w -]{1,48}', name) or name.strip() != name:
-        raise ValueError('Use 1–48 letters, digits, spaces, hyphens or underscores for the worker name')
+    name, prompt = worker_name(raw.get('name')), raw.get('prompt')
     if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 16000:
         raise ValueError('Specify a role prompt of up to 16,000 characters')
     backend, model = raw.get('backend', 'local'), raw.get('model', '')
@@ -278,8 +276,7 @@ class WorkspaceAgents:
         self.stop(worker)
         if worker.window is not None:
             self.bridge.controller.desktop.protected_windows.remove(worker.window)
-            worker.window.hide()
-            worker.window.deleteLater()
+            worker.window.dispose()
             worker.window = None
         del self.items[worker.spec['name']]
 

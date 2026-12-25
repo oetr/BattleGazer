@@ -50,7 +50,11 @@ def contracts(task):
         yield Terms('capture', detail='; '.join(map(source_scope, sources)))
     if 'code' in s:
         digest = hashlib.sha256(s['code'].encode()).hexdigest()[:12]
-        yield Terms('python', detail=f"{s.get('hook', 'on_frame')} · script {digest}")
+        windows = tuple(s.get('worker_windows', ()))
+        detail = f"{s.get('hook', 'on_frame')} · script {digest}"
+        if windows:
+            detail += f" · destination monitors: {s.get('monitors', [s.get('monitor')])}"
+        yield Terms('python', detail=detail, worker_windows=windows)
     for raw in s.get('inputs', []):
         term = Terms.parse(raw)
         if not (s.get('simulate') and term.kind in WRITES):
@@ -359,6 +363,15 @@ class TaskAccess:
     def deliver(self, stream):
         b, task = self.desktop.control_bridge, stream.task
         usage = task.usage
+        windows = [value for op, value in stream.intents if op == 'window']
+        if windows and not task.spec.get('simulate'):
+            if stream.cancelled or b.stopped or b.cancelled.is_set() or not self.permitted(task):
+                return
+            grant = self.permissions.require(task.id, 'python')
+            if not b.workspace or grant.automatic or not grant.terms.worker_windows:
+                raise PermissionError('Worker layout needs explicit approval in a desktop workspace')
+            b.workers.arrange(windows, grant.terms.worker_windows, stream.outputs)
+
         def send(command, amount=1, **fields):
             if task.spec.get('simulate'):
                 usage['simulated'] = usage.get('simulated', 0) + amount
@@ -382,7 +395,9 @@ class TaskAccess:
             return False
 
         for op, value in stream.intents:
-            if op in ('set_keys', 'set_buttons'):
+            if op == 'window' and task.spec.get('simulate'):
+                usage['simulated'] = usage.get('simulated', 0) + 1
+            elif op in ('set_keys', 'set_buttons'):
                 previous = stream.requested[op]
                 added = [v for v in dict.fromkeys(value) if v not in previous]
                 removed = [v for v in previous if v not in value]

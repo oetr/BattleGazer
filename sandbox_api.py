@@ -202,6 +202,10 @@ class _Context(_Messaging):
         self.keyboard = _Keyboard(inputs.get('keyboard', {}), self._intents)
         self.mouse = _Mouse(inputs.get('mouse', {}), self._intents)
         self.simulating = inputs.get('simulate', False)
+        self.work_areas = {int(i): tuple(rect) for i, rect in inputs.get('work_areas', {}).items()}
+
+    def window(self, name, rect=None, *, front=True):
+        self._intents.append(['window', [name, None if rect is None else list(rect), front]])
 
 
 def _write(packet):

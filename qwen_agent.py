@@ -589,6 +589,12 @@ def task_tools(profile, python_enabled=False):
     if desktop and python_enabled:
         kinds.append("custom_python")
         fields.update(inputs=permission_schema(['keyboard_read', 'keyboard_write', 'mouse_read', 'mouse_write']),
+                      worker_windows=dict(type='array', maxItems=16, uniqueItems=True, items=dict(type='string'),
+                          description='Live Python only, named desktop workspace. Declare exact worker names; '
+                          'native approval required per script. ctx.window(name, [x,y,w,h], front=True) shows or '
+                          'moves output without focus; omit rect to hide. Use desktop coordinates within a single '
+                          'ctx.work_areas[monitor] (x,y,w,h), minimum 320×200. Counts toward 16 intents. For '
+                          'transparent hover selectors read ctx.mouse.position and switch on transitions.'),
                       simulate={'type': 'boolean'})
         description += (' Live: sources=[] for no screen. inputs lists exact input permission terms; simulate=true '
                         'previews and counts actions without real writes. Actual actions require control mode and grants. '

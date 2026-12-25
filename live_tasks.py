@@ -508,7 +508,7 @@ class LiveEngine(QObject):
         if self.closed:
             return
         try:
-            self._layout()
+            screens = self._layout()
             results = future.result()
         except Exception as exc:
             results = [(s, exc, None) for s, _ in batch.streams]
@@ -529,6 +529,8 @@ class LiveEngine(QObject):
                 try:
                     on_delivery = []
                     inputs = self.manager.observations(task, on_delivery)
+                    if task.spec.get('worker_windows'):
+                        inputs['work_areas'] = {i: screens[i].availableGeometry().getRect() for i in stream.outputs}
                     if stream.cancelled or token.is_set() or time.monotonic() >= stream.expires:
                         continue
                     python = store.require(task.id, 'python')

@@ -65,6 +65,7 @@ class Terms:
     detail: str = ''  # Computed locally for a fixed task revision, never request prose.
     messaging: frozenset[str] = frozenset()  # Event flows intrinsic to this task contract.
     monitors: tuple[int, ...] | None = None  # Derived from a live task, not a standalone grant request.
+    worker_windows: tuple[str, ...] = ()  # Only an explicit decision on this Python revision can grant layout.
 
     @classmethod
     def parse(cls, raw):
@@ -191,6 +192,8 @@ class Terms:
             parts.append('desktop-wide')
         if self.detail:
             parts.append(self.detail)
+        if self.worker_windows:
+            parts.append('Show, hide and position worker windows: ' + ', '.join(self.worker_windows))
         return parts
 
     def describe(self, *, saved=False):
@@ -472,7 +475,7 @@ class Permissions:
             key = owner, t.kind
             rule = self.rules.get(t.kind)
             existing = self.grants.get(key)
-            if (not rule or not rule.covers(t) or not t.messaging <= self.messaging or key in self.excluded
+            if (t.worker_windows or not rule or not rule.covers(t) or not t.messaging <= self.messaging or key in self.excluded
                     or owner == AGENT and t.kind == 'task'
                     or owner != AGENT and t.kind in WRITES and self.python_mode != 'control' and not native_watcher
                     or rule.total and self.budgets[t.kind].count >= rule.total):

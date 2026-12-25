@@ -8,7 +8,7 @@ from unittest.mock import Mock
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 os.environ.setdefault('QTWEBENGINE_DISABLE_SANDBOX', '1')
-from PySide6.QtCore import QSettings
+from PySide6.QtCore import QEvent, QSettings
 from PySide6.QtWidgets import QApplication, QLineEdit, QListWidget, QPlainTextEdit, QPushButton
 
 from conversation_window import ConversationHistory, create_conversation_window
@@ -23,6 +23,7 @@ class WorkspaceTests(unittest.TestCase):
     def setUp(self):
         self.desktop = d = OverlayApplication.__new__(OverlayApplication)
         d.application = QApplication.instance() or QApplication([])
+        self.addCleanup(d.application.sendPostedEvents, None, QEvent.Type.DeferredDelete)
         d.monitor_layout = monitor_layout(d.application.screens())
         d.screen_geometries = [s[3] for s in d.monitor_layout]
         d.geometry = d.screen_geometries[0]
@@ -308,7 +309,7 @@ class WorkspaceTests(unittest.TestCase):
         d.conversation_window = window = create_conversation_window(
             d.conversation_history, d.conversation_settings, d.current_microphone_state,
             d.set_microphone_muted, d.submit_typed_message, set_agent_enabled=d.set_agent_enabled)
-        self.addCleanup(window.close)
+        self.addCleanup(window.dispose)
         window.install_tasks(d.tasks)
         window.install_permissions(self.bridge)
         window.install_workspaces(self.store)
@@ -344,6 +345,57 @@ class WorkspaceTests(unittest.TestCase):
         self.assertFalse(b.history)
         workers.reset()
         self.assertFalse(d.protected_windows)
+
+    @unittest.skipUnless(Path('/usr/bin/bwrap').exists(), 'requires Bubblewrap')
+    def test_hover_switches_worker_windows_in_focus_only_after_layout_approval(self):
+        self.prepare_session()
+        d, b = self.desktop, self.bridge
+        d.switch_workspace('Live', new_brief='')
+        self.addCleanup(b.workers.reset)
+        a = b.workers.configure(dict(name='A', prompt='Expand'))
+        other = b.workers.configure(dict(name='B', prompt='Critique'))
+        d.overlay.winId.return_value = 99
+        b.access.monitor.open = b.access.monitor.sync = Mock()
+        b.access.monitor.read = Mock()
+        p = b.permissions
+        p.configure('custom', [Terms('task'), Terms('overlay'), Terms('python'), Terms.unrestricted('mouse_read')])
+        spec = dict(kind='live', sources=[], monitor=0, worker_windows=['A', 'B'],
+                    inputs=[dict(kind='mouse_read', operations=['position'])], code='''
+def on_frame(ctx):
+    x, y, w, h = ctx.work_areas[0]
+    if ctx.mouse.position and ctx.mouse.position[1] < y + 20:
+        left = ctx.mouse.position[0] < x + w // 2
+        ctx.window('B' if left else 'A')
+        ctx.window('A' if left else 'B', (x, y + 20, 400, 280))
+''')
+        owner = d.tasks.execute('task_start', dict(spec=spec))['id']
+        engine = d.tasks.live
+        self.assertNotIn(owner, engine.streams)
+        req = p.pending[owner]
+        self.assertEqual([(t.kind, t.worker_windows) for t in req.terms], [('python', ('A', 'B'))])
+        p.decide(req, req.terms)
+        b.set_focus(True)
+        stream = engine.streams[owner]
+
+        def hover(x):
+            b.access.monitor.read.return_value = dict(position=[x, 5])
+            stream.due = 0
+            engine.advance()
+            engine.pending[0].result(timeout=3)
+            engine.collect()
+            self.assertNotEqual(stream.task.status, 'failed', stream.task.error)
+            stream.pending.result(timeout=3)
+            engine.callbacks()
+            self.assertNotEqual(stream.task.status, 'failed', stream.task.error)
+
+        hover(5)
+        self.assertTrue(a.window.isVisible())
+        hover(d.geometry[2] - 5)
+        self.assertTrue(other.window.isVisible() and not a.window.isVisible())
+        self.assertNotIn((owner, 'mouse_write'), p.grants)
+        d.tasks.execute('task_update', dict(id=owner, revision=1, change=dict(action='configure', worker_windows=['A'])))
+        self.assertNotIn(owner, engine.streams)
+        self.assertEqual(p.pending[owner].terms[0].worker_windows, ('A',))
 
     def test_native_create_save_and_reopen(self):
         window = self.window()
