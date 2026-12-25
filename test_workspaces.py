@@ -511,6 +511,21 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(self.send('task_receive', generation=b.generation, arguments={})['messages'], [])
         self.assertEqual([m['data'] for m in b.tasks.read_mail('layout')], [dict(text='Keep')])
 
+    def test_focus_fences_deferred_main_sends_and_native_decisions_without_a_queue_drain(self):
+        self.prepare_session()
+        self.desktop.switch_workspace('Live', new_brief='')
+        b, tasks = self.bridge, self.desktop.tasks
+        b.permissions.configure('custom', [Terms('task'), Terms('overlay')])
+        clock = tasks.start(dict(kind='clock'))
+        self.assertTrue(tasks.send_agent(dict(id=clock.id, message={'type': 'ping'}))['pending'])
+        route, = tasks.links
+        b.set_focus(True)
+        tasks.events.decisions.append(dict(task=AGENT, event='private'))
+        b.set_focus(False)
+        tasks.decide_link(route, True)
+        self.assertFalse(tasks.read_mail(clock.id))
+        self.assertFalse(self.send('take_permission_events', generation=b.generation)['events'])
+
     def test_focus_does_not_replay_keyboard_or_mouse_events_to_main(self):
         self.prepare_session()
         self.desktop.switch_workspace('Live', new_brief='')

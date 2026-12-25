@@ -13,6 +13,7 @@ from desktop_control import CAPTURE_FIELDS, TASK_Z, ToolProfile, capture_options
 from screen_tools import TaskDetector, WATCHERS, validate_watcher
 from live_spec import validate_live
 from python_sandbox import validate_script
+from session_authority import Privacy
 from task_callbacks import HOOKS, validate_state
 from task_messages import NATIVE_EVENTS, Route, address, encode, identifier, validate_send
 
@@ -281,7 +282,8 @@ class Task:
 
 
 class EventQueue:
-    def __init__(self):
+    def __init__(self, scope=None):
+        self.scope = scope
         self.pending = deque()
         # Native decisions must survive ordinary event coalescing, TTL and overflow.
         self.decisions = []
@@ -343,9 +345,16 @@ class TaskManager:
         self.clock = clock
         self.wall = wall
         self.tasks = {}
-        self.events = EventQueue()
+        self.privacy = Privacy()
+        self._events = EventQueue(self.privacy.scope)
         self.keys = {}
         self.retired_keys = deque(maxlen=128)
+
+    @property
+    def events(self):
+        if self._events.scope is not self.privacy.scope:
+            self._events = EventQueue(self.privacy.scope)
+        return self._events
 
     def prepare(self, task):
         validate_spec(task.spec, self.profile, self.python_enabled)
@@ -486,7 +495,7 @@ class TaskManager:
         return task.describe(self.clock())
 
     def suspend(self):
-        self.events = EventQueue()
+        self._events = EventQueue(self.privacy.scope)
         for task in list(self.tasks.values()):
             if task.status == "running":
                 self.update(task.id, task.revision, {"action": "suspend"})

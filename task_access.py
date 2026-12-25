@@ -63,7 +63,7 @@ def contracts(task):
 
 class TaskAccess:
     def init_messaging(self):
-        self.bus = MessageBus(self.clock, self.mail_ready)
+        self.bus = MessageBus(self.clock, self.mail_ready, authority=self.permissions.authority)
         self.links = {}
         self.routes = {}
         self.deferred = []
@@ -73,6 +73,8 @@ class TaskAccess:
     def bind_permissions(self):
         bridge = self.desktop.control_bridge
         self.permissions = bridge.permissions
+        self.privacy = self.permissions.privacy
+        self.init_messaging()
         self.permissions.refresh_links = self.refresh_links
         self.permissions.current = self.current_request
         self.permissions.refresh_tasks = self.apply_saved_access
@@ -155,6 +157,8 @@ class TaskAccess:
         return route
 
     def send_agent(self, args):
+        if self.privacy.private:
+            raise ValueError('Main agent unavailable in Focus')
         target = self.resolve(args['id'], AGENT) if 'id' in args else None
         if target == AGENT:
             raise ValueError('Choose a task recipient')
@@ -180,13 +184,13 @@ class TaskAccess:
         body = encode(item, sort_keys=True)
         if len(self.deferred) >= MAX_PENDING or sum(len(d.body) for d in self.deferred) + len(body) > MAX_BYTES:
             raise ValueError('Too many messages awaiting approval')
-        self.deferred.append(Deferred(routes, self.clock(), key, body))
+        self.deferred.append(Deferred(self.privacy.scope, routes, self.clock(), key, body))
         return dict(pending=True, status='pending', queued=0, recipient=target, expires_in_s=TTL)
 
     def expire_deferred(self):
         if self.deferred:
             now = self.clock()
-            self.deferred = [d for d in self.deferred if now - d.at < TTL]
+            self.deferred = [d for d in self.deferred if d.scope is self.privacy.scope and now - d.at < TTL]
 
     def flush_deferred(self, route):
         self.expire_deferred()
@@ -197,7 +201,8 @@ class TaskAccess:
             try:
                 for required in operation.routes:
                     self.check_endpoints(required)
-                self.bus.send(AGENT, json.loads(operation.body))
+                if operation.scope is self.privacy.scope:
+                    self.bus.send(AGENT, json.loads(operation.body))
             except ValueError:
                 self.bus.boxes[operation.routes[0].recipient].counts['blocked'] += 1
 
@@ -227,7 +232,7 @@ class TaskAccess:
             if owner is None or owner in (route.sender, route.recipient):
                 self.unlink(route)
         if owner is None:
-            self.bus = MessageBus(self.clock, self.mail_ready)
+            self.bus = MessageBus(self.clock, self.mail_ready, authority=self.permissions.authority)
 
     def apply_saved_access(self):
         for task in self.tasks.values():

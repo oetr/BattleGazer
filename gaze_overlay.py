@@ -587,9 +587,6 @@ class DesktopControlBridge(QObject):
                 self.workers.prepare_public_audio()
                 self.access.refresh_inputs(restore_main=True)
             desktop.conversation_window.set_focus_mode(enabled)
-            from local_tasks import EventQueue
-            self.tasks.events = EventQueue()
-            self.tasks.bus.discard_pending(AGENT)
             if not enabled:
                 if desktop.voice is not None:
                     desktop.voice.set_main_delivery(True)

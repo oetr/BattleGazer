@@ -39,6 +39,38 @@ class Messaging(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'withdrawn'):
             self.bus.send('paper', item, dispatch=dispatch)
 
+    def test_focus_changes_only_the_main_leg_of_an_inflight_broadcast(self):
+        bus = self.bus
+        bus.connect(Route('paper', 'agent', channel='news', delivery='immediate'))
+        bus.connect(Route('paper', 'layout', channel='news'))
+        with bus.privacy.transition(True):
+            dispatch = bus.dispatch('paper', [])
+        with bus.privacy.transition(False):
+            pass
+        result = bus.send('paper', dict(channel='news', message={'text': 'private'}), dispatch=dispatch)
+        self.assertEqual((result['queued'], result['rejected']), (1, 1))
+        self.assertFalse(bus.read('agent'))
+        self.assertEqual(bus.read('layout')[0]['data'], {'text': 'private'})
+
+    def test_main_requests_receipts_waiters_and_retries_share_one_scope(self):
+        bus = self.bus
+        bus.connect(Route('paper', 'agent', delivery='inbox'))
+        mid = self.send('delivered', wait_for_reply=True, key='key')['message_id']
+        finished = []
+        bus.wait(mid, 'paper', lambda *args: finished.append(args))
+        bus.read('paper')
+        self.send('queued')
+        with bus.privacy.transition(True):
+            self.assertFalse(bus.read('paper'))
+            with self.assertRaises(ValueError):
+                self.send('closed')
+        with bus.privacy.transition(False):
+            pass
+        with self.assertRaisesRegex(ValueError, 'expired'):
+            bus.send('paper', dict(id='agent', reply_to=mid, message={}))
+        self.assertEqual(finished, [('blocked', None, True)])
+        self.assertNotEqual(self.send('fresh', key='key')['message_id'], mid)
+
     def test_no_eviction_and_bounded_reads(self):
         for i in range(64):
             self.send(i)

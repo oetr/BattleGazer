@@ -12,6 +12,7 @@ import time
 import uuid
 
 from permissions import AGENT
+from session_authority import Privacy
 
 
 MAX_PENDING = 64
@@ -111,6 +112,7 @@ class Route:
 
 @dataclass(frozen=True)
 class Deferred:
+    scope: object
     routes: tuple
     at: float
     key: str | None
@@ -119,6 +121,8 @@ class Deferred:
 
 @dataclass(frozen=True)
 class Dispatch:
+    graph: object
+    scope: object
     epoch: int
     sources: tuple
     hops: int
@@ -238,9 +242,13 @@ class Rate:
 
 
 class MessageBus:
-    def __init__(self, clock=time.monotonic, on_ready=None):
+    def __init__(self, clock=time.monotonic, on_ready=None, *, authority=None):
         self.on_ready = on_ready
         self.clock = clock
+        self.graph = object()
+        self.authority = authority
+        self.privacy = authority.store.privacy if authority else Privacy()
+        self.scope = self.privacy.scope
         self.waiters = {}
         self.boxes = defaultdict(partial(Inbox, self.waiters))
         self.routes = {}
@@ -249,6 +257,27 @@ class MessageBus:
         self.epoch = 0
         self.approved = {}
         self.retries = OrderedDict()
+
+    def sync_main(self):
+        """Only the main endpoint changes lifetime at a Focus boundary."""
+        if self.scope is self.privacy.scope:
+            return
+        self.scope = self.privacy.scope
+        self.forget(AGENT)
+        self.retries.clear()
+        for route in self.approved:
+            if AGENT in (route.sender, route.recipient):
+                self.rates.pop(route, None)
+            if route.sender == AGENT and (box := self.boxes.get(route.recipient)):
+                box.cancel(route)
+        waiting = tuple(self.waiters.values())
+        self.waiters.clear()
+        for waiter in waiting:
+            waiter.callback('blocked', None, waiter.delivered)
+
+    @property
+    def revoked(self):
+        return self.authority is not None and self.authority.store.authority is not self.authority
 
     def reserve_alias(self, route):
         if not route.alias:
@@ -304,24 +333,28 @@ class MessageBus:
                 self.complete(mid, 'blocked')
 
     def wait(self, mid, recipient, callback):
+        self.sync_main()
+        if self.revoked or self.privacy.private:
+            callback('blocked', None, False)
+            return
         self.waiters[mid] = ReplyWait(self.routes[AGENT, None][recipient], self.routes[recipient, None][AGENT], callback)
 
     def complete(self, mid, status, reply=None):
+        self.sync_main()
         waiter = self.waiters.pop(mid, None)
         if waiter:
+            if self.revoked:
+                status, reply = 'blocked', None
             waiter.callback(status, reply, waiter.delivered)
 
     def forget(self, owner):
         self.boxes.pop(owner, None)
         self.rates.pop(owner, None)
 
-    def discard_pending(self, recipient):
-        # A privacy boundary cancels the entire queue without issuing delivery receipts.
-        if box := self.boxes.get(recipient):
-            for slot in list(box.pending):
-                box.remove(slot, 'cancelled')
-
     def read(self, recipient, *, on_delivery=None, waking=False):
+        self.sync_main()
+        if self.revoked or recipient == AGENT and self.privacy.private:
+            return []
         box = self.boxes.get(recipient)
         if not box or not box.pending:
             return []
@@ -330,16 +363,20 @@ class MessageBus:
     def dispatch(self, owner, messages):
         # A worker may forward the whole batch, even without explicitly replying.
         receipts = [self.boxes[owner].receipts[m['id']] for m in messages or ()]
-        return Dispatch(self.epoch, tuple(r[0] for r in receipts), max((r[1] + 1 for r in receipts), default=0),
-                        self.aliases.get(owner, {}))
+        return Dispatch(self.graph, self.privacy.scope, self.epoch, tuple(r[0] for r in receipts),
+                        max((r[1] + 1 for r in receipts), default=0), self.aliases.get(owner, {}))
 
     def has_retry(self, key):
+        self.sync_main()
         now = self.clock()
         while self.retries and now - next(iter(self.retries.values()))[0] >= TTL:
             self.retries.popitem(last=False)
         return key in self.retries
 
     def send(self, sender, item, *, hops=0, dispatch=None):
+        self.sync_main()
+        if self.revoked or sender == AGENT and self.privacy.private:
+            raise ValueError('Message endpoint unavailable')
         validate_send(item, agent=sender == AGENT)
         now = self.clock()
         channel = item.get('channel')
@@ -356,9 +393,11 @@ class MessageBus:
             targets = targets.values()
         recipients = len(targets)
         if dispatch:
-            if any(r not in self.approved or self.approved[r] > dispatch.epoch for r in dispatch.sources):
+            if dispatch.graph is not self.graph or any(
+                    r not in self.approved or self.approved[r] > dispatch.epoch for r in dispatch.sources):
                 raise ValueError('Message source withdrawn')
-            targets = tuple(r for r in targets if self.approved[r] <= dispatch.epoch)
+            targets = tuple(r for r in targets if self.approved[r] <= dispatch.epoch
+                            and (r.recipient != AGENT or dispatch.scope is self.scope))
             hops = max(hops, dispatch.hops)
         if not targets:
             raise ValueError('No approved message route')
@@ -408,7 +447,7 @@ class MessageBus:
                     slot = next(reversed(box.pending))
                     box._commit([(slot, box.pending[slot], message)], now)
                     self.complete(message['reply_to'], 'delivered', message)
-                elif self.on_ready and len(box.pending) == 1:
+                elif self.on_ready and len(box.pending) == 1 and not (route.recipient == AGENT and self.privacy.private):
                     self.on_ready(route.recipient)
         if not queued:
             raise ValueError('Mailbox full or route rate limited')

@@ -119,9 +119,9 @@ class LayerTasks(TaskAccess, TaskManager):
         self.inflight = {}
         self.native_ready = set()
         self.live = None
-        self.init_messaging()
         if detached:
             self.permissions = desktop.control_bridge.permissions
+            self.init_messaging()
         else:
             self.bind_permissions()
 
