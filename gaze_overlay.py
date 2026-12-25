@@ -911,6 +911,10 @@ class DesktopControlBridge(QObject):
             if turn is not None and (type(turn) is not int or not 0 < turn <= posted):
                 raise ValueError("Invalid mouse turn")
             self.buttons.drain()
+            stale = (envelope['generation'] != self.generation or
+                     request.get('generation', self.generation) != self.generation)
+            event = request.get('event', {}) if command == 'conversation_event' else {}
+            terminal_tool = event.get('type') == 'tool' and event.get('status') in ('completed', 'failed', 'cancelled')
             response = None
             if command == "agent_state":
                 response = {"ok": True, "stopped": self.stopped, "generation": self.generation, "session": self.session,
@@ -919,9 +923,10 @@ class DesktopControlBridge(QObject):
                     response['workspace'] = self.workspace
                 if self.python_mode:
                     response["python_sandbox"] = self.python_mode
-            elif self.workspace and (envelope['generation'] != self.generation or
-                                     request.get('generation', self.generation) != self.generation):
-                # Even terminal tool events and status queries must not cross workspaces.
+            elif command == 'conversation_event' and request.get('session', self.session) != self.session:
+                response = dict(ok=False, cancelled=True)
+            elif self.workspace and stale and not (terminal_tool and request.get('session') == self.session):
+                # Stop and Pause change generation, but a tool can still finish in its own conversation.
                 response = dict(ok=False, cancelled=True)
             elif self.permissions.paused and (job is not None or command not in CONVERSATION_COMMANDS):
                 response = dict(ok=False, error='Permissions paused: conversation only')
@@ -929,11 +934,9 @@ class DesktopControlBridge(QObject):
                 response = dict(ok=False, cancelled=True)
             elif command == 'permission_status' and job is None:
                 response = dict(ok=True, **self.access.command(command, request.get('arguments', {})))
-            elif (command == "conversation_event" and request.get("event", {}).get("type") == "tool"
-                  and request["event"].get("status") in ("completed", "failed", "cancelled")):
+            elif terminal_tool:
                 response = self.controller.dispatch(request)
-            elif (self.stopped or envelope["generation"] != self.generation
-                  or request.get("generation", self.generation) != self.generation
+            elif (self.stopped or stale
                   or envelope["expired"].is_set()
                   or job is not None and self.job_expired(job)
                   or (job is not None or command in INPUT_COMMANDS or command in JOB_TOOLS

@@ -245,8 +245,10 @@ class QwenAgentTests(unittest.TestCase):
             nonlocal current
             command = request['command']
             if command == 'agent_state':
-                return dict(ok=True, stopped=False, generation=current, session=current, profile='chat',
+                return dict(ok=True, stopped=False, generation=current, session=f'gui-{current}', profile='chat',
                             workspace=dict(name=current, brief=f'{current} design'))
+            if command == 'conversation_event':
+                self.assertEqual(request['session'], f'gui-{current}')
             if command == 'speech_events':
                 self.assertEqual(request['generation'], current)
                 return dict(ok=True, instance_id='mic', revision=0, events=[], muted=True)

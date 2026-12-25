@@ -2811,7 +2811,7 @@ def main() -> None:
 
     def send_event(event: dict[str, object]) -> None:
         try:
-            send({"command": "conversation_event", "event": event})
+            send({"command": "conversation_event", "session": gui_session, "event": event})
         except (OSError, RuntimeError, ValueError):
             pass
 

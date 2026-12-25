@@ -102,6 +102,30 @@ class WorkspaceTests(unittest.TestCase):
         self.desktop.switch_workspace('Blank')
         self.assertTrue(self.send('task_list', generation=self.bridge.generation, arguments={})['ok'])
 
+    def test_terminal_tool_events_survive_pause_and_stop_but_not_reopening(self):
+        window = self.window()
+        d = self.desktop
+        d.switch_workspace('Practice', new_brief='')
+        for action in ('pause', 'stop'):
+            turn = dict(generation=self.bridge.generation, session=self.bridge.session)
+            tool = dict(type='tool', id=action, name='run_python', description='Drawing')
+            self.assertTrue(self.send('conversation_event', **turn, event=dict(tool, status='running'))['ok'])
+            self.assertIn('Drawing', window.agent_status.accessibleName())
+            if action == 'pause':
+                self.bridge.pause_permissions(True)
+            else:
+                d.set_agent_enabled(False)
+            self.assertTrue(self.send('conversation_event', **turn, event=dict(tool, status='running'))['cancelled'])
+            end = dict(tool, status='cancelled')
+            self.assertTrue(self.send('conversation_event', **turn, event=end)['ok'])
+            self.assertEqual(d.conversation_history.latest()[0][-1]['status'], 'cancelled')
+            self.assertNotIn('Drawing', window.agent_status.accessibleName())
+            if action == 'pause':
+                self.bridge.pause_permissions(False)
+        d.switch_workspace('Practice')
+        self.assertTrue(self.send('conversation_event', **turn, event=end)['cancelled'])
+        self.assertFalse(d.conversation_history)
+
     def test_switch_preserves_native_pause_and_stop(self):
         self.prepare_session()
         self.store.save('Blank', '', blank=True)
