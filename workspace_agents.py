@@ -2,6 +2,7 @@
 
 from collections import deque
 from contextlib import closing
+from itertools import chain
 import json
 from pathlib import Path
 import sys
@@ -77,6 +78,7 @@ class Worker:
         self.public_snapshot = None
         self.private_request = False
         self.drafts = {}
+        self.interrupted = deque(maxlen=16)
         self.received = self.published = self.started = None
         self.probing = self.probed = False
         self.next_request = 0
@@ -138,6 +140,7 @@ class Worker:
         self.started = None
         self.error = error
         self.drafts.clear()
+        self.interrupted.clear()
         self.inflight.clear()
         process, self.process = self.process, None
         if process is not None:
@@ -171,6 +174,7 @@ class Worker:
                 self.bus.discard_pending(self.owner)
                 self.dispatch = None
             self.drafts.clear()
+            self.interrupted.clear()
             self.inflight.clear()
             self.pending = self.pending_final = False
 
@@ -210,6 +214,15 @@ class Worker:
         self.received = self.clock()
         self.pending = True
 
+    def cut_audio(self, source):
+        # A mute isn't a correction. Finish accepted work, but never carry the
+        # unfinished transcript into subsequent requests as a live draft.
+        for key in list(self.drafts):
+            if key[0] == source:
+                text = self.drafts.pop(key)
+                if self.pending and self.inflight.get(key) != text:
+                    self.interrupted.append((key, text[-16000:]))
+
     def messages(self):
         messages = [dict(role='system', content=self.spec['prompt'])]
         if self.brief:
@@ -222,7 +235,7 @@ class Worker:
             if remaining <= 0:
                 break
         messages.extend(reversed(tail))
-        for (feed, _), text in self.drafts.items():
+        for (feed, _), text in chain(self.interrupted, self.drafts.items()):
             messages.append(dict(role='user', content=f'{feed} (unfinished): {text[-16000:]}'))
         return messages
 
@@ -246,7 +259,7 @@ class Worker:
             return
         self.pending = False
         mail = self.bus.read(self.owner) if self.bus else []
-        if not mail and not self.drafts and not self.pending_final:
+        if not (mail or self.drafts or self.interrupted or self.pending_final):
             return
         if self.bus:
             self.dispatch = self.bus.dispatch(self.owner, mail)
@@ -259,7 +272,9 @@ class Worker:
         self.pending_final = False
         self.obsolete = False
         self.inflight = self.drafts.copy()
-        self.request(self.messages(), capture)
+        messages = self.messages()
+        self.interrupted.clear()
+        self.request(messages, capture)
 
     def request(self, messages, capture):
         now = self.clock()
@@ -391,6 +406,10 @@ class WorkspaceAgents:
 
     def subscribed(self, source):
         return any(w.active and source in w.spec['feeds'] for w in self.items.values())
+
+    def cut_audio(self, source):
+        for worker in self.items.values():
+            worker.cut_audio(source)
 
     def clear_drafts(self, source):
         for w in self.items.values():

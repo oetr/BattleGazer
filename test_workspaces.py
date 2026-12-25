@@ -522,6 +522,41 @@ class WorkspaceTests(unittest.TestCase):
             self.assertEqual(voice._audio_queue.get_nowait()[0], fresh)
             self.assertTrue(voice._audio_queue.empty())
 
+    def test_monitor_mute_finishes_accepted_turns_and_discards_delayed_audio(self):
+        self.prepare_session()
+        d, workers = self.desktop, self.bridge.workers
+        d.switch_workspace('Live', new_brief='')
+        worker = workers.configure(dict(name='Notes', prompt='Summarize', feeds=['system']))
+        workers.start(worker)
+        worker.send = Mock()
+        feed = self.start_audio()
+        process = feed.process
+        feed.voice._notify_transcription(dict(id='a', status='draft', text='First'))
+        d.application.processEvents()
+        workers.tick()
+        worker.send.assert_called_once()
+        feed.voice._notify_transcription(dict(id='a', status='draft', text='First extended'))
+        d.application.processEvents()
+        feed.voice._finalize('Delayed')
+        feed.set_muted(True)
+        process.kill.assert_called_once()
+        self.assertIsNone(feed.process)
+        worker.complete('First answer')
+        self.assertEqual(worker.read_reply()['text'], 'First answer')
+        worker.next_request = 0
+        workers.tick()
+        self.assertIn('First extended', str(worker.send.call_args))
+        worker.complete('Second answer')
+        feed.set_muted(False)
+        process.readAllStandardOutput.return_value = b'x' * 3200
+        process.readyReadStandardOutput.connect.call_args.args[0]()
+        process.readAllStandardOutput.assert_not_called()
+        self.assertIsNot(feed.process, process)
+        feed.voice._finalize('Live')
+        d.application.processEvents()
+        self.assertEqual([m['content'] for m in worker.messages()],
+                         ['Summarize', 'First answer', 'Second answer', 'system: Live'])
+
     def test_monitor_disconnect_does_not_interrupt_mic_or_replay_old_output(self):
         self.prepare_session()
         d, b = self.desktop, self.bridge
