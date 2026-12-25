@@ -273,6 +273,7 @@ class Permissions:
         self.grants = {}
         self.paused = False
         self.settings = None
+        self.session_only = False
         self.mode = 'ask'
         self.rules = {}
         self.messaging = frozenset()
@@ -305,7 +306,7 @@ class Permissions:
         return f'permissions/v1/{self.profile.value}/{self.python_mode or "off"}'
 
     def save_rules(self):
-        if self.settings is not None:
+        if self.settings is not None and not self.session_only:
             data = dict(mode=self.mode, messaging=sorted(self.messaging), rules=[t.rule_data() for t in self.rules.values()],
                         used={k: self.budgets[k].count for k, t in self.rules.items() if t.total})
             self.settings.setValue(self.settings_key, json.dumps(data))
@@ -706,7 +707,14 @@ class Permissions:
             if self.get(AGENT, 'microphone'):
                 self.status_changed(AGENT, 0, 'microphone', 'Allowed')
 
-    def invalidate(self, owner=None, *, grant_reason='Invalidated'):
+    def enter_workspace(self):
+        # Keep the global pause and explicit Revoke all, but never import or overwrite launch rules.
+        self.session_only = True
+        self.invalidate(clear_saved=False)
+        self.history.clear()
+        self.cutoff.clear()
+
+    def invalidate(self, owner=None, *, grant_reason='Invalidated', clear_saved=True):
         for key, req in list(self.pending.items()):
             if owner is None or key == owner:
                 del self.pending[key]
@@ -730,7 +738,7 @@ class Permissions:
         self.excluded.clear()
         self.unavailable.clear()
         self.version += 1
-        if self.settings is not None:
+        if clear_saved and self.settings is not None:
             self.settings.remove('permissions/v1')
         self.save_rules()
         for grant in revoked.values():

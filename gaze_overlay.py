@@ -43,6 +43,7 @@ from screen_tools import ScreenJob
 from desktop_access import DesktopAccess
 from permissions import AGENT
 from task_layers import LayerTasks, load_picture, paint_layers
+from workspaces import WorkspaceStore
 from smooth_scroll import MouseOutput
 
 import numpy as np
@@ -477,6 +478,7 @@ class DesktopControlBridge(QObject):
         self.lock = Lock()
         self.stopped = False
         self.permission_cutoff = 0
+        self.workspace = None
         self.session = uuid.uuid4().hex
         self.generation = uuid.uuid4().hex
         self.cancelled = Event()
@@ -517,6 +519,32 @@ class DesktopControlBridge(QObject):
             self.permissions.load_rules(settings)
         except ValueError as exc:
             print(f'{exc}; using Ask as needed', file=sys.stderr, flush=True)
+
+    def activate_workspace(self, workspace, staged):
+        with self.lock:
+            self.generation = uuid.uuid4().hex
+            was_cancelled = self.cancelled.is_set()
+            old = self.tasks
+            old.save()
+            settings, old.settings = old.settings, None
+            try:
+                if not self.stop_tools():
+                    raise RuntimeError('Input release pending. The agent has stopped; try switching again.')
+            except Exception:
+                self.stopped = True
+                old.settings = settings
+                raise
+            # Settle outstanding captures against the original budgets before revoking them.
+            old.close()
+            self.permissions.enter_workspace()
+            self.access.timed_button = None
+            old.layers.clear()
+            staged.bind_permissions()
+            self.workspace = workspace
+            self.session = uuid.uuid4().hex
+            self.permission_cutoff = time.monotonic_ns()
+            if not (was_cancelled or self.stopped or self.permissions.paused):
+                self.cancelled = Event()
 
     def pause_permissions(self, paused):
         """Native only. Invalidate in-flight turns without stopping chat or microphone input."""
@@ -887,8 +915,14 @@ class DesktopControlBridge(QObject):
             if command == "agent_state":
                 response = {"ok": True, "stopped": self.stopped, "generation": self.generation, "session": self.session,
                             "profile": self.profile.value, "permissions_paused": self.permissions.paused}
+                if self.workspace:
+                    response['workspace'] = self.workspace
                 if self.python_mode:
                     response["python_sandbox"] = self.python_mode
+            elif self.workspace and (envelope['generation'] != self.generation or
+                                     request.get('generation', self.generation) != self.generation):
+                # Even terminal tool events and status queries must not cross workspaces.
+                response = dict(ok=False, cancelled=True)
             elif self.permissions.paused and (job is not None or command not in CONVERSATION_COMMANDS):
                 response = dict(ok=False, error='Permissions paused: conversation only')
             elif command not in CONVERSATION_COMMANDS and request.get('turn_start', posted) < self.permission_cutoff:
@@ -1024,16 +1058,21 @@ class DesktopControlBridge(QObject):
 
 
 class VoiceUpdateBridge(QObject):
-    update = Signal(object)
+    update = Signal(int, object)
 
     def __init__(self, callback: object) -> None:
         super().__init__()
         self.callback = callback
+        self.epoch = 0
         self.update.connect(self.dispatch, Qt.ConnectionType.QueuedConnection)
 
-    @Slot(object)
-    def dispatch(self, update: object) -> None:
-        self.callback(update)
+    def post(self, update):
+        self.update.emit(self.epoch, update)
+
+    @Slot(int, object)
+    def dispatch(self, epoch, update):
+        if epoch == self.epoch:
+            self.callback(update)
 
 
 def resolve_key(name: str) -> object:
@@ -1832,8 +1871,8 @@ class OverlayApplication:
             self.voice = VoiceInput(
                 debug=args.voice_debug,
                 endpointing_mode=args.voice_endpointing,
-                on_transcription=self.voice_updates.update.emit,
-                on_state=self.voice_updates.update.emit,
+                on_transcription=self.voice_updates.post,
+                on_state=self.voice_updates.post,
                 muted=True,
                 snapshot=self._voice_desktop_snapshot,
             )
@@ -1879,12 +1918,12 @@ class OverlayApplication:
         self.snapshot_timer.timeout.connect(self._refresh_voice_snapshot)
         self.snapshot_timer.start(30)
         self.tasks = LayerTasks(self, paint_annotation)
-        self.control_bridge.tasks = self.tasks
-        self.application.screenAdded.connect(self.tasks.check_live_layout)
-        self.application.screenRemoved.connect(self.tasks.check_live_layout)
-        self.application.primaryScreenChanged.connect(self.tasks.check_live_layout)
+        self.workspaces = WorkspaceStore(self.conversation_settings, self)
+        self.application.screenAdded.connect(self.check_live_layout)
+        self.application.screenRemoved.connect(self.check_live_layout)
+        self.application.primaryScreenChanged.connect(self.check_live_layout)
         for screen in qt_screens:
-            screen.geometryChanged.connect(self.tasks.check_live_layout)
+            screen.geometryChanged.connect(self.check_live_layout)
         self.control_bridge.load_permissions(self.conversation_settings)
         if profile is not ToolProfile.CHAT:
             layout = [[name, serial, *rect] for _, name, serial, rect, _ in self.monitor_layout]
@@ -1924,6 +1963,30 @@ class OverlayApplication:
                 file=sys.stderr,
                 flush=True,
             )
+
+    def check_live_layout(self):
+        self.tasks.check_live_layout()
+
+    def switch_workspace(self, name):
+        if getattr(self, 'capturing_clean', False):
+            raise RuntimeError('Screen capture in progress. Try switching again in a moment.')
+        workspace, staged = self.workspaces.stage(name)
+        bridge = self.control_bridge
+        try:
+            bridge.activate_workspace(workspace, staged)
+        except Exception:
+            staged.close()
+            self.conversation_window.set_agent_enabled(not bridge.stopped)
+            raise
+        self.tasks = staged
+        self.clear_overlays()
+        self.clear_overlays(temporary=True)
+        self.overlay.clear_flash()
+        self.voice_updates.epoch += 1
+        self.set_microphone_muted(True)
+        self.clear_pending_input()
+        self.conversation_metadata_state.clear()
+        self.conversation_window.reset_workspace(name, staged, not bridge.stopped)
 
     def set_gaze_active(self, enabled):
         if not enabled:
@@ -2110,17 +2173,20 @@ class OverlayApplication:
 
     def set_agent_enabled(self, enabled: bool) -> None:
         self.control_bridge.set_enabled(enabled)
-        self.take_typed_messages()
         if not enabled:
             for g in list(self.control_bridge.permissions.grants.values()):
                 if g.enabled and (g.terms.continuous or g.terms.kind in ('microphone', 'gaze')):
                     self.control_bridge.permissions.manage(g, enabled=False)
             self.set_microphone_muted(True)
+        self.clear_pending_input()
+        self.conversation_window.set_agent_enabled(enabled)
+
+    def clear_pending_input(self):
+        self.take_typed_messages()
         if self.voice is not None:
             self.voice._clear_transcription_drafts()
             with self.voice._lock:
                 self.voice._events.clear()
-        self.conversation_window.set_agent_enabled(enabled)
 
     def submit_typed_message(self, text: str) -> None:
         if self.control_bridge.stopped:

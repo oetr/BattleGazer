@@ -30,6 +30,11 @@ class ConversationHistory:
         self._by_id: dict[str, int] = {}
         self._lock = threading.RLock()
 
+    def clear(self):
+        with self._lock:
+            self._items.clear()
+            self._by_id.clear()
+
     def apply(self, event: Mapping[str, object]) -> dict[str, object]:
         kind = event.get("type")
         identifier = event.get("id")
@@ -342,16 +347,7 @@ def create_conversation_window(history: ConversationHistory, settings: object,
     class Window(QMainWindow):
         closed = Signal()
 
-        def __init__(self) -> None:
-            super().__init__()
-            self.setWindowTitle("BattleGazer — Conversation")
-            self.setMinimumSize(480, 400)
-            self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
-
-            self.web_profile = QWebEngineProfile(self)
-            self.offline_interceptor = OfflineInterceptor(self.web_profile)
-            self.web_profile.setUrlRequestInterceptor(self.offline_interceptor)
-            self.view = QWebEngineView(self)
+        def _load_history(self):
             page = ConversationPage(self.web_profile, self.view)
             self.view.setPage(page)
             page.setBackgroundColor(Qt.GlobalColor.transparent)
@@ -374,6 +370,26 @@ def create_conversation_window(history: ConversationHistory, settings: object,
             page.permissionRequested.connect(lambda permission: permission.deny())
             page.newWindowRequested.connect(lambda request: None)
 
+            page.linkHovered.connect(self._show_link_preview)
+            self.web_bridge = WebBridge()
+            channel = QWebChannel(page)
+            channel.registerObject("bridge", self.web_bridge)
+            page.setWebChannel(channel)
+            self.web_channel = channel
+            self.view.setHtml(HTML)
+            self.view.focusProxy().installEventFilter(page)
+            self.view.focusProxy().installEventFilter(self)
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.setWindowTitle("BattleGazer — Conversation")
+            self.setMinimumSize(480, 400)
+            self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+
+            self.web_profile = QWebEngineProfile(self)
+            self.offline_interceptor = OfflineInterceptor(self.web_profile)
+            self.web_profile.setUrlRequestInterceptor(self.offline_interceptor)
+            self.view = QWebEngineView(self)
             self.link_preview = QLabel(self.view)
             self.link_preview.setObjectName("linkPreview")
             self.link_preview.setTextFormat(Qt.TextFormat.PlainText)
@@ -385,14 +401,7 @@ def create_conversation_window(history: ConversationHistory, settings: object,
             self._preview_destination = ""
             self.link_preview.hide()
             self.view.installEventFilter(self)
-            page.linkHovered.connect(self._show_link_preview)
             self.view.loadStarted.connect(lambda: self._show_link_preview(""))
-
-            self.web_bridge = WebBridge()
-            channel = QWebChannel(page)
-            channel.registerObject("bridge", self.web_bridge)
-            page.setWebChannel(channel)
-            self.web_channel = channel
 
             root = QWidget(self)
             root.setObjectName("conversationRoot")
@@ -541,9 +550,22 @@ def create_conversation_window(history: ConversationHistory, settings: object,
                 screen = QApplication.primaryScreen()
                 if screen is not None:
                     self.move(screen.availableGeometry().center() - self.rect().center())
-            self.view.setHtml(HTML)
-            self.view.focusProxy().installEventFilter(page)
-            self.view.focusProxy().installEventFilter(self)
+            self._load_history()
+
+        def reset_workspace(self, name, tasks, enabled):
+            self.panels.dismiss()
+            history.clear()
+            # Replace the document and its WebChannel together, including queued navigation.
+            self._load_history()
+            self.message_input.clear()
+            self.message_input.setPlaceholderText('Describe what you want to build together…')
+            self.setWindowTitle(f'BattleGazer — {name}')
+            self.set_conversation_metadata({})
+            self.set_agent_enabled(enabled)
+            if hasattr(self, 'task_panel'):
+                self.task_panel.reset_workspace(tasks)
+            self.permission_panel.refresh(force=True)
+            self.message_input.setFocus()
 
         def install_permissions(self, bridge):
             from permission_panel import PermissionPanel

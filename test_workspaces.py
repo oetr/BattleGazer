@@ -2,15 +2,19 @@ import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 import unittest
 from unittest.mock import Mock
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+os.environ.setdefault('QTWEBENGINE_DISABLE_SANDBOX', '1')
 from PySide6.QtCore import QSettings
 from PySide6.QtWidgets import QApplication
 
+from conversation_window import ConversationHistory, create_conversation_window
 from desktop_control import CANVAS_Z, monitor_layout
-from gaze_overlay import DesktopController, DesktopControlBridge, OverlayApplication, paint_annotation
+from gaze_overlay import DesktopController, DesktopControlBridge, OverlayApplication, VoiceUpdateBridge, paint_annotation
+from permissions import AGENT, Terms
 from task_layers import LayerTasks, canvas
 from workspaces import WorkspaceStore
 
@@ -29,6 +33,117 @@ class WorkspaceTests(unittest.TestCase):
         self.path = str(Path(self.enterContext(TemporaryDirectory())) / 'workspace.ini')
         d.conversation_settings = QSettings(self.path, QSettings.Format.IniFormat)
         self.store = d.workspaces = WorkspaceStore(d.conversation_settings, d)
+
+    def prepare_session(self):
+        d = self.desktop
+        d.key_hold, d.mouse_hold, d.timed_scroller = Mock(), Mock(), Mock()
+        d.pending_typed_ids, d.pending_typed_messages = [], []
+        d.microphone = d.voice = None
+        d.microphone_muted, d.microphone_available, d.microphone_pending = True, False, False
+        d.microphone_request_generation, d.microphone_status = 0, 'Muted'
+        d.voice_updates = VoiceUpdateBridge(d._apply_voice_update)
+        d.conversation_metadata_state = {}
+        d.conversation_history = ConversationHistory()
+        d.conversation_window = Mock()
+        d.active_devices = {}
+        self.bridge.access.updated = d.permissions_changed
+        self.bridge.load_permissions(d.conversation_settings)
+
+    def send(self, command, **args):
+        b = self.bridge
+        env = dict(done=Event(), expired=Event(), generation=b.generation, cancelled=b.cancelled,
+                   request=dict(command=command, **args))
+        b.execute(env)
+        return env['response']
+
+    def test_switch_ends_authority_and_mail_without_erasing_launch_settings(self):
+        self.prepare_session()
+        b, d = self.bridge, self.desktop
+        p = b.permissions
+        p.configure('custom', [Terms('overlay'), Terms('task')], messaging=['to_tasks'])
+        saved = d.conversation_settings.value(p.settings_key)
+        clock = d.tasks.start(dict(kind='clock'))
+        d.tasks.execute('task_send', dict(id=clock.id, message={'text': 'old message'}))
+        self.assertTrue(d.tasks.links)
+        self.assertIn(clock.id, d.overlay.task_layers)
+        d.tasks.start(dict(kind='live', sources=[], monitor=0, code='def on_frame(ctx): pass'))
+        p.propose([Terms('capture')])
+        d.submit_typed_message('private')
+        d.overlay.has_annotations = True
+        d.overlay.temporary_canvas = canvas(10, 10)
+        before = self.send('agent_state')
+        self.store.save('Practice', 'Design a timer')
+        d.switch_workspace('Practice')
+        after = self.send('agent_state')
+        self.assertNotEqual(before['session'], after['session'])
+        self.assertNotEqual(before['generation'], after['generation'])
+        self.assertEqual(after['workspace'], dict(name='Practice', brief='Design a timer'))
+        self.assertIs(d.tasks, b.tasks)
+        self.assertFalse(d.tasks.live.streams)
+        self.assertFalse(d.tasks.links or d.tasks.read_mail(clock.id))
+        self.assertFalse(d.overlay.task_layers or d.overlay.has_annotations or d.overlay.temporary_canvas)
+        self.assertFalse(d.take_typed_messages())
+        self.assertEqual(p.mode, 'ask')
+        self.assertFalse(p.grants or p.rules or p.pending or p.messaging or p.history)
+        for command in ('permission_status', 'conversation_event', 'take_typed_messages'):
+            result = self.send(command, generation=before['generation'], event=dict(type='tool', id='old', status='completed'))
+            self.assertTrue(result['cancelled'])
+        d.tasks.update(clock.id, 1, dict(action='resume'))
+        self.assertIn(clock.id, p.pending)
+        self.assertFalse(d.overlay.task_layers)
+        p.configure('custom', [Terms('overlay'), Terms('task')])
+        self.assertIn(clock.id, d.overlay.task_layers)
+        self.assertEqual(d.conversation_settings.value(p.settings_key), saved)
+
+    def test_switch_preserves_native_pause_and_stop(self):
+        self.prepare_session()
+        self.store.save('Blank', '', blank=True)
+        self.bridge.pause_permissions(True)
+        self.desktop.set_agent_enabled(False)
+        self.desktop.switch_workspace('Blank')
+        self.assertTrue(self.bridge.stopped)
+        self.assertTrue(self.bridge.permissions.paused)
+        self.assertTrue(self.bridge.cancelled.is_set())
+
+    def test_failed_release_does_not_activate_workspace(self):
+        self.prepare_session()
+        self.store.save('Blank', '', blank=True)
+        self.desktop.key_hold.stop.return_value = False
+        old = self.desktop.tasks
+        with self.assertRaisesRegex(RuntimeError, 'release'):
+            self.desktop.switch_workspace('Blank')
+        self.assertIs(self.bridge.tasks, old)
+        self.assertIsNone(self.bridge.workspace)
+        self.assertTrue(self.bridge.stopped)
+
+    def window(self):
+        self.prepare_session()
+        d = self.desktop
+        d.conversation_window = window = create_conversation_window(
+            d.conversation_history, d.conversation_settings, d.current_microphone_state,
+            d.set_microphone_muted, d.submit_typed_message, set_agent_enabled=d.set_agent_enabled)
+        self.addCleanup(window.close)
+        window.install_tasks(d.tasks)
+        window.install_permissions(self.bridge)
+        window.show()
+        return window
+
+    def test_switch_discards_web_channel_queues_and_composer(self):
+        window = self.window()
+        d = self.desktop
+        d.submit_typed_message('old message')
+        window.message_input.setPlainText('old draft')
+        window.navigate_to_message(d.pending_typed_ids[0])
+        d.conversation_metadata(dict(provider='Local', model='test', context_tokens=900))
+        self.store.save('Blank', '', blank=True)
+        d.switch_workspace('Blank')
+        self.assertFalse(d.conversation_history)
+        self.assertFalse(window.message_input.toPlainText())
+        self.assertFalse(window.web_bridge.pending_navigations or window.web_bridge.pending_events)
+        self.assertFalse(d.conversation_metadata_state)
+        self.assertIs(window.task_panel.tasks, d.tasks)
+        d.submit_typed_message('new message')
+        self.assertEqual(d.conversation_history.latest()[0][0]['text'], 'new message')
 
     def test_only_configuration_survives_reload(self):
         tasks = self.desktop.tasks

@@ -896,6 +896,8 @@ class PermissionPanel(ConversationPanel):
 
     def access_modes(self, layout):
         p = self.store
+        if p.session_only:
+            label(layout, 'Workspace access lasts until you switch or quit. Launch permissions stay separate.', 'muted')
         row = line(layout)
         for mode, title in MODES.items():
             button = self.button(row, title, lambda m=mode: self.show_page('Overview', mode=m), 'tab')
@@ -906,7 +908,8 @@ class PermissionPanel(ConversationPanel):
             if p.mode == 'ask':
                 label(layout, 'Approve individual requests for this session.', 'muted')
             else:
-                label(layout, f'{MODES[p.mode]} · until revoked', 'accent')
+                lifetime = 'this session' if p.session_only else 'until revoked'
+                label(layout, f'{MODES[p.mode]} · {lifetime}', 'accent')
                 label(layout, 'Main agent and all jobs, including new scripts and revisions. '
                       'Uncovered actions still ask.', 'muted')
                 if p.rules:
@@ -935,10 +938,11 @@ class PermissionPanel(ConversationPanel):
         options = []
         messages = {}
         if mode == 'ask':
-            label(layout, 'Remove saved access for this profile and cancel its automatic grants. '
+            scope = 'this workspace session' if p.session_only else 'this profile'
+            label(layout, f'Remove saved access for {scope} and cancel its automatic grants. '
                   'New requests will need your approval.')
         else:
-            label(layout, 'Until revoked · including after restart', 'title')
+            label(layout, 'This workspace session only' if p.session_only else 'Until revoked · including after restart', 'title')
             scope = ('Desktop-wide for the main agent and all jobs, including new and revised scripts. '
                      if 'task' in p.available else 'For the main agent. ')
             label(layout, scope + 'Covered actions start without asking. Allowed devices can activate on request.',

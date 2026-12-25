@@ -87,6 +87,13 @@ class TaskPanel(ConversationPanel):
         self.overlay.present(self)
         self.refresh()
 
+    def reset_workspace(self, tasks):
+        self.tasks = tasks
+        self.selection = None
+        self.rows.clear()
+        self.more.setChecked(False)
+        self.refresh()
+
     def deactivate(self):
         super().deactivate()
         self.set_offer(None)
@@ -264,7 +271,8 @@ class TaskPanel(ConversationPanel):
         t = chosen[0] if count == 1 else None
         self.hint.setVisible(len(entries) > 1)
         self.rows.setVisible(bool(entries))
-        for widget in (self.status, self.pause, self.visibility, self.restore, self.more):
+        self.restore.setVisible(bool(t) and not tasks.permissions.session_only)
+        for widget in (self.status, self.pause, self.visibility, self.more):
             widget.setVisible(bool(t))
         if t:
             self.summary.setText(t['name'])
@@ -286,8 +294,8 @@ class TaskPanel(ConversationPanel):
         rows.extend((r, True) for r, active in tasks.links.items()
                     if active and t and t['id'] in (r.sender, r.recipient))
         self.show_links(tuple(rows))
-        enabled = not tasks.desktop.control_bridge.cancelled.is_set()
-        self.remove.setEnabled(enabled and bool(count))
+        enabled = bool(count) and not tasks.desktop.control_bridge.cancelled.is_set()
+        self.remove.setEnabled(enabled)
         enabled = enabled and bool(t)
         self.restore.setEnabled(enabled)
         self.restore.setChecked(bool(t and t["restore"]))
