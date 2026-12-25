@@ -688,8 +688,9 @@ class PermissionPanel(ConversationPanel):
             self.show_page('Overview')
 
         revoke = self.button(row, 'Revoke all', clear, 'danger')
-        revoke.setEnabled(bool(p.pending or p.grants or p.rules or p.messaging or p.settings is not None))
-        revoke.setToolTip('Clear saved access in every profile, active grants and pending requests')
+        revoke.setEnabled(bool(p.pending or p.grants or p.rules or p.messaging or p.settings is not None
+                               or p.authority.delegation or p.authority.runs))
+        revoke.setToolTip('Clear saved access in every profile, active grants, worker approvals and pending requests')
         if not paused and self.page != 'Revoke' and (p.grants or p.pending):
             self.button(layout, 'Bulk revoke…', lambda: self.show_page('Revoke'), 'disclosure').setToolTip(
                 'Select permissions, requests and message links to revoke together')

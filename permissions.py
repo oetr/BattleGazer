@@ -7,6 +7,7 @@ import time
 import uuid
 
 from desktop_control import ToolProfile, key_identity
+from session_authority import SessionAuthority
 
 
 AGENT = 'agent'
@@ -276,6 +277,9 @@ class StaleGrantError(ValueError):
 class Permissions:
     def __init__(self, profile, python_mode=None, clock=time.monotonic):
         self.profile, self.python_mode, self.clock = profile, python_mode, clock
+        self.authority = SessionAuthority(self)
+        self.workers_enabled = lambda: False
+        self.retire_workers = lambda runs: None
         self.pending = {}
         self.grants = {}
         self.paused = False
@@ -722,11 +726,9 @@ class Permissions:
         self.cutoff.clear()
 
     def invalidate(self, owner=None, *, grant_reason='Invalidated', clear_saved=True):
-        for key, req in list(self.pending.items()):
-            if owner is None or key == owner:
-                del self.pending[key]
-                self._record(req, 'Invalidated')
         if owner is not None:
+            if req := self.pending.pop(owner, None):
+                self._record(req, 'Invalidated')
             for key in list(self.grants):
                 if key[0] == owner:
                     self.revoke(*key, grant_reason)
@@ -735,12 +737,12 @@ class Permissions:
 
         # Cancellation callbacks can synchronously finish other grants. Detach the
         # whole set before dropping its budgets or notifying the first listener.
-        revoked = self.grants.copy()
-        self.grants.clear()
+        old, self.authority = self.authority, SessionAuthority(self)
+        pending, self.pending = self.pending, {}
+        revoked, self.grants = self.grants, {}
         self.mode = 'ask'
         self.rules.clear()
         self.messaging = frozenset()
-        self.refresh_links(reset=True)
         self.budgets.clear()
         self.excluded.clear()
         self.unavailable.clear()
@@ -748,10 +750,27 @@ class Permissions:
         if clear_saved and self.settings is not None:
             self.settings.remove('permissions/v1')
         self.save_rules()
+        # A listener can re-enter Qt or fail. No old authority is usable at this point.
+        failures = []
+
+        def notify(callback, *args, **kwargs):
+            try:
+                callback(*args, **kwargs)
+            except Exception as exc:
+                failures.append(exc)
+
+        notify(self.refresh_links, reset=True)
+        notify(self.retire_workers, old.end_runs())
+        for req in pending.values():
+            notify(self._record, req, 'Invalidated')
         for grant in revoked.values():
-            self._record(grant.request, 'Revoked', grant)
+            notify(self._record, grant.request, 'Revoked', grant)
         for who, kind in revoked:
-            self.changed(who, kind, 'Revoked')
+            notify(self.changed, who, kind, 'Revoked')
+        if failures:
+            for other in failures[1:]:
+                failures[0].add_note(str(other))
+            raise failures[0]
 
     def revoke_group(self, owner):
         self.excluded.update((owner, k) for k in self.rules)
