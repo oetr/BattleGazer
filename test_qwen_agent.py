@@ -844,6 +844,37 @@ class QwenAgentTests(unittest.TestCase):
         self.assertEqual(utterance['gaze'], voice.events[0].gaze)
         self.assertEqual(utterance['pointer'], voice.events[0].pointer)
 
+    def test_reflex_toggle_at_batch_step_completion_controls_live_input(self):
+        for enabled in (True, False):
+            with self.subTest(enabled=enabled):
+                state = dict(reflex_mode=not enabled)
+                typed, started, requests = [], [], []
+
+                def publish(event):
+                    if event.get('name') != 'press_keys':
+                        return
+                    if event['status'] == 'running':
+                        started.append(event['id'])
+                    elif event['status'] == 'completed' and len(started) == 1:
+                        state['reflex_mode'] = enabled
+                        typed.append(dict(id='chat', text='stop'))
+
+                def ask(messages, tools):
+                    requests.append(list(messages))
+                    if len(requests) == 1:
+                        return dict(tool_calls=[tool_call('moves', 'run_tools', mode='sequential', calls=[
+                            dict(name='press_keys', arguments=dict(keys=[key])) for key in ('left', 'up')])])
+                    if len(requests) == 2 and not enabled:
+                        return dict(tool_calls=[tool_call('halt', 'stop_all_tools')])
+                    return dict(content='Done.')
+
+                run_turn([], ask, lambda *_: dict(ok=True), check_running=state.copy,
+                         on_conversation_event=publish,
+                         take_typed_messages=lambda: [typed.pop()] if typed else [])
+                self.assertIn(dict(role='user', content='stop'), requests[1])
+                self.assertEqual(any(m.get('tool_call_id') == 'moves' for m in requests[1]), enabled)
+                self.assertEqual(len(started), 2 if enabled else 1)
+
     def test_reflex_blocks_listen_until_switched_off_and_restores_reconsideration(self):
         state = dict(reflex_mode=True)
         voice, requests = FakeVoice(), []

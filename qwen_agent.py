@@ -2618,7 +2618,8 @@ def run_turn(messages: list[dict[str, object]],
     with ExitStack() as cleanup, ThreadPoolExecutor(max_workers=4, thread_name_prefix="agent-tool") as executor:
         try:
             while True:
-                state = check_running() or {}
+                if running or desktop_paused:
+                    check_running()
                 if running:
                     wait(running, timeout=0.02, return_when=FIRST_COMPLETED)
                 for future in list(running):
@@ -2632,6 +2633,8 @@ def run_turn(messages: list[dict[str, object]],
                         raise RuntimeError(f"Could not resume tools: {resumed.get('error', 'unknown error')}")
                     desktop_paused = False
 
+                # Waiting and publishing completions can both outlast a mode change.
+                state = check_running() or {}
                 stop_pending = any(is_stop(call) for call in pending_calls)
                 # Leave input unread in Reflex Mode so even a final answer or silent
                 # yield lets the next turn pick it up through the normal queues.
