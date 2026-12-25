@@ -131,7 +131,7 @@ def create_conversation_window(history: ConversationHistory, settings: object,
                                submit_message: object,
                                conversation_metadata: object | None = None,
                                set_agent_enabled: object | None = None,
-                               *, screenshots_enabled: bool = False) -> object:
+                               *, screenshots_enabled: bool = False, output_name: str = '') -> object:
     from PySide6.QtCore import QByteArray, QEvent, QObject, QSize, Qt, QTimer, Signal, Slot, QUrl
     from PySide6.QtGui import QColor, QDesktopServices, QIcon, QKeyEvent, QPainter, QPalette, QPixmap
     from PySide6.QtSvg import QSvgRenderer
@@ -535,6 +535,26 @@ def create_conversation_window(history: ConversationHistory, settings: object,
                     selection-color: #edf1f6; padding: 8px 10px; }
                 #messageInput:focus { border-color: #81dfca; }
             """)
+            if output_name:
+                self.setWindowTitle(f'BattleGazer — {output_name}')
+                self.setWindowFlags(Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint
+                                    | Qt.WindowType.WindowDoesNotAcceptFocus)
+                self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+                self.setMinimumSize(320, 200)
+                composer.hide()
+                self.microphone_button.hide()
+                self.agent_toggle_button.hide()
+                self.context_tokens.hide()
+                self.provider_model.setText(output_name)
+                self._python_activity = None
+                self._status_label = 'Worker output'
+                self._render_agent_status()
+                close = QPushButton('Hide', header)
+                close.setObjectName('sendButton')
+                close.clicked.connect(self.hide)
+                header_layout.addWidget(close)
+                self._load_history()
+                return
             initial_metadata = conversation_metadata() if conversation_metadata else {}
             self.set_conversation_metadata(initial_metadata)
             self.set_microphone_state(microphone_state())
@@ -753,6 +773,10 @@ def create_conversation_window(history: ConversationHistory, settings: object,
             self.provider_model.setToolTip(f'<qt>{escape(self.provider_model.text())}<br>{self.context_tokens.text()}</qt>')
 
         def closeEvent(self, event: object) -> None:
+            if output_name:
+                self.hide()
+                event.accept()
+                return
             settings.setValue("geometry", self.saveGeometry())
             settings.setValue("size", self.size())
             settings.setValue("position", self.pos())

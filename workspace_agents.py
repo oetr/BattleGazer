@@ -10,9 +10,9 @@ from threading import Event
 import time
 import uuid
 
-from PySide6.QtCore import QProcess
+from PySide6.QtCore import QProcess, QRect
 
-from conversation_window import ConversationHistory
+from conversation_window import ConversationHistory, create_conversation_window
 from desktop_control import ToolProfile, checked_screens
 from permissions import Terms, number
 from workspace_audio import SystemFeed
@@ -277,10 +277,51 @@ class WorkspaceAgents:
     def remove(self, worker):
         self.stop(worker)
         if worker.window is not None:
+            self.bridge.controller.desktop.protected_windows.remove(worker.window)
             worker.window.hide()
             worker.window.deleteLater()
             worker.window = None
         del self.items[worker.spec['name']]
+
+    def show(self, worker, rect=None, *, front=True):
+        desktop = self.bridge.controller.desktop
+        if self.items.get(worker.spec['name']) is not worker:
+            raise ValueError('Worker no longer belongs to this workspace')
+        if rect is None:
+            area = desktop.application.primaryScreen().availableGeometry()
+            rect = QRect(0, 0, min(680, area.width()), min(560, area.height()))
+            rect.moveCenter(area.center())
+        if worker.window is None:
+            worker.window = create_conversation_window(worker.history, None, None, None, None,
+                                                       output_name=worker.spec['name'])
+            desktop.protected_windows.append(worker.window)
+        window = worker.window
+        if window.geometry() != rect:
+            window.setGeometry(rect)
+        if not window.isVisible():
+            window.show()
+        if front:
+            window.raise_()
+
+    def arrange(self, changes, allowed, monitors):
+        """Validate the entire frame before changing any visibility or geometry."""
+        screens = checked_screens(self.bridge.controller.desktop)
+        destinations = [s.availableGeometry() for i, s in enumerate(screens) if monitors == 'all' or i in monitors]
+        plan = []
+        for name, geometry, front in changes:
+            if name not in allowed or name not in self.items:
+                raise ValueError('Unknown or undeclared worker window')
+            rect = None
+            if geometry is not None:
+                rect = QRect(*geometry)
+                if rect.width() < 320 or rect.height() < 200 or not any(r.contains(rect) for r in destinations):
+                    raise ValueError('Worker window needs at least 320×200 within a usable destination screen')
+            plan.append((self.items[name], rect, front))
+        for worker, rect, front in plan:
+            if rect is not None:
+                self.show(worker, rect, front=front)
+            elif worker.window is not None:
+                worker.window.hide()
 
     def suspend(self):
         self.system.stop()

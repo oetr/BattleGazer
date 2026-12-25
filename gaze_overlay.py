@@ -1897,6 +1897,7 @@ class OverlayApplication:
             self.set_agent_enabled, screenshots_enabled=profile.allows_command("screenshot_monitor"),
         )
         self.overlay.protected_window = self.conversation_window
+        self.protected_windows = []
         self.conversation_window.show()
         self.camera_threads: list[CameraThread] = []
         self.voice_updates = VoiceUpdateBridge(self._apply_voice_update)
@@ -2490,10 +2491,8 @@ class OverlayApplication:
 
     def is_protected_point(self, x: object, y: object) -> bool:
         window = getattr(self, "conversation_window", None)
-        if window is None or not window.isVisible():
-            return False
         point = QPoint(round(float(x)), round(float(y)))
-        if window.frameGeometry().contains(point):
+        if window is not None and window.isVisible() and window.frameGeometry().contains(point):
             return True
         for popup in getattr(self, "protected_windows", ()):
             if popup.isVisible() and popup.frameGeometry().contains(point):

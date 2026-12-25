@@ -26,6 +26,7 @@ class WorkspaceTests(unittest.TestCase):
         d.monitor_layout = monitor_layout(d.application.screens())
         d.screen_geometries = [s[3] for s in d.monitor_layout]
         d.geometry = d.screen_geometries[0]
+        d.protected_windows = []
         d.overlay = Mock(task_layers={}, canvas_z=CANVAS_Z.copy(), annotation_canvas=canvas(100, 100))
         d.control_bridge = self.bridge = DesktopControlBridge(DesktopController(d), python_mode='control')
         d.tasks = LayerTasks(d, paint_annotation)
@@ -313,6 +314,36 @@ class WorkspaceTests(unittest.TestCase):
         window.install_workspaces(self.store)
         window.show()
         return window
+
+    def test_worker_windows_keep_the_same_document_and_history_when_switched(self):
+        from PySide6.QtCore import Qt
+        main = self.window()
+        d = self.desktop
+        d.switch_workspace('Live', new_brief='')
+        main.hide()
+        workers = self.bridge.workers
+        self.addCleanup(workers.reset)
+        a = workers.configure(dict(name='A', prompt='Expand'))
+        b = workers.configure(dict(name='B', prompt='Critique'))
+        a.publish('First')
+        rect = [20, 20, 400, 280]
+        workers.arrange([('A', rect, True)], ['A'], [0])
+        page = a.window.view.page()
+        self.assertTrue(a.window.windowFlags() & Qt.WindowType.WindowDoesNotAcceptFocus)
+        self.assertFalse(a.window.message_input.isVisible() or a.window.agent_toggle_button.isVisible())
+        self.assertTrue(d.is_protected_point(50, 50))
+        with self.assertRaises(ValueError):
+            workers.arrange([('A', None, False), ('B', rect, True)], ['A'], [0])
+        self.assertTrue(a.window.isVisible())
+        workers.arrange([('A', None, False), ('B', rect, True)], ['A', 'B'], [0])
+        self.assertTrue(b.window.isVisible() and not a.window.isVisible())
+        a.publish('While hidden')
+        workers.arrange([('A', rect, True), ('B', None, False)], ['A', 'B'], [0])
+        self.assertIs(page, a.window.view.page())
+        self.assertEqual([m['text'] for m in a.history.latest()[0]], ['First', 'While hidden'])
+        self.assertFalse(b.history)
+        workers.reset()
+        self.assertFalse(d.protected_windows)
 
     def test_native_create_save_and_reopen(self):
         window = self.window()
