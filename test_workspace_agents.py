@@ -121,7 +121,7 @@ class WorkerTests(unittest.TestCase):
         w.briefing('Private briefing')
         w.receive('mic', speech('Private speech'))
         w.tick(lambda _: 'data:image/png;base64,sample')
-        process = w.process
+        process = w.model.process
         self.addCleanup(process.waitForFinished, 2000)
         self.addCleanup(w.stop)
 

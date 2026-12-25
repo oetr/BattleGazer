@@ -59,7 +59,7 @@ class SessionAuthority:
         if delegation is not None and self.require_delegation(spec) is not delegation:
             raise PermissionError('Worker delegation changed during start')
         capture = self.store.require(owner, 'capture') if 'capture' in spec else None
-        run = WorkerRun(self, owner, delegation, frozenset(spec['feeds']), capture)
+        run = WorkerRun(self, owner, delegation, spec['backend'], spec['model'], frozenset(spec['feeds']), capture)
         self.runs[owner] = run
         self.store.version += 1
         return run
@@ -70,6 +70,8 @@ class WorkerRun:
     root: SessionAuthority
     owner: str
     delegation: Delegation | None
+    backend: str
+    model: str
     feeds: frozenset[str]
     capture: object
     since_ns: int = field(default_factory=time.monotonic_ns)

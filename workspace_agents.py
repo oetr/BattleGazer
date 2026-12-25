@@ -1,22 +1,18 @@
 """Native-owned worker sessions with scoped, text-only desktop agent access."""
 
 from collections import deque
-from contextlib import closing
 from itertools import chain
 import json
-from pathlib import Path
-import sys
-from threading import Event
 import time
 import uuid
 
-from PySide6.QtCore import QProcess, QRect
+from PySide6.QtCore import QRect
 
 from conversation_window import ConversationHistory, create_conversation_window
 from desktop_control import ToolProfile, checked_screens
 from live_spec import worker_name
 from permissions import AGENT, Terms, number
-from task_messages import MessageBus, Route
+from worker_endpoints import ModelConnection, WorkerLinks, capture_image
 from workspace_audio import SystemFeed
 
 
@@ -24,8 +20,6 @@ FEEDS = ('mic', 'system')
 BACKENDS = ('local', 'codex', 'deepseek')
 REQUEST_TIMEOUT = 60
 PAGE_CHARS = 2048
-MAX_LINKS = 8
-FORWARD_CHARS = 600  # Fits the bus's 4096-byte JSON limit even with escaped control characters.
 
 
 def text_page(text, offset):
@@ -66,9 +60,9 @@ class Worker:
         self.clock = clock
         self.history = ConversationHistory()
         self.window = None
-        self.process = None
+        self.model = None
         self.run = None
-        self.bus = None
+        self.mail = None
         self.dispatch = None
         self.last_stop = None
         self.error = ''
@@ -102,8 +96,7 @@ class Worker:
 
     @property
     def queued(self):
-        box = self.bus and self.bus.boxes.get(self.owner)
-        return self.pending or bool(box and box.pending)
+        return self.active and (self.pending or bool(self.mail and self.mail.pending()))
 
     @property
     def status(self):
@@ -136,12 +129,9 @@ class Worker:
         if self.run:
             self.run.close()
             self.run = None
-        if self.bus:
-            for route in list(self.bus.approved):
-                if self.owner in (route.sender, route.recipient):
-                    self.bus.disconnect(route)
-            self.bus.forget(self.owner)
-            self.bus = None
+        if self.mail:
+            self.mail.close()
+            self.mail = None
             self.dispatch = None
         self.pending = self.pending_final = False
         self.probing = self.probed = False
@@ -150,22 +140,19 @@ class Worker:
         self.drafts.clear()
         self.interrupted.clear()
         self.inflight.clear()
-        process, self.process = self.process, None
-        if process is not None:
-            process.kill()
-            process.deleteLater()
+        if self.model:
+            self.model.close()
+            self.model = None
 
-    def start(self, run, *, bus=None):
+    def start(self, run, *, mail=None):
         run.require()
-        if run.owner != self.owner or self.run or (run.delegation is not None) != (bus is not None):
+        if run.owner != self.owner or self.run or (run.delegation is not None) != (mail is not None):
             raise PermissionError('Invalid worker run')
         self.run = run
         parent = run.delegation or run.root
         if self.context_grant is not parent:
             self.reset_context(parent)
-        if bus:
-            bus.connect(Route(AGENT, self.owner))
-            self.bus = bus
+        self.mail = mail
         self.next_request = 0
 
     def publish(self, text, role='assistant'):
@@ -183,8 +170,8 @@ class Worker:
         elif not enabled and self.public_snapshot is not None:
             self.context, self.brief = self.public_snapshot
             self.public_snapshot = None
-            if self.bus:
-                self.bus.discard_pending(self.owner)
+            if self.mail and self.active:
+                self.mail.discard()
                 self.dispatch = None
             self.drafts.clear()
             self.interrupted.clear()
@@ -271,11 +258,9 @@ class Worker:
         if now < self.next_request or not self.queued:
             return
         self.pending = False
-        mail = self.bus.read(self.owner) if self.bus else []
+        mail, self.dispatch = self.mail.receive() if self.mail else ([], None)
         if not (mail or self.drafts or self.interrupted or self.pending_final):
             return
-        if self.bus:
-            self.dispatch = self.bus.dispatch(self.owner, mail)
         for item in mail:
             source = 'Main agent' if item['sender'] == AGENT else 'Worker ' + item['data']['name']
             text = source + ': ' + item['data']['text']
@@ -302,38 +287,15 @@ class Worker:
                 if self.run is not run or not run.live or self.started != now:
                     return
                 messages.append(dict(role='user', content=[dict(type='image_url', image_url=dict(url=image))]))
-            self.send(dict(backend=self.spec['backend'], model=self.spec['model'], messages=messages))
+            self.send(dict(backend=run.backend, model=run.model, messages=messages))
         except Exception as exc:
             if self.run is run and self.started == now:
                 self.stop(f'Request failed: {type(exc).__name__}')
 
     def send(self, packet):
-        self.run.require()
-        if self.process is None:
-            process = self.process = QProcess()
-            process.setStandardErrorFile(QProcess.nullDevice())
-            process.readyReadStandardOutput.connect(lambda: self.read(process))
-            process.errorOccurred.connect(lambda: self.failed(process))
-            process.finished.connect(lambda: self.failed(process))
-            process.start(sys.executable, [str(Path(__file__).with_name('worker_model.py'))])
-        if self.process.write(json.dumps(packet).encode() + b'\n') < 0:
-            raise OSError('Model pipe closed')
-
-    def failed(self, process):
-        if self.process is process:
-            self.stop('Model process stopped')
-
-    def read(self, process):
-        if self.process is not process or not process.canReadLine():
-            return
-        try:
-            result = json.loads(bytes(process.readLine()))
-            if 'error' in result:
-                self.stop(result['error'])
-            else:
-                self.complete(result['text'])
-        except (ValueError, KeyError, TypeError):
-            self.stop('Invalid model response')
+        if self.model is None:
+            self.model = ModelConnection(self.run, self.complete, self.stop)
+        self.model.submit(packet['messages'])
 
     def complete(self, text):
         if not self.active:
@@ -354,14 +316,8 @@ class Worker:
                 self.replies.append((uuid.uuid4().hex, text))
             if not self.private_request or self.public_snapshot is not None:
                 self.context.append(dict(role='assistant', content=text))
-                if dispatch and (self.owner, 'replies') in self.bus.routes:
-                    excerpt = text if len(text) <= FORWARD_CHARS else text[:FORWARD_CHARS - 1] + '…'
-                    message = dict(name=self.spec['name'], text=excerpt)
-                    try:
-                        self.bus.send(self.owner, dict(channel='replies', message=message), dispatch=dispatch)
-                    except ValueError:
-                        # A revoked route or full inbox must not cost the sender its own answer.
-                        pass
+                if dispatch:
+                    self.mail.forward(dispatch, self.spec['name'], text)
             self.publish(text)
 
 
@@ -380,7 +336,7 @@ class WorkspaceAgents:
         bridge.permissions.workers_enabled = self.enabled
         bridge.permissions.retire_workers = self.retire
         self.items = {}
-        self.bus = MessageBus()
+        self.links = None
         self.system = SystemFeed(self)
         self.public_since_ns = 0
         self.mic_since_ns = 0
@@ -418,7 +374,7 @@ class WorkspaceAgents:
         self.authority.delegate(backends, feeds)
         # A queued main-agent command must not acquire a replacement delegation.
         self.bridge.generation = uuid.uuid4().hex
-        self.bus = MessageBus()
+        self.links = WorkerLinks(self.delegation)
 
     def revoke_delegation(self):
         self.retire(self.authority.end_runs(delegated_only=True), 'Delegation revoked')
@@ -513,29 +469,11 @@ class WorkspaceAgents:
             self.start(replacement, delegated=True)
         return replacement
 
-    def targets(self, owner):
-        return self.bus.routes.get((owner, 'replies'), {})
-
     def link(self, sender, recipient, enabled=True):
         source, target = self.lookup(sender), self.lookup(recipient)
         if type(enabled) is not bool or not source.delegated or not target.delegated:
             raise ValueError('Choose running delegated workers and a boolean enabled setting')
-        outgoing = self.targets(source.owner)
-        route = outgoing.get(target.owner)
-        if enabled and not route:
-            if len(outgoing) >= MAX_LINKS:
-                raise ValueError('At most eight recipients per worker')
-            pending, seen = [target.owner], set()
-            while pending:
-                node = pending.pop()
-                if node == source.owner:
-                    raise ValueError('Worker links cannot form a cycle')
-                if node not in seen:
-                    seen.add(node)
-                    pending.extend(self.targets(node))
-            self.bus.connect(Route(source.owner, target.owner, channel='replies'))
-        elif not enabled and route:
-            self.bus.disconnect(route)
+        self.links.link(source.run, target.run, enabled)
         return dict(sender=sender, recipient=recipient, enabled=enabled)
 
     def command(self, command, args):
@@ -565,7 +503,7 @@ class WorkspaceAgents:
         extra = set(args) - {'name'}
         if command == 'worker_get' and extra <= {'offset'}:
             prompt, more = text_page(worker.spec['prompt'], args.get('offset', 0))
-            targets = self.targets(worker.owner)
+            targets = self.links.targets(worker.owner)
             return dict(spec=dict(worker.spec, prompt=prompt), next_offset=more,
                         forwards_to=[n for n, w in self.items.items() if w.owner in targets])
         if command == 'worker_read' and extra <= {'reply', 'offset'}:
@@ -578,7 +516,7 @@ class WorkspaceAgents:
             text = args['text']
             if not isinstance(text, str) or not text.strip() or len(text) > PAGE_CHARS:
                 raise ValueError('Send a nonempty assignment of up to 2,048 characters')
-            return self.bus.send(AGENT, dict(id=worker.owner, message=dict(text=text)))
+            return worker.mail.assign(text)
         if command == 'worker_update' and extra == {'change'} and args['change']:
             worker = self.replace(worker, args['change'])
         elif command == 'worker_start' and extra <= {'fresh'} and type(args.get('fresh', False)) is bool:
@@ -623,7 +561,7 @@ class WorkspaceAgents:
             if self.items.get(worker.spec['name']) is not worker:
                 raise ValueError('Worker changed during start')
             run = root.start(worker.owner, worker.spec, grant)
-            worker.start(run, bus=self.bus if delegated else None)
+            worker.start(run, mail=self.links.open(run) if delegated else None)
             worker.set_focus(b.focus)
             for source in run.feeds:
                 voice = desktop.voice if source == 'mic' else self.system.voice
@@ -709,7 +647,7 @@ class WorkspaceAgents:
         self.system.stop()
         for worker in list(self.items.values()):
             self.remove(worker)
-        self.bus = MessageBus()
+        self.links = None
         self.items = {s['name']: Worker(s) for s in records}
 
     def broadcast(self, text):
@@ -739,33 +677,4 @@ class WorkspaceAgents:
                 self.bridge.permissions.invalidate(worker.owner)
 
     def capture(self, worker):
-        run = worker.run
-        if not run or run.capture is None:
-            raise PermissionError('Capture unavailable')
-        run.require()
-        b = self.bridge
-        desktop = b.controller.desktop
-        checked_screens(desktop)
-        scope = worker.spec['capture']
-        if 'window' in scope:
-            request = dict(command='screenshot_window', arguments=scope)
-        else:
-            x, y, width, height = scope['region']
-            request = dict(command='screenshot_monitor', monitor=scope['monitor'], x=x, y=y,
-                           width=width, height=height, mode='desktop', color_mode='original')
-        env = dict(owner=worker.owner, request=request, session=b.session, expired=Event(), cancelled=b.cancelled)
-        b.access.before(env)
-        response = dict(ok=False)
-        try:
-            if 'window' in scope:
-                from live_capture import XCapture
-                with closing(XCapture()) as capture:
-                    image = capture.window(*env['capture_target'])
-                response = dict(ok=True, **desktop._encode_pixmap(image, None, 'window'))
-            else:
-                response = b.controller.dispatch(request)
-        finally:
-            response = b.access.after(env, response)
-        if not response.get('ok') or not run.live:
-            raise PermissionError('Capture unavailable')
-        return 'data:image/png;base64,' + response['image']
+        return capture_image(self.bridge, worker.run)

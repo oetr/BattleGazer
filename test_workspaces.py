@@ -288,6 +288,10 @@ class WorkspaceTests(unittest.TestCase):
                 bridge.permissions.invalidate()
         self.assertIsNone(workers.delegation)
         self.assertFalse(any(w.active or w.can_probe() for w in (a, b, native)))
+        with self.assertRaises(PermissionError):
+            a.mail.assign('Old endpoint')
+        with self.assertRaises(PermissionError):
+            b.mail.receive()
         a.complete('Late answer')
         workers.tick()
         b.send.assert_not_called()
