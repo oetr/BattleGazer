@@ -1,16 +1,19 @@
 """Native-owned worker sessions. Only their text output reaches the conversation renderer."""
 
 from collections import deque
+from contextlib import closing
 import json
 from pathlib import Path
 import re
 import sys
+from threading import Event
 import time
 import uuid
 
 from PySide6.QtCore import QProcess
 
 from conversation_window import ConversationHistory
+from desktop_control import ToolProfile, checked_screens
 from permissions import Terms, number
 
 
@@ -49,6 +52,7 @@ def worker_spec(raw):
 class Worker:
     def __init__(self, spec, *, clock=time.monotonic):
         self.spec = worker_spec(spec)
+        self.owner = 'worker:' + uuid.uuid4().hex
         self.clock = clock
         self.history = ConversationHistory()
         self.window = None
@@ -199,3 +203,119 @@ class Worker:
             self.published = self.clock()
             self.context.append(dict(role='assistant', content=text))
             self.publish(text)
+
+
+def definitions(records):
+    if not isinstance(records, list):
+        raise ValueError('Expected worker definitions')
+    workers = [worker_spec(raw) for raw in records]
+    if len({s['name'].casefold() for s in workers}) != len(workers):
+        raise ValueError('Duplicate worker names')
+    return workers
+
+
+class WorkspaceAgents:
+    def __init__(self, bridge):
+        self.bridge = bridge
+        self.items = {}
+
+    def configure(self, raw):
+        if not self.bridge.workspace or self.bridge.profile is not ToolProfile.DESKTOP:
+            raise ValueError('Open a desktop workspace first')
+        spec = worker_spec(raw)
+        name = spec['name']
+        if name in self.items and self.items[name].spec == spec:
+            return self.items[name]
+        if any(n.casefold() == name.casefold() for n in self.items):
+            raise ValueError('Choose a different worker name or remove the existing worker first')
+        self.items[name] = Worker(spec)
+        return self.items[name]
+
+    def command(self, command, args):
+        if command == 'worker_propose':
+            worker = self.configure(args)
+            return dict(name=worker.spec['name'], status=worker.status, approval='Workspaces → Workers')
+        now = time.monotonic()
+        def age(t):
+            return None if t is None else round((now - t) * 1000)
+        return dict(workers=[dict(name=name, status=w.status, feeds=w.spec['feeds'],
+                                  received_ms_ago=age(w.received), output_ms_ago=age(w.published))
+                             for name, w in self.items.items()])
+
+    def start(self, worker):
+        b = self.bridge
+        if (b.stopped or b.permissions.paused or b.cancelled.is_set() or not b.workspace
+                or b.profile is not ToolProfile.DESKTOP or self.items.get(worker.spec['name']) is not worker):
+            raise ValueError('Worker unavailable; check the current workspace, Stop and permissions')
+        self.stop(worker)
+        if scope := worker.spec.get('capture'):
+            term = Terms.parse(dict(kind='capture', **scope, rate=4, total=0))
+            # The protected Start button approves exactly the displayed contract, never a saved rule.
+            request = b.permissions.propose([term], worker.owner, 1, worker.spec['name'], native_watcher=True)
+            b.permissions.decide(request, [term], start=True)
+        worker.start()
+
+    def stop(self, worker):
+        worker.stop()
+        self.bridge.permissions.invalidate(worker.owner)
+
+    def remove(self, worker):
+        self.stop(worker)
+        if worker.window is not None:
+            worker.window.hide()
+            worker.window.deleteLater()
+            worker.window = None
+        del self.items[worker.spec['name']]
+
+    def suspend(self):
+        for worker in list(self.items.values()):
+            self.stop(worker)
+
+    def reset(self, records=()):
+        for worker in list(self.items.values()):
+            self.remove(worker)
+        self.items = {s['name']: Worker(s) for s in records}
+
+    def broadcast(self, text):
+        if not text.strip() or len(text) > 32000:
+            raise ValueError('Enter a shared briefing of up to 32,000 characters')
+        for worker in self.items.values():
+            worker.briefing(text)
+
+    def receive(self, source, event):
+        for worker in self.items.values():
+            worker.receive(source, event)
+
+    def tick(self):
+        for worker in list(self.items.values()):
+            worker.tick(self.capture)
+            if worker.error:
+                self.bridge.permissions.invalidate(worker.owner)
+
+    def capture(self, worker):
+        b = self.bridge
+        desktop = b.controller.desktop
+        checked_screens(desktop)
+        scope = worker.spec['capture']
+        if 'window' in scope:
+            request = dict(command='screenshot_window', arguments=scope)
+        else:
+            x, y, width, height = scope['region']
+            request = dict(command='screenshot_monitor', monitor=scope['monitor'], x=x, y=y,
+                           width=width, height=height, mode='desktop', color_mode='original')
+        env = dict(owner=worker.owner, request=request, generation=b.generation, expired=Event(), cancelled=b.cancelled)
+        b.access.before(env)
+        response = dict(ok=False)
+        try:
+            if 'window' in scope:
+                from live_capture import XCapture
+                with closing(XCapture()) as capture:
+                    image = capture.window(*env['capture_target'])
+                response = dict(ok=True, **desktop._encode_pixmap(image, None, 'window'))
+            else:
+                response = b.controller.dispatch(request)
+        finally:
+            response = b.access.after(env, response)
+        if not response.get('ok') or not worker.active:
+            raise PermissionError('Capture unavailable')
+        return 'data:image/png;base64,' + response['image']

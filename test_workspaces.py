@@ -95,6 +95,43 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn(clock.id, d.overlay.task_layers)
         self.assertEqual(d.conversation_settings.value(p.settings_key), saved)
 
+    def test_workers_are_proposals_until_native_start_and_only_definitions_reload(self):
+        self.prepare_session()
+        d, b = self.desktop, self.bridge
+        spec = dict(name='Ideas', prompt='Offer a hint', backend='local', feeds=['mic', 'system'])
+        self.assertFalse(self.send('worker_propose', arguments=spec, generation=b.generation)['ok'])
+        d.switch_workspace('Live', new_brief='')
+        self.assertTrue(self.send('worker_propose', arguments=spec, generation=b.generation)['ok'])
+        worker = b.workers.items['Ideas']
+        self.assertFalse(worker.active)
+        self.assertFalse(self.send('worker_propose', arguments=dict(spec, prompt='Other'), generation=b.generation)['ok'])
+        b.workers.start(worker)
+        b.workers.broadcast('Private interview details')
+        self.store.save('Live', 'brief')
+        self.assertNotIn('Private interview', str(self.store.read('Live')))
+        d.switch_workspace('Live')
+        self.assertFalse(worker.active)
+        restored = b.workers.items['Ideas']
+        self.assertEqual(restored.spec, worker.spec)
+        self.assertFalse(restored.active or restored.history or restored.brief)
+        with self.assertRaises(ValueError):
+            b.workers.start(worker)
+
+    def test_native_worker_capture_contract_is_fixed_and_revocable(self):
+        self.prepare_session()
+        d, b = self.desktop, self.bridge
+        d.switch_workspace('Live', new_brief='')
+        w = b.workers.configure(dict(name='Reader', prompt='Observe', capture=dict(monitor=0, region=[2, 4, 20, 10])))
+        b.workers.start(w)
+        d.capture_monitor = Mock(return_value=dict(image='sample'))
+        self.assertEqual(b.workers.capture(w), 'data:image/png;base64,sample')
+        monitor, request = d.capture_monitor.call_args.args
+        self.assertEqual((monitor, request['x'], request['y'], request['width'], request['height']), (0, 2, 4, 20, 10))
+        self.assertFalse(b.permissions.get(AGENT, 'capture'))
+        b.permissions.revoke(w.owner, 'capture')
+        self.assertFalse(w.active)
+        self.assertTrue(w.error)
+
     def test_workspace_rejects_launch_restore_without_consuming_key_or_revision(self):
         self.prepare_session()
         self.desktop.switch_workspace('Practice', new_brief='')
@@ -306,7 +343,8 @@ class WorkspaceTests(unittest.TestCase):
         data = json.loads(settings.value(store.key('Practice')))
         self.assertEqual(data['tasks'], [dict(id=callback.id, spec=callback.spec, visible=True),
                                         dict(id=timer.id, spec=dict(kind='stopwatch', offset=[7, 9]), visible=False)])
-        context, restored = store.stage('Practice')
+        context, restored, workers = store.stage('Practice')
+        self.assertEqual(workers, [])
         self.addCleanup(restored.close)
         self.assertEqual(context, dict(name='Practice', brief='Design a timer'))
         self.assertEqual(list(restored.tasks), [callback.id, timer.id])

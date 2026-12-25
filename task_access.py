@@ -243,6 +243,8 @@ class TaskAccess:
                                    task.spec.get('name', task.kind))
 
     def current_request(self, request):
+        if request.owner.startswith('worker:'):
+            return any(w.owner == request.owner for w in self.desktop.control_bridge.workers.items.values())
         task = self.tasks.get(request.owner)
         return request.owner == AGENT or bool(task and task.contract_revision == request.revision)
 

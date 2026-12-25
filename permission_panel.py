@@ -27,6 +27,8 @@ START_TARGETS = {
 def recipient(request):
     if request.owner == AGENT:
         return 'Main agent'
+    if request.owner.startswith('worker:'):
+        return f'Worker · {request.label}'
     return f'{request.label}  ·  Task {request.owner[:10]} · revision {request.revision}'
 
 

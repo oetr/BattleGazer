@@ -498,11 +498,14 @@ class DesktopControlBridge(QObject):
         self.request.connect(self.execute, Qt.ConnectionType.QueuedConnection)
         self.access = DesktopAccess(self)
         self.permissions = self.access.store
+        from workspace_agents import WorkspaceAgents
+        self.workers = WorkspaceAgents(self)
         self.expiry_timer = QTimer(self)
         self.expiry_timer.timeout.connect(self.access.tick)
 
     def stop_tools(self) -> bool:
         self.cancelled.set()
+        self.workers.suspend()
         if self.tasks is not None:
             self.tasks.suspend()
             self.access.refresh_inputs()  # Failed streams aren't transitioned by suspend().
@@ -956,6 +959,10 @@ class DesktopControlBridge(QObject):
                 response = {"ok": True}
             elif not self.profile.allows_command(command):
                 response = {"ok": False, "error": f"{command} is disabled in the {self.profile.value} profile"}
+            elif command in ('worker_propose', 'worker_status'):
+                if not self.workspace or job is not None or request.get('generation') != self.generation or self.cancelled.is_set():
+                    raise ValueError('Workers require the current desktop workspace agent')
+                response = dict(ok=True, **self.workers.command(command, request.get('arguments', {})))
             elif command in PERMISSION_TOOLS and job is None and command != 'read_input':
                 response = dict(ok=True, **self.access.command(command, request.get('arguments', {})))
             if response is not None:
@@ -2111,6 +2118,7 @@ class OverlayApplication:
     def _task_frame(self):
         if self.control_bridge.cancelled.is_set() or getattr(self, "capturing_clean", False):
             return
+        self.control_bridge.workers.tick()
         if self.tasks.tasks or self.tasks.inflight:
             follows = any(t.visible and not t.waiting and t.status == "running"
                           and (t.kind == "pointer_trail" or t.spec.get("anchor") == "pointer")
@@ -2877,6 +2885,7 @@ class OverlayApplication:
         self.snapshot_timer.stop()
         self.task_timer.stop()
         self.control_bridge.expiry_timer.stop()
+        self.control_bridge.workers.reset()
         self.control_bridge.access.monitor.close()
         self.tasks.close()
         self.control_bridge.set_enabled(False)

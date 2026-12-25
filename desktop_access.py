@@ -119,6 +119,10 @@ class DesktopAccess:
             if kind == 'overlay':
                 self.desktop.clear_overlays()
                 self.desktop.clear_overlays(temporary=True)
+        if owner.startswith('worker:') and kind == 'capture' and not p.get(owner, kind):
+            for worker in b.workers.items.values():
+                if worker.owner == owner and worker.active:
+                    worker.stop('Capture revoked')
         if owner != AGENT and b.tasks:
             b.tasks.permissions_changed(owner, kind, event)
         self.refresh_inputs(replacing=event == 'Replaced')
@@ -185,7 +189,7 @@ class DesktopAccess:
         if name == 'permission_status':
             state = p.health(owner)
             state['held'] = self.held(owner)
-            if owner != AGENT and self.bridge.tasks:
+            if owner != AGENT and self.bridge.tasks and owner in self.bridge.tasks.tasks:
                 state['task'] = self.bridge.tasks.health(owner)
             return state
         if name == 'request_permissions':

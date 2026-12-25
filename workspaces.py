@@ -6,6 +6,7 @@ import re
 from PySide6.QtCore import QSettings
 
 from desktop_control import checked_screens
+from workspace_agents import definitions as worker_definitions
 
 
 def definitions(tasks):
@@ -56,7 +57,8 @@ class WorkspaceStore:
         if not replace and any(n.casefold() == name.casefold() for n in self.names()):
             raise ValueError('That workspace already exists. Choose a different name.')
         records = [] if blank else definitions(self.desktop.tasks.tasks)
-        data = dict(brief=brief, tasks=records, layout=self.layout() if records else [])
+        workers = [] if blank else [w.spec for w in self.desktop.control_bridge.workers.items.values()]
+        data = dict(brief=brief, tasks=records, workers=workers, layout=self.layout() if records or workers else [])
         self.validate(data)
         previous = self.settings.value(key)
         self._write(key, json.dumps(data, allow_nan=False))
@@ -69,9 +71,10 @@ class WorkspaceStore:
 
     @staticmethod
     def validate(data):
-        if (not isinstance(data, dict) or set(data) != {'brief', 'tasks', 'layout'}
+        if (not isinstance(data, dict) or set(data) - {'workers'} != {'brief', 'tasks', 'layout'}
                 or not isinstance(data['tasks'], list) or not isinstance(data['layout'], list)):
             raise ValueError('Invalid workspace configuration')
+        data['workers'] = worker_definitions(data.get('workers', []))
         if not isinstance(data['brief'], str) or len(data['brief']) > 4000:
             raise ValueError('Use at most 4,000 characters for the design brief')
         seen = set()
@@ -93,17 +96,18 @@ class WorkspaceStore:
 
     def stage(self, name):
         data = self.read(name)
-        if data['tasks'] and data['layout'] != self.layout():
+        if (data['tasks'] or data['workers']) and data['layout'] != self.layout():
             raise ValueError('This workspace needs its original monitor layout')
-        return dict(name=name, brief=data['brief']), self.desktop.tasks.stage_workspace(data['tasks'])
+        return dict(name=name, brief=data['brief']), self.desktop.tasks.stage_workspace(data['tasks']), data['workers']
 
     def activate(self, name, *, new_brief=None):
         if new_brief is not None:
             self.save(name, new_brief, blank=True)
         staged = None
         try:
-            workspace, staged = self.stage(name)
+            workspace, staged, workers = self.stage(name)
             self.desktop.control_bridge.activate_workspace(workspace, staged)
+            self.desktop.control_bridge.workers.reset(workers)
             return staged
         except Exception:
             if new_brief is not None:
