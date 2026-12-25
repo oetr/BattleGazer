@@ -564,6 +564,36 @@ class VoiceInputTests(unittest.TestCase):
         self.assertEqual(updates[-1]['text'], 'Private continued')
         self.assertLess(updates[-1]['_utterance_ns'], approval)
 
+    def test_mute_during_revision_keeps_private_and_new_drafts_separate(self):
+        def delta(item, text):
+            return dict(type='conversation.item.input_audio_transcription.delta', item_id=item, transcript=text)
+
+        voice = VoiceInput()
+        self.run_websocket_events([delta('a', 'Private')], voice=voice,
+                                  on_transcription=lambda event: voice.set_muted(True))
+        approval = time.monotonic_ns()
+        voice.join_worker(approval)
+        voice._stop.clear()
+        voice.set_muted(False)
+        notify = voice._notify_transcription
+
+        def mute_on_revision(event, **kwargs):
+            if event['text'] == 'Private revised':
+                voice.set_muted(True)
+            notify(event, **kwargs)
+
+        with patch.object(voice, '_notify_transcription', mute_on_revision):
+            _, drafts, _ = self.run_websocket_events([
+                delta('b', 'resumed'), delta('c', 'Public'), delta('b', 'revised')
+            ], voice=voice)
+        voice._stop.clear()
+        voice.set_muted(False)
+        _, finals, _ = self.run_websocket_events([
+            dict(type='conversation.item.input_audio_transcription.completed', item_id='d', transcript='continued')
+        ], voice=voice)
+        self.assertEqual([e['text'] for e in drafts + finals if e['_utterance_ns'] > approval],
+                         ['Public', 'Public continued'])
+
     def test_capture_loss_cannot_revive_a_paused_utterance_during_notification(self):
         for kind, reason in [('delta', 'overrun'), ('delta', 'revoked'), ('completed', 'unplugged')]:
             with self.subTest(reason=reason):

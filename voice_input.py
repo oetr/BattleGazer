@@ -413,10 +413,10 @@ class VoiceInput:
                 observed_ns = min(observed_ns, self._session_started_ns)
             # A queued revision or final still belongs to the original utterance.
             if event['status'] == 'draft':
-                observed_ns = self._draft_started_ns.setdefault(event['id'], observed_ns)
+                started_ns = self._draft_started_ns.setdefault(event['id'], observed_ns)
             else:
-                observed_ns = self._draft_started_ns.pop(event['id'], observed_ns)
-            event = dict(event, _utterance_ns=observed_ns)
+                started_ns = self._draft_started_ns.pop(event['id'], observed_ns)
+            event = dict(event, _utterance_ns=min(observed_ns, started_ns))
             if not self._for_main(event['id']):
                 event['worker_only'] = True
                 if event['status'] == 'draft' and self._restart_for_main.is_set():
@@ -790,7 +790,9 @@ class VoiceInput:
                             changed = transcript != previous_text
                             if transcript:
                                 self._transcription_drafts[key] = (draft_id, transcript)
-
+                                # A second mute can reassign the paused ID before notification.
+                                # Keep this revision's original timestamp with its text.
+                                draft_started_ns = self._draft_started_ns.get(draft_id)
                             elif previous is not None:
                                 self._transcription_drafts.pop(key, None)
                         else:
@@ -808,7 +810,7 @@ class VoiceInput:
                             self._notify_transcription({
                                 "type": "speech", "id": draft_id, "status": "draft",
                                 "text": transcript,
-                            })
+                            }, observed_ns=draft_started_ns)
                         elif previous is not None:
                             self._notify_transcription({
                                 "type": "speech", "id": draft_id, "status": "clear", "text": "",
