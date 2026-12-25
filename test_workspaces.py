@@ -119,6 +119,50 @@ class WorkspaceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             b.workers.start(worker)
 
+    def test_worker_commands_guard_delegation_refresh_models_and_page_settings(self):
+        self.prepare_session()
+        d, b = self.desktop, self.bridge
+        d.switch_workspace('Live', new_brief='')
+        self.addCleanup(b.workers.reset)
+
+        def call(command, **args):
+            return self.send('worker_' + command, generation=b.generation, arguments={'name': 'A', **args})
+
+        self.assertTrue(call('propose', prompt='old')['ok'])
+        for op in ('get', 'start', 'stop', 'update', 'remove'):
+            self.assertFalse(call(op, confirm=True)['ok'])
+        b.workers.delegate(['codex'], ['mic'])
+        self.assertFalse(call('start')['ok'])
+        old = b.workers.items['A']
+        prompt = 'p' * 3000
+        self.assertTrue(call('update', change=dict(backend='codex', prompt=prompt))['ok'])
+        with self.assertRaises(ValueError):
+            b.workers.start(old)
+        first = call('get')
+        self.assertLess(len(first['spec']['prompt']), len(prompt))
+        self.assertEqual(first['spec']['prompt'] + call('get', offset=first['next_offset'])['spec']['prompt'], prompt)
+        self.assertTrue(call('start')['ok'])
+        current = b.workers.items['A']
+        current.briefing('old private context')
+        self.assertFalse(call('update', change=dict(backend='local'))['ok'])
+        self.assertTrue(current.active)
+        self.assertTrue(call('update', change=dict(model='new'))['ok'])
+        new = b.workers.items['A']
+        self.assertFalse(current.active)
+        self.assertTrue(new.active and new.delegated)
+        self.assertEqual(new.messages(), [dict(role='system', content=prompt)])
+        self.assertTrue(call('start', fresh=True)['ok'])
+        self.assertFalse(new.active)
+        self.assertTrue(call('stop')['ok'])
+        self.assertTrue(call('propose', name='B', prompt='Test', backend='codex', start=True)['ok'])
+        page = self.send('worker_status', generation=b.generation, arguments=dict(limit=1))
+        self.assertEqual((page['total'], page['running'], page['next_offset']), (2, 1, 1))
+        self.assertEqual(page['workers'][0]['last_stop']['reason'], 'Stopped by main agent')
+        self.assertNotIn(prompt, str(page))
+        self.assertFalse(call('remove')['ok'])
+        self.assertTrue(call('remove', confirm=True)['ok'])
+        self.assertEqual(list(b.workers.items), ['B'])
+
     def test_focus_blocks_main_without_suspending_workers_or_layout(self):
         from voice_input import VoiceInput
         self.prepare_session()

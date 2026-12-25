@@ -145,6 +145,28 @@ class QwenAgentTests(unittest.TestCase):
         self.assertNotIn('monitors', tools['task_start']['spec']['properties'])
         self.assertNotIn('live', tools['task_start']['spec']['properties']['kind']['enum'])
 
+    def test_worker_commands_use_desktop_batches_without_echoing_prompts(self):
+        from desktop_control import WORKER_COMMANDS, action_request
+        self.assertEqual({t['function']['name'] for t in qwen_agent.WORKER_TOOLS}, WORKER_COMMANDS)
+        for name in WORKER_COMMANDS:
+            self.assertEqual(action_request(name, {'name': 'A'}), dict(command=name, arguments={'name': 'A'}))
+            self.assertFalse(qwen_agent.ToolProfile.COMPANION.allows_command(name))
+        seen, history = [], []
+        calls = [dict(name='worker_propose', arguments=dict(name='A', prompt='prompt-body')),
+                 dict(name='worker_get', arguments=dict(name='A'))]
+
+        def ask(messages, tools):
+            seen.append(json.dumps(messages))
+            if len(seen) == 1:
+                return dict(tool_calls=[tool_call('workers', 'run_tools', mode='sequential', calls=calls)])
+            return dict(content='Done.')
+
+        run_turn(history, ask, lambda name, args: dict(ok=True, spec={'prompt': 'observation-body'})
+                 if name == 'worker_get' else dict(ok=True))
+        self.assertEqual(seen[1].count('prompt-body'), 1)
+        self.assertIn('observation-body', seen[1])
+        self.assertNotIn('observation-body', json.dumps(history))
+
     def test_addressed_mail_only_reaches_the_next_inference(self):
         packet = dict(type='task_events', events=[], dropped=0, messages=[dict(sender='note', data='private-wake')])
         seen, history = [], []

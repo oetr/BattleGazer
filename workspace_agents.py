@@ -21,6 +21,13 @@ from workspace_audio import SystemFeed
 FEEDS = ('mic', 'system')
 BACKENDS = ('local', 'codex', 'deepseek')
 REQUEST_TIMEOUT = 60
+PAGE_CHARS = 2048
+
+
+def text_page(text, offset):
+    offset = number(offset, 'offset', 0)
+    end = offset + PAGE_CHARS
+    return text[offset:end], end if end < len(text) else None
 
 
 def worker_spec(raw):
@@ -316,11 +323,84 @@ class WorkspaceAgents:
         self.items[name] = Worker(spec)
         return self.items[name]
 
+    def status(self, query='', offset=0, limit=8):
+        if not isinstance(query, str) or len(query) > 48:
+            raise ValueError('Specify a short worker name or substring')
+        offset = number(offset, 'offset', 0)
+        end = offset + number(limit, 'limit', 1, 20)
+        matches = [w for n, w in self.items.items() if query.casefold() in n.casefold()]
+        return dict(feeds=self.feeds(), delegation=self.delegation,
+                    total=len(matches), running=sum(w.active for w in matches),
+                    workers=[w.health() for w in matches[offset:end]], next_offset=end if end < len(matches) else None)
+
+    def lookup(self, name):
+        worker = self.items.get(worker_name(name))
+        if not worker:
+            raise ValueError('Unknown worker; use worker_status for exact names')
+        return worker
+
+    def replace(self, worker, change):
+        if not isinstance(change, dict) or 'name' in change:
+            raise ValueError('Specify worker settings without renaming')
+        raw = {**worker.spec, **change}
+        if raw.get('capture') is None:
+            raw.pop('capture', None)
+        replacement = Worker(raw)
+        if replacement.spec == worker.spec and change:
+            return worker
+        active = worker.active
+        if active:
+            self.require_delegation(replacement.spec)
+        # A reviewed definition is immutable. Keep the native scrollback, never send
+        # another model the old context or let a stale review authorize the new spec.
+        self.stop(worker, reason='Reconfigured', keep_system=active and 'system' in replacement.spec['feeds'])
+        replacement.window, worker.window = worker.window, None
+        replacement.history = worker.history
+        replacement.last_stop = worker.last_stop
+        self.items[replacement.spec['name']] = replacement
+        if active:
+            self.start(replacement, delegated=True)
+        return replacement
+
     def command(self, command, args):
+        if not isinstance(args, dict):
+            raise ValueError('Expected worker arguments')
+        if command == 'worker_status':
+            return self.status(**args)
         if command == 'worker_propose':
-            worker = self.configure(args)
-            return dict(name=worker.spec['name'], status=worker.status, approval='Workspaces → Workers')
-        return dict(feeds=self.feeds(), workers=[w.health() for w in self.items.values()])
+            spec = args.copy()
+            start = spec.pop('start', False)
+            if type(start) is not bool:
+                raise ValueError('start must be a boolean')
+            if start:
+                self.require_delegation(worker_spec(spec))
+            worker = self.configure(spec)
+            if start:
+                self.start(worker, delegated=True)
+            return dict(name=worker.spec['name'], status=worker.status)
+
+        self.require_delegation()
+        worker = self.lookup(args.get('name'))
+        name = worker.spec['name']
+        extra = set(args) - {'name'}
+        if command == 'worker_get' and extra <= {'offset'}:
+            prompt, more = text_page(worker.spec['prompt'], args.get('offset', 0))
+            return dict(spec=dict(worker.spec, prompt=prompt), next_offset=more)
+        if command == 'worker_update' and extra == {'change'} and args['change']:
+            worker = self.replace(worker, args['change'])
+        elif command == 'worker_start' and extra <= {'fresh'} and type(args.get('fresh', False)) is bool:
+            if args.get('fresh'):
+                self.require_delegation(worker.spec)
+                worker = self.replace(worker, {})
+            self.start(worker, delegated=True)
+        elif command == 'worker_stop' and not extra:
+            self.stop(worker, reason='Stopped by main agent')
+        elif command == 'worker_remove' and extra == {'confirm'} and args['confirm'] is True:
+            self.remove(worker)
+            return dict(removed=name)
+        else:
+            raise ValueError('Invalid worker operation or arguments')
+        return dict(name=name, status=worker.status)
 
     def start(self, worker, *, delegated=False):
         b = self.bridge
@@ -331,7 +411,7 @@ class WorkspaceAgents:
             self.require_delegation(worker.spec)
             if worker.active:
                 return
-        self.stop(worker, reason='Restarted')
+        self.stop(worker, reason='Restarted', keep_system='system' in worker.spec['feeds'])
         desktop = b.controller.desktop
         try:
             if scope := worker.spec.get('capture'):
@@ -352,12 +432,12 @@ class WorkspaceAgents:
             if voice is not None:
                 voice.join_worker(worker.approved_ns)
 
-    def stop(self, worker, *, reason='Stopped by user'):
+    def stop(self, worker, *, reason='Stopped by user', keep_system=False):
         if self.items.get(worker.spec['name']) is not worker:
             raise ValueError('Worker no longer belongs to this workspace')
         worker.stop(reason=reason)
         self.bridge.permissions.invalidate(worker.owner)
-        if self.system.voice and not self.subscribed('system'):
+        if not keep_system and self.system.voice and not self.subscribed('system'):
             self.system.stop()
 
     def remove(self, worker):

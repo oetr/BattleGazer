@@ -34,6 +34,8 @@ CONVERSATION_COMMANDS = frozenset({
     "microphone_state", "speech_events", "acknowledge_speech",
 })
 MESSAGE_TOOLS = frozenset({'task_link', 'task_send', 'task_receive'})
+WORKER_COMMANDS = frozenset({'worker_propose', 'worker_status', 'worker_get', 'worker_update',
+                             'worker_start', 'worker_stop', 'worker_remove'})
 TASK_TOOLS = frozenset({"task_start", "task_list", "task_update"}) | MESSAGE_TOOLS
 PERMISSION_TOOLS = frozenset({'request_permissions', 'permission_status', 'restrict_permission', 'read_input'})
 _COMPANION_GUI_ACTIONS = TASK_TOOLS | {"mute_microphone", "draw_overlay", "clear_overlays"}
@@ -211,7 +213,7 @@ def dispatch_action(name: str, arguments: dict, send: Callable[[dict], dict], ca
 
 def action_request(name: str, arguments: dict) -> dict | None:
     """Select command fields and defaults before resolving any screenshot coordinates."""
-    if name in TASK_TOOLS | PERMISSION_TOOLS or name in ('screenshot_window', 'worker_propose', 'worker_status'):
+    if name in TASK_TOOLS | PERMISSION_TOOLS | WORKER_COMMANDS or name == 'screenshot_window':
         return {"command": name, "arguments": arguments}
     if name in SCREEN_TOOLS:
         return {"command": name, "arguments": {k: v for k, v in arguments.items() if k != "_mouse_turn"}}

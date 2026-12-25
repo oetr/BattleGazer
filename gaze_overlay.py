@@ -34,7 +34,7 @@ import tempfile
 from typing import Sequence
 
 from desktop_control import (CANVAS_Z, CAPTURE_TOOLS, JOB_TOOLS, LAYER_PRESETS, PERMISSION_TOOLS, SCREEN_TOOLS, TASK_TOOLS,
-                             CONVERSATION_COMMANDS, DesktopJob, ToolProfile, capture_options, key_identity, monitor_layout,
+                             CONVERSATION_COMMANDS, WORKER_COMMANDS, DesktopJob, ToolProfile, capture_options, key_identity, monitor_layout,
                              overlay_element_with_defaults, validate_z_index)
 from mouse_buttons import RELEASE_RETRY_MS, MouseHolds, button_number, check_released
 from keyboard_target import KeyboardTarget
@@ -997,7 +997,7 @@ class DesktopControlBridge(QObject):
                 response = {"ok": True}
             elif not self.profile.allows_command(command):
                 response = {"ok": False, "error": f"{command} is disabled in the {self.profile.value} profile"}
-            elif command in ('worker_propose', 'worker_status'):
+            elif command in WORKER_COMMANDS:
                 if not self.workspace or job is not None or request.get('generation') != self.generation or self.cancelled.is_set():
                     raise ValueError('Workers require the current desktop workspace agent')
                 response = dict(ok=True, **self.workers.command(command, request.get('arguments', {})))
