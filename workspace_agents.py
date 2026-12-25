@@ -159,8 +159,8 @@ class Worker:
         memory.interrupted.clear()
         self.inflight.clear()
         if self.model:
-            self.model.close()
-            self.model = None
+            model, self.model = self.model, None
+            model.close()
 
     def start(self, run, *, mail=None):
         run.require()
@@ -373,7 +373,8 @@ class WorkspaceAgents:
 
     @property
     def review_context(self):
-        return self.authority, self.bridge.generation, self.bridge.permissions.privacy.scope
+        b = self.bridge
+        return self.authority, b.generation, b.permissions.privacy.scope, b.cancelled, self.authority.enabled
 
     def enabled(self):
         b = self.bridge
@@ -574,7 +575,7 @@ class WorkspaceAgents:
                 if not worker.delegated:
                     raise PermissionError('Already running under native approval; use fresh=true for a new context')
                 return
-        self.stop(worker, reason='Restarted', keep_system='system' in worker.spec['feeds'])
+        context = self.stop(worker, reason='Restarted', keep_system='system' in worker.spec['feeds'])
         desktop = b.controller.desktop
         run = None
         try:
@@ -587,8 +588,7 @@ class WorkspaceAgents:
                 desktop.microphone.restart_capture()
             if 'system' in worker.spec['feeds']:
                 self.system.restart_capture()
-            if self.items.get(worker.spec['name']) is not worker:
-                raise ValueError('Worker changed during start')
+            self._check_stopped(worker, context)
             run = root.start(worker.owner, worker.spec, grant)
             worker.start(run, mail=self.links.open(run) if delegated else None)
             for source in run.feeds:
@@ -599,26 +599,38 @@ class WorkspaceAgents:
         except Exception:
             if run is not None and worker.run is run:
                 worker.stop(reason='Start failed')
+            elif run is not None:
+                run.close()
             if worker.run is None:
                 b.permissions.invalidate(worker.owner)
             raise
 
+    def _check_stopped(self, worker, context):
+        if (context != self.review_context or worker.run is not None
+                or self.items.get(worker.spec['name']) is not worker):
+            raise PermissionError('Worker approval changed during operation')
+
     def stop(self, worker, *, reason='Stopped by user', keep_system=False):
         if self.items.get(worker.spec['name']) is not worker:
             raise ValueError('Worker no longer belongs to this workspace')
+        context = self.review_context
         worker.stop(reason=reason)
-        self.bridge.permissions.invalidate(worker.owner)
+        if worker.run is None:
+            self.bridge.permissions.invalidate(worker.owner)
         if not keep_system and self.system.voice and not self.subscribed('system'):
             self.system.stop()
+        # A caller may be about to replace, remove or restart this exact definition.
+        self._check_stopped(worker, context)
+        return context
 
     def remove(self, worker):
         self.stop(worker)
+        del self.items[worker.spec['name']]
         worker.reset_context()
         if worker.window is not None:
             worker.window.dispose()
             self.bridge.controller.desktop.protected_windows.remove(worker.window)
             worker.window = None
-        del self.items[worker.spec['name']]
 
     def show(self, worker, rect=None, *, front=True):
         desktop = self.bridge.controller.desktop

@@ -311,6 +311,23 @@ class WorkspaceTests(unittest.TestCase):
         workers.tick()
         b.send.assert_not_called()
 
+    def test_interrupted_reconfiguration_cannot_restart_under_a_replacement_delegation(self):
+        _, (worker,) = self.linked_workers('A')
+        workers = self.bridge.workers
+
+        def reapprove():
+            workers.revoke_delegation()
+            workers.delegate(['local'], ['mic'])
+
+        worker.model = Mock()
+        worker.model.close.side_effect = reapprove
+        with self.assertRaises(PermissionError):
+            workers.command('worker_update', dict(name='A', change=dict(prompt='Unconfirmed')))
+        self.assertFalse(workers.items['A'].active)
+        self.assertEqual(workers.command('worker_get', dict(name='A'))['spec']['prompt'], 'A')
+        workers.command('worker_start', dict(name='A'))
+        self.assertTrue(worker.active)
+
     def test_links_reject_cycles_and_do_not_retarget_inflight_or_queued_replies(self):
         link, (a, b, c) = self.linked_workers('ABC')
         workers = self.bridge.workers
