@@ -17,7 +17,7 @@ from Xlib.protocol import rq
 from desktop_control import key_identity
 from live_capture import _pid
 from mouse_buttons import pointer_sources, MOUSE_BUTTONS
-from permissions import Grant
+from permissions import AGENT, Grant
 
 
 TRANSPORT_ERRORS = (error.ConnectionClosedError, error.DisplayConnectionError, OSError)
@@ -606,6 +606,10 @@ class InputMonitor(QObject):
         for reader in self.readers.values():
             t = reader.grant.terms
             if t.kind != device + '_read':
+                continue
+            # Main readers can be prepared before Leave Focus commits.
+            request = reader.grant.request
+            if request.owner == AGENT and request.authority.store.privacy.private:
                 continue
             # A frozen reader may lose a verified hold, never acquire a new one.
             if t.window and value is False and reader.contacts.pop(source, None) != name:

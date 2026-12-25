@@ -637,7 +637,15 @@ class WorkspaceTests(unittest.TestCase):
         monitor.record('keyboard', 'left', True)
         monitor.record('keyboard', 'left', False)
         monitor.record('mouse', 'scroll', 3)
-        b.set_focus(False)
+
+        def during_exit(enabled):
+            self.assertTrue(b.focus)
+            monitor.record('keyboard', 'left', True)
+            monitor.record('keyboard', 'left', False)
+            monitor.record('mouse', 'scroll', 4)
+
+        with unittest.mock.patch.object(self.desktop.conversation_window, 'set_focus_mode', side_effect=during_exit):
+            b.set_focus(False)
         monitor.record('mouse', 'scroll', 1)
         self.assertEqual(self.send('read_input', arguments=dict(device='keyboard'))['events'], [])
         self.assertEqual(self.send('read_input', arguments=dict(device='mouse'))['events'], [('scroll', 1)])
