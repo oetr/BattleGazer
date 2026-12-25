@@ -285,8 +285,12 @@ class WorkspaceAgents:
         if scope := worker.spec.get('capture'):
             term = Terms.parse(dict(kind='capture', **scope, rate=4, total=0))
             # The protected Start button approves exactly the displayed contract, never a saved rule.
-            request = b.permissions.propose([term], worker.owner, 1, worker.spec['name'], native_watcher=True)
-            b.permissions.decide(request, [term], start=True)
+            try:
+                request = b.permissions.propose([term], worker.owner, 1, worker.spec['name'], native_watcher=True)
+                b.permissions.decide(request, [term], start=True)
+            except Exception:
+                b.permissions.invalidate(worker.owner)
+                raise
         worker.start()
 
     def stop(self, worker):

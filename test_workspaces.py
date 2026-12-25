@@ -194,6 +194,18 @@ class WorkspaceTests(unittest.TestCase):
         self.assertFalse(w.active)
         self.assertTrue(w.error)
 
+    def test_failed_worker_start_withdraws_its_capture_request(self):
+        self.prepare_session()
+        self.desktop.switch_workspace('Live', new_brief='')
+        workers = self.bridge.workers
+        scope = dict(monitor=len(self.desktop.screen_geometries), region=[0, 0, 40, 30])
+        worker = workers.configure(dict(name='Reader', prompt='Observe', capture=scope))
+        with self.assertRaisesRegex(ValueError, 'monitor'):
+            workers.start(worker)
+        self.assertFalse(worker.active)
+        self.assertNotIn(worker.owner, self.bridge.permissions.pending)
+        self.assertNotIn((worker.owner, 'capture'), self.bridge.permissions.grants)
+
     def test_workspace_rejects_launch_restore_without_consuming_key_or_revision(self):
         self.prepare_session()
         self.desktop.switch_workspace('Practice', new_brief='')
