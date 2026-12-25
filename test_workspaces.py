@@ -9,7 +9,7 @@ from unittest.mock import Mock
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 os.environ.setdefault('QTWEBENGINE_DISABLE_SANDBOX', '1')
 from PySide6.QtCore import QEvent, QSettings
-from PySide6.QtWidgets import QApplication, QLineEdit, QListWidget, QPlainTextEdit, QPushButton
+from PySide6.QtWidgets import QApplication, QCheckBox, QLineEdit, QListWidget, QPlainTextEdit, QPushButton
 
 from conversation_window import ConversationHistory, create_conversation_window
 from desktop_control import CANVAS_Z, monitor_layout
@@ -623,6 +623,42 @@ def on_frame(ctx):
         self.assertTrue(button.isEnabled())
         button.click()
         self.desktop.application.processEvents()
+
+    def test_session_delegation_scopes_starts_and_revocation_leaves_native_workers_running(self):
+        panel = self.window().workspace_panel
+        d, w = self.desktop, self.bridge.workers
+        d.switch_workspace('Live', new_brief='')
+        self.addCleanup(w.reset)
+        native = w.configure(dict(name='Local', prompt='Test'))
+        w.start(native)
+        allowed = [w.configure(dict(name=name, prompt='Test', backend='codex')) for name in ('A', 'B')]
+        with self.assertRaises(PermissionError):
+            w.start(allowed[0], delegated=True)
+        panel.toggle.click()
+        self.click('Workers')
+        self.click('Delegate workers…')
+        for choice in panel.scroll.widget().findChildren(QCheckBox):
+            if choice.text().startswith('codex') or choice.text() == 'Microphone':
+                choice.setChecked(True)
+        self.click('Delegate for session')
+        for worker in allowed:
+            w.start(worker, delegated=True)
+            self.assertTrue(worker.active)
+        self.assertFalse(w.system.voice or self.bridge.permissions.get(AGENT, 'microphone'))
+        for name, changes in [('other', dict(backend='local')), ('call', dict(feeds=['system'])),
+                              ('screen', dict(capture=dict(monitor=0, region=[1, 1, 8, 8])))]:
+            worker = w.configure(dict(dict(name=name, prompt='Test', backend='codex'), **changes))
+            with self.assertRaises(PermissionError):
+                w.start(worker, delegated=True)
+            self.assertFalse(worker.active or self.bridge.permissions.get(worker.owner, 'capture'))
+        self.click('Revoke delegation')
+        self.assertTrue(native.active)
+        self.assertFalse(any(worker.active for worker in allowed))
+        w.delegate(['codex'], ['mic'])
+        self.store.save('Live', '')
+        d.switch_workspace('Live')
+        self.assertIsNone(w.delegation)
+        self.assertFalse(any(worker.active for worker in w.items.values()))
 
     def test_native_review_starts_only_selected_worker_and_limits_briefing_to_approved_recipients(self):
         window = self.window()

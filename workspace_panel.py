@@ -4,12 +4,13 @@ import os
 from urllib.parse import urlsplit
 
 from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import QLineEdit, QListWidget, QPlainTextEdit, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QCheckBox, QLineEdit, QListWidget, QPlainTextEdit, QPushButton, QVBoxLayout, QWidget
 
 from conversation_panel import ConversationPanel, card, label, line
 from desktop_control import ToolProfile
 from permissions import Terms
 from voice_input import DEFAULT_ASR_URL
+from workspace_agents import BACKENDS, FEEDS
 
 
 SWITCH_NOTICE = ('Switching stops work, clears chat, worker histories and drafts, and resets access. '
@@ -151,16 +152,22 @@ class WorkspacePanel(ConversationPanel):
         self.button(row, 'Leave Focus' if focus else 'Enter Focus', lambda: self.focus(not focus), 'approve')
         self.button(row, 'Audio and preflight', self.preflight)
         row.addStretch()
+        if grant := self.workers.delegation:
+            label(box, 'Delegated · ' + ', '.join(grant['backends']) + ' · ' +
+                  (', '.join(grant['feeds']) or 'no audio'), 'active')
+            self.button(box, 'Revoke delegation', self.revoke, 'danger')
+        else:
+            self.button(box, 'Delegate workers…', self.delegate)
         if self.layout_tasks():
             self.button(box, 'Suspend layouts for manual control', self.suspend_layouts, 'pause')
         if not self.workers.items:
-            label(layout, 'Ask the main agent to propose workers with individual roles, models and audio sources. '
-                  'Review each proposal here before it receives anything.', 'muted')
+            label(layout, 'Ask the main agent to propose workers. Review them individually here or delegate '
+                  'management once for this workspace session.', 'muted')
         rows = {worker: (worker.active, self.worker_card(layout, worker)) for worker in self.workers.items.values()}
         layout.addStretch()
 
         def refresh():
-            if len(rows) != len(self.workers.items) or any(w.active != active for w, (active, _) in rows.items()):
+            if rows.keys() != set(self.workers.items.values()) or any(w.active != active for w, (active, _) in rows.items()):
                 self.roster()
                 return
             for worker, (_, status) in rows.items():
@@ -168,9 +175,51 @@ class WorkspacePanel(ConversationPanel):
                 text = info['status']
                 if worker.active:
                     text += f" · last input: {ago(info['received_ms_ago'])} · reply: {ago(info['output_ms_ago'])}"
+                elif worker.last_stop and not worker.error:
+                    text += ' · ' + worker.last_stop['reason']
                 status.setText(text)
 
         self.watch(refresh)
+
+    def delegate(self):
+        layout = self.page('Delegate workers')
+        session = self.bridge.session
+        box = card(layout)
+        label(box, 'This workspace session only', 'heading')
+        label(box, 'The main agent can inspect worker settings and replies outside Focus, edit, stop or remove '
+              'workers and their histories, and start workers on the selected backends without further review.')
+        label(box, 'Workers can share text, including details from selected transcripts and briefings. '
+              'Audio sources stay under your control. No keyboard, mouse or automatic screen capture.', 'muted')
+        label(box, 'Allowed backends', 'heading')
+        backends = {}
+        for backend in BACKENDS:
+            choice = QCheckBox(model_label(dict(backend=backend, model='any model')))
+            box.addWidget(choice)
+            backends[backend] = choice
+        label(box, 'Allowed transcripts', 'heading')
+        feeds = {}
+        for source in FEEDS:
+            choice = QCheckBox('Microphone' if source == 'mic' else 'System audio')
+            box.addWidget(choice)
+            feeds[source] = choice
+        label(box, 'Revoking stops delegated workers. Opening a workspace ends delegation.', 'muted')
+
+        def approve():
+            if self.bridge.session != session:
+                raise ValueError('Workspace changed; review delegation again')
+            self.workers.delegate([k for k, c in backends.items() if c.isChecked()],
+                                  [k for k, c in feeds.items() if c.isChecked()])
+            self.roster('Worker management delegated.')
+
+        row = line(box)
+        self.button(row, 'Cancel', self.roster)
+        row.addStretch()
+        self.button(row, 'Delegate for session', approve, 'approve')
+        layout.addStretch()
+
+    def revoke(self):
+        self.workers.revoke_delegation()
+        self.roster('Delegation revoked.')
 
     def focus(self, enabled):
         self.bridge.set_focus(enabled)
@@ -274,7 +323,7 @@ class WorkspacePanel(ConversationPanel):
         box = card(layout)
         label(box, spec['name'], 'heading')
         status = label(box, worker.status, 'warning' if worker.error else 'accent')
-        label(box, model_label(spec))
+        label(box, model_label(spec) + (' · delegated' if worker.delegated else ''))
         label(box, feed_label(spec) + (' · screen capture' if 'capture' in spec else ''), 'muted')
         row = line(box)
         if worker.active:

@@ -506,7 +506,8 @@ class DesktopControlBridge(QObject):
 
     def stop_tools(self) -> bool:
         self.cancelled.set()
-        self.workers.suspend()
+        self.workers.suspend('Permissions paused' if self.permissions.paused else
+                             'Stop button' if self.stopped else 'Stop all tools')
         if self.tasks is not None:
             self.tasks.suspend()
             self.access.refresh_inputs()  # Failed streams aren't transitioned by suspend().

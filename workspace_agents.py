@@ -57,6 +57,8 @@ class Worker:
         self.window = None
         self.process = None
         self.approved_ns = None
+        self.delegated = False
+        self.last_stop = None
         self.error = ''
         self.brief = ''
         self.context = deque(maxlen=128)
@@ -91,9 +93,14 @@ class Worker:
             return None if t is None else round((now - t) * 1000)
 
         return dict(name=self.spec['name'], status=self.status, feeds=self.spec['feeds'],
+                    backend=self.spec['backend'], model=self.spec['model'], delegated=self.delegated,
+                    last_stop=self.last_stop,
                     received_ms_ago=age(self.received), output_ms_ago=age(self.published))
 
-    def stop(self, error=''):
+    def stop(self, error='', *, reason='Stopped by user'):
+        if self.active or error:
+            self.last_stop = dict(reason=error or reason, time=int(time.time()))
+        self.delegated = False
         self.approved_ns = None
         self.pending = self.pending_final = False
         self.probing = self.probed = False
@@ -106,8 +113,9 @@ class Worker:
             process.kill()
             process.deleteLater()
 
-    def start(self):
+    def start(self, *, delegated=False):
         self.stop()
+        self.delegated = delegated
         self.approved_ns = time.monotonic_ns()
         self.next_request = 0
 
@@ -255,6 +263,33 @@ class WorkspaceAgents:
         self.bridge = bridge
         self.items = {}
         self.system = SystemFeed(self)
+        self.delegation = None
+
+    def delegate(self, backends, feeds):
+        """Native decision, valid for this workspace session only."""
+        b = self.bridge
+        if (not b.workspace or b.profile is not ToolProfile.DESKTOP or b.stopped or b.permissions.paused
+                or b.cancelled.is_set() or self.delegation is not None):
+            raise ValueError('Worker delegation unavailable')
+        if not backends or not set(backends) <= set(BACKENDS) or not set(feeds) <= set(FEEDS):
+            raise ValueError('Select at least one backend and only supported feeds')
+        self.delegation = dict(backends=sorted(backends), feeds=sorted(feeds))
+
+    def revoke_delegation(self):
+        self.delegation = None
+        for worker in self.items.values():
+            if worker.delegated:
+                self.stop(worker, reason='Delegation revoked')
+
+    def require_delegation(self, spec=None):
+        grant = self.delegation
+        if not grant:
+            raise PermissionError('Enable delegation in Workspaces → Workers')
+        if spec is not None:
+            if 'capture' in spec:
+                raise PermissionError('Worker capture requires individual native review')
+            if spec['backend'] not in grant['backends'] or not set(spec['feeds']).issubset(grant['feeds']):
+                raise PermissionError('Backend or feeds outside worker delegation')
 
     def subscribed(self, source):
         return any(w.active and source in w.spec['feeds'] for w in self.items.values())
@@ -287,12 +322,16 @@ class WorkspaceAgents:
             return dict(name=worker.spec['name'], status=worker.status, approval='Workspaces → Workers')
         return dict(feeds=self.feeds(), workers=[w.health() for w in self.items.values()])
 
-    def start(self, worker):
+    def start(self, worker, *, delegated=False):
         b = self.bridge
         if (b.stopped or b.permissions.paused or b.cancelled.is_set() or not b.workspace
                 or b.profile is not ToolProfile.DESKTOP or self.items.get(worker.spec['name']) is not worker):
             raise ValueError('Worker unavailable; check the current workspace, Stop and permissions')
-        self.stop(worker)
+        if delegated:
+            self.require_delegation(worker.spec)
+            if worker.active:
+                return
+        self.stop(worker, reason='Restarted')
         desktop = b.controller.desktop
         try:
             if scope := worker.spec.get('capture'):
@@ -307,14 +346,16 @@ class WorkspaceAgents:
         except Exception:
             b.permissions.invalidate(worker.owner)
             raise
-        worker.start()
+        worker.start(delegated=delegated)
         for source in worker.spec['feeds']:
             voice = desktop.voice if source == 'mic' else self.system.voice
             if voice is not None:
                 voice.join_worker(worker.approved_ns)
 
-    def stop(self, worker):
-        worker.stop()
+    def stop(self, worker, *, reason='Stopped by user'):
+        if self.items.get(worker.spec['name']) is not worker:
+            raise ValueError('Worker no longer belongs to this workspace')
+        worker.stop(reason=reason)
         self.bridge.permissions.invalidate(worker.owner)
         if self.system.voice and not self.subscribed('system'):
             self.system.stop()
@@ -367,12 +408,13 @@ class WorkspaceAgents:
             elif worker.window is not None:
                 worker.window.hide()
 
-    def suspend(self):
+    def suspend(self, reason='Stop all tools'):
         self.system.stop()
         for worker in list(self.items.values()):
-            self.stop(worker)
+            self.stop(worker, reason=reason)
 
     def reset(self, records=()):
+        self.delegation = None
         self.system.stop()
         for worker in list(self.items.values()):
             self.remove(worker)
