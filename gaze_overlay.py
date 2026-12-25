@@ -1971,17 +1971,13 @@ class OverlayApplication:
     def switch_workspace(self, name, *, new_brief=None):
         if getattr(self, 'capturing_clean', False):
             raise RuntimeError('Screen capture in progress. Try switching again in a moment.')
-        if new_brief is not None:
-            self.workspaces.save(name, new_brief, blank=True)
-        workspace, staged = self.workspaces.stage(name)
         bridge = self.control_bridge
         try:
-            bridge.activate_workspace(workspace, staged)
+            self.tasks = self.workspaces.activate(name, new_brief=new_brief)
         except Exception:
-            staged.close()
-            self.conversation_window.set_agent_enabled(not bridge.stopped)
+            if bridge.stopped:
+                self.conversation_window.set_agent_enabled(False)
             raise
-        self.tasks = staged
         self.clear_overlays()
         self.clear_overlays(temporary=True)
         self.overlay.clear_flash()
@@ -1989,7 +1985,7 @@ class OverlayApplication:
         self.set_microphone_muted(True)
         self.clear_pending_input()
         self.conversation_metadata_state.clear()
-        self.conversation_window.reset_workspace(name, staged, not bridge.stopped)
+        self.conversation_window.reset_workspace(name, self.tasks, not bridge.stopped)
 
     def set_gaze_active(self, enabled):
         if not enabled:

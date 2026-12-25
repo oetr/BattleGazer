@@ -119,9 +119,23 @@ class WorkspaceTests(unittest.TestCase):
         old = self.desktop.tasks
         with self.assertRaisesRegex(RuntimeError, 'release'):
             self.desktop.switch_workspace('Blank')
+        with self.assertRaisesRegex(RuntimeError, 'release'):
+            self.desktop.switch_workspace('Practice', new_brief='Make a timer')
         self.assertIs(self.bridge.tasks, old)
         self.assertIsNone(self.bridge.workspace)
         self.assertTrue(self.bridge.stopped)
+        self.assertEqual(self.store.names(), ['Blank'])
+        self.desktop.key_hold.stop.return_value = True
+        self.desktop.switch_workspace('Practice', new_brief='Make a timer')
+        self.assertEqual(self.store.current, dict(name='Practice', brief='Make a timer'))
+
+    def test_failed_write_does_not_appear_in_saved_workspaces(self):
+        file = Path(self.path).with_name('not-a-directory')
+        file.touch()
+        store = WorkspaceStore(QSettings(str(file / 'settings.ini'), QSettings.Format.IniFormat), self.desktop)
+        with self.assertRaises(OSError):
+            store.save('Practice', '', blank=True)
+        self.assertEqual(store.names(), [])
 
     def window(self):
         self.prepare_session()

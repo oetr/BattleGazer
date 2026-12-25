@@ -43,6 +43,13 @@ class WorkspaceStore:
     def current(self):
         return self.desktop.control_bridge.workspace
 
+    def _write(self, key, value):
+        if value is None:
+            self.settings.remove(key)
+        else:
+            self.settings.setValue(key, value)
+        self.settings.sync()
+
     def save(self, name, brief, *, blank=False):
         key = self.key(name)
         replace = not blank and self.current and self.current['name'] == name
@@ -51,9 +58,11 @@ class WorkspaceStore:
         records = [] if blank else definitions(self.desktop.tasks.tasks)
         data = dict(brief=brief, tasks=records, layout=self.layout() if records else [])
         self.validate(data)
-        self.settings.setValue(key, json.dumps(data, allow_nan=False))
-        self.settings.sync()
+        previous = self.settings.value(key)
+        self._write(key, json.dumps(data, allow_nan=False))
         if self.settings.status() != QSettings.Status.NoError:
+            # QSettings retains the new value in memory even when sync fails.
+            self._write(key, previous)
             raise OSError('Could not write workspace settings')
         if replace:
             self.desktop.control_bridge.workspace = dict(name=name, brief=brief)
@@ -87,3 +96,18 @@ class WorkspaceStore:
         if data['tasks'] and data['layout'] != self.layout():
             raise ValueError('This workspace needs its original monitor layout')
         return dict(name=name, brief=data['brief']), self.desktop.tasks.stage_workspace(data['tasks'])
+
+    def activate(self, name, *, new_brief=None):
+        if new_brief is not None:
+            self.save(name, new_brief, blank=True)
+        staged = None
+        try:
+            workspace, staged = self.stage(name)
+            self.desktop.control_bridge.activate_workspace(workspace, staged)
+            return staged
+        except Exception:
+            if new_brief is not None:
+                self._write(self.key(name), None)
+            if staged is not None:
+                staged.close()
+            raise
