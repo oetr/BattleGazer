@@ -820,19 +820,18 @@ def codex_auth(auth_path: str | Path | None = None) -> dict[str, object]:
     return entry
 
 
-def chat(messages: list[dict[str, object]], tools: list[dict[str, object]],
+def chat(messages: list[dict[str, object]], tools: list[dict[str, object]] | None,
          server_url: str = SERVER_URL, api_key: str | None = None,
          model: str | None = None,
          extra_fields: dict[str, object] | None = None,
          on_usage: Callable[[dict[str, object]], None] | None = None) -> dict[str, object]:
     request_body: dict[str, object] = {
         "messages": messages,
-        "tools": tools,
-        "tool_choice": "auto",
-        "parallel_tool_calls": True,
         "stream": False,
         "temperature": 0.2,
     }
+    if tools is not None:
+        request_body.update(tools=tools, tool_choice='auto', parallel_tool_calls=True)
     if model is not None:
         request_body["model"] = model
     if extra_fields:
