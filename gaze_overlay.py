@@ -2227,7 +2227,7 @@ class OverlayApplication:
                 workers.resume_mic |= not self.microphone_requested_muted
                 workers.system.set_muted(True)
             elif workers.audio_paused:
-                if bridge.stopped or bridge.cancelled.is_set() and not bridge.permissions.paused:
+                if not workers.can_resume_audio:
                     return self.current_microphone_state()
                 mic, workers.resume_mic = workers.resume_mic, False
                 if not bridge.permissions.paused:

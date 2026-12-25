@@ -306,11 +306,12 @@ class WorkspacePanel(ConversationPanel):
                 data = feeds[source]
                 field.setText(f"{data['status']} · audio: {ago(data.get('audio_ms_ago'))} · "
                               f"transcript: {ago(data.get('transcript_ms_ago'))}")
-            ready = not (self.bridge.stopped or self.bridge.cancelled.is_set() or self.bridge.permissions.paused)
+            ready = self.workers.authority.enabled
+            mic_ready = self.workers.can_resume_audio
             paused = self.workers.audio_paused
             toggle.setText('Resume audio' if paused else 'Mute all audio')
-            toggle.setEnabled(ready if paused else not desktop.microphone_requested_muted or system.voice is not None)
-            enable_mic.setEnabled(ready and not paused and desktop.voice is not None and desktop.microphone_requested_muted)
+            toggle.setEnabled(mic_ready if paused else not desktop.microphone_requested_muted or system.voice is not None)
+            enable_mic.setEnabled(mic_ready and not paused and desktop.voice is not None and desktop.microphone_requested_muted)
             disable_mic.setEnabled(not desktop.microphone_requested_muted)
             enable_system.setEnabled(ready and not paused and self.workers.subscribed('system') and system.voice is None)
             disable_system.setEnabled(system.voice is not None)

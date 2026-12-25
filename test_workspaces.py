@@ -785,16 +785,19 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual([m['content'] for m in worker.messages()[3:]], ['mic: Live mic', 'system: Live system'])
 
     def test_conversation_only_resume_keeps_workers_and_playback_stopped(self):
-        self.prepare_session()
+        panel = self.window().workspace_panel
         d, b = self.desktop, self.bridge
         d.switch_workspace('Live', new_brief='')
         worker = b.workers.configure(dict(name='Notes', prompt='Summarize', feeds=['system']))
         b.workers.start(worker)
         feed = self.start_audio()
         b.pause_permissions(True)
-        d.mute_microphone()
+        panel.toggle.click()
+        self.click('Workers')
+        self.click('Audio and preflight')
+        self.click('Mute all audio')
         self.assertTrue(d.voice.muted)
-        d.set_audio_muted(False, d.microphone_request_generation + 1)
+        self.click('Resume audio')
         self.assertFalse(d.voice.muted)
         self.assertTrue(b.permissions.paused and b.cancelled.is_set())
         self.assertFalse(worker.active or feed.voice or feed.process)

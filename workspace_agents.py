@@ -421,6 +421,12 @@ class WorkspaceAgents:
     def audio_paused(self):
         return self.resume_mic or self.system.muted
 
+    @property
+    def can_resume_audio(self):
+        b = self.bridge
+        return self.authority.enabled or (b.permissions.paused and not b.stopped
+                                          and b.permissions.get(AGENT, 'microphone') is not None)
+
     def subscribed(self, source):
         return any(w.active and source in w.spec['feeds'] for w in self.items.values())
 
