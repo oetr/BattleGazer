@@ -17,7 +17,7 @@ from PySide6.QtCore import QPoint, QRect, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QImage, QImageReader, QPainter, QRegion
 
 from desktop_control import CANVAS_Z, DRAWINGS, MESSAGE_TOOLS, checked_screens
-from local_tasks import LIST_SECTIONS, TaskManager, VISUAL, validate_command
+from local_tasks import LIST_SECTIONS, Task, TaskManager, VISUAL, validate_command
 from permissions import AGENT
 from live_capture import list_windows
 from live_tasks import LiveEngine, validate_geometry
@@ -97,11 +97,11 @@ def time_text(task, now, wall):
     return f"{hours:02}:{minutes:02}:{seconds:02}"
 
 
-from task_access import TaskAccess
+from task_access import TaskAccess, contracts
 
 
 class LayerTasks(TaskAccess, TaskManager):
-    def __init__(self, desktop, paint, **options):
+    def __init__(self, desktop, paint, *, detached=False, **options):
         enabled = getattr(desktop.control_bridge, "python_mode", None) in ("observe", "control")
         super().__init__(desktop.control_bridge.profile, python_enabled=enabled, **options)
         self.desktop = desktop
@@ -119,7 +119,29 @@ class LayerTasks(TaskAccess, TaskManager):
         self.inflight = {}
         self.native_ready = set()
         self.live = None
-        self.bind_permissions()
+        self.init_messaging()
+        if detached:
+            self.permissions = desktop.control_bridge.permissions
+        else:
+            self.bind_permissions()
+
+    def stage_workspace(self, definitions):
+        """Prepare every asset and contract without publishing layers or requesting access."""
+        staged = LayerTasks(self.desktop, self.paint, detached=True, clock=self.clock, wall=self.wall)
+        try:
+            for record in sorted(definitions, key=lambda r: 'source_id' in r['spec']):
+                task = Task(record['id'], record['spec'], None, self.clock(), self.wall(),
+                            visible=record['visible'], status='suspended', waiting=True)
+                staged.prepare(task)
+                task.requirements = tuple(contracts(task))
+                staged.tasks[task.id] = task
+            _restore_order(staged.tasks, (r['id'] for r in definitions))
+            if any(t.kind == 'live' for t in staged.tasks.values()):
+                staged.live = LiveEngine(staged)
+            return staged
+        except Exception:
+            staged.close()
+            raise
 
     def open_store(self, settings, layout):
         self.layout = layout

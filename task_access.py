@@ -58,14 +58,16 @@ def contracts(task):
 
 
 class TaskAccess:
-    def bind_permissions(self):
-        bridge = self.desktop.control_bridge
+    def init_messaging(self):
         self.bus = MessageBus(self.clock, self.mail_ready)
         self.links = {}
         self.routes = {}
         self.deferred = []
         self.automatic_links = set()
         self.excluded_pairs = set()
+
+    def bind_permissions(self):
+        bridge = self.desktop.control_bridge
         self.permissions = bridge.permissions
         self.permissions.refresh_links = self.refresh_links
         self.permissions.current = self.current_request
