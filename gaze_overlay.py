@@ -2021,6 +2021,9 @@ class OverlayApplication:
     def permissions_changed(self, owner, kind, event):
         if owner != AGENT:
             return
+        if event in ('Permissions paused', 'Permissions resumed'):
+            # Both transitions invalidate the old turn before it can report Ready.
+            self.conversation_window.reset_agent_activity()
         p = self.control_bridge.permissions
         for device in ('microphone', 'gaze'):
             grant = p.get(AGENT, device)

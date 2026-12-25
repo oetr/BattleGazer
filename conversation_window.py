@@ -667,8 +667,11 @@ def create_conversation_window(history: ConversationHistory, settings: object,
             self.message_input.setEnabled(enabled)
             self.send_button.setEnabled(enabled)
             self.microphone_button.setEnabled(enabled)
+            self.reset_agent_activity()
+
+        def reset_agent_activity(self) -> None:
             self._python_activity = None
-            self._status_label = "● Ready" if enabled else "■ Stopped"
+            self._status_label = "● Ready" if self.agent_toggle_button.isChecked() else "■ Stopped"
             self._render_agent_status()
 
         def _submit_message(self) -> None:

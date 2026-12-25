@@ -124,18 +124,24 @@ class WorkspaceTests(unittest.TestCase):
             turn = dict(generation=self.bridge.generation, session=self.bridge.session)
             tool = dict(type='tool', id=action, name='run_python', description='Drawing')
             self.assertTrue(self.send('conversation_event', **turn, event=dict(tool, status='running'))['ok'])
+            self.assertTrue(self.send('status', **turn, agent='working')['ok'])
             self.assertIn('Drawing', window.agent_status.accessibleName())
             if action == 'pause':
                 self.bridge.pause_permissions(True)
+                self.assertEqual(window.agent_status.accessibleName(), '● Ready')
+                self.assertTrue(self.send('status', generation=self.bridge.generation, agent='thinking')['ok'])
             else:
                 d.set_agent_enabled(False)
             self.assertTrue(self.send('conversation_event', **turn, event=dict(tool, status='running'))['cancelled'])
             end = dict(tool, status='cancelled')
             self.assertTrue(self.send('conversation_event', **turn, event=end)['ok'])
             self.assertEqual(d.conversation_history.latest()[0][-1]['status'], 'cancelled')
-            self.assertNotIn('Drawing', window.agent_status.accessibleName())
             if action == 'pause':
+                self.assertEqual(window.agent_status.accessibleName(), '● Thinking…')
                 self.bridge.pause_permissions(False)
+                self.assertEqual(window.agent_status.accessibleName(), '● Ready')
+            else:
+                self.assertEqual(window.agent_status.accessibleName(), '■ Stopped')
         d.switch_workspace('Practice')
         self.assertTrue(self.send('conversation_event', **turn, event=end)['cancelled'])
         self.assertFalse(d.conversation_history)
