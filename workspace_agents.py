@@ -190,7 +190,8 @@ class Worker:
                 messages.append(dict(role='user', content=[dict(type='image_url', image_url=dict(url=image))]))
             self.send(dict(backend=self.spec['backend'], model=self.spec['model'], messages=messages))
         except Exception as exc:
-            self.stop(f'Request failed: {type(exc).__name__}')
+            if self.started == now:
+                self.stop(f'Request failed: {type(exc).__name__}')
 
     def send(self, packet):
         if self.process is None:
@@ -390,7 +391,7 @@ class WorkspaceAgents:
             x, y, width, height = scope['region']
             request = dict(command='screenshot_monitor', monitor=scope['monitor'], x=x, y=y,
                            width=width, height=height, mode='desktop', color_mode='original')
-        env = dict(owner=worker.owner, request=request, generation=b.generation, expired=Event(), cancelled=b.cancelled)
+        env = dict(owner=worker.owner, request=request, session=b.session, expired=Event(), cancelled=b.cancelled)
         b.access.before(env)
         response = dict(ok=False)
         try:

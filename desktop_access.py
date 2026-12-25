@@ -433,9 +433,12 @@ class DesktopAccess:
 
     def after(self, env, response):
         g = env.get('grant')
-        if g and g.terms.kind == 'capture' and (env['cancelled'].is_set() or env['expired'].is_set()
-                                                or self.bridge.generation != env['generation']):
-            response = dict(ok=False, cancelled=True)
+        if g and g.terms.kind == 'capture':
+            # Clean capture pumps Qt. Focus invalidates the main turn, not the workspace.
+            stale = (self.bridge.session != env['session'] if g.request.owner.startswith('worker:')
+                     else self.bridge.generation != env['generation'])
+            if stale or env['cancelled'].is_set() or env['expired'].is_set():
+                response = dict(ok=False, cancelled=True)
         try:
             if response.get('ok'):
                 self._delivered(env, g)

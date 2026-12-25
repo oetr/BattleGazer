@@ -211,6 +211,36 @@ class WorkspaceTests(unittest.TestCase):
         self.assertFalse(w.active)
         self.assertTrue(w.error)
 
+    def test_worker_capture_survives_focus_transition_but_not_revocation(self):
+        self.prepare_session()
+        self.desktop.switch_workspace('Live', new_brief='')
+        b = self.bridge
+        scope = dict(monitor=0, region=[2, 4, 20, 10])
+        worker = b.workers.configure(dict(name='Reader', prompt='Observe', capture=scope))
+        worker.send = Mock()
+        b.workers.start(worker)
+
+        def capture(monitor, request, *, raw=False):
+            if not b.focus:
+                b.set_focus(True)
+            else:
+                b.permissions.revoke(worker.owner, 'capture')
+            return dict(image='sample')
+
+        self.desktop.capture_monitor = capture
+        worker.receive('mic', dict(id='one', status='final', text='First'))
+        b.workers.tick()
+        worker.send.assert_called_once()
+        image = worker.send.call_args.args[0]['messages'][-1]['content'][0]
+        self.assertEqual(image['image_url']['url'], 'data:image/png;base64,sample')
+        worker.complete('Reply')
+        worker.next_request = 0
+        worker.receive('mic', dict(id='two', status='final', text='Second'))
+        b.workers.tick()
+        worker.send.assert_called_once()
+        self.assertFalse(worker.active)
+        self.assertIn('revoked', worker.status)
+
     def test_failed_worker_start_withdraws_its_capture_request(self):
         self.prepare_session()
         self.desktop.switch_workspace('Live', new_brief='')
