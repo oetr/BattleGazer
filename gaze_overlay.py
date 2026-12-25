@@ -578,7 +578,7 @@ class DesktopControlBridge(QObject):
                 self.access.release(device)
         from local_tasks import EventQueue
         self.tasks.events = EventQueue()
-        self.tasks.read_mail(AGENT)
+        self.tasks.bus.discard_pending(AGENT)
         desktop.conversation_window.set_focus_mode(enabled)
         # Drop the main agent's input queues, not the live layouts' subscriptions.
         self.access.refresh_inputs()

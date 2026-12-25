@@ -315,6 +315,12 @@ class MessageBus:
         self.boxes.pop(owner, None)
         self.rates.pop(owner, None)
 
+    def discard_pending(self, recipient):
+        # A privacy boundary cancels the entire queue without issuing delivery receipts.
+        if box := self.boxes.get(recipient):
+            for slot in list(box.pending):
+                box.remove(slot, 'cancelled')
+
     def read(self, recipient, *, on_delivery=None, waking=False):
         box = self.boxes.get(recipient)
         if not box or not box.pending:

@@ -152,6 +152,27 @@ class WorkspaceTests(unittest.TestCase):
         b.pause_permissions(True)
         self.assertFalse(worker.active)
 
+    def test_focus_discards_all_main_mail_without_dropping_task_mail_or_routes(self):
+        from task_messages import MAX_PENDING, Route
+        self.prepare_session()
+        self.desktop.switch_workspace('Live', new_brief='')
+        b = self.bridge
+        bus = b.tasks.bus
+        bus.connect(Route('timer', AGENT, delivery='immediate'))
+        bus.connect(Route('notes', AGENT, delivery='inbox'))
+        bus.connect(Route('timer', 'layout'))
+        b.set_focus(True)
+        for i in range(MAX_PENDING):
+            bus.send('timer' if i % 2 else 'notes', dict(id=AGENT, message=dict(private=i)))
+        bus.send('timer', dict(id='layout', message=dict(text='Keep')))
+        b.set_focus(False)
+
+        bus.send('timer', dict(id=AGENT, message=dict(text='New')))
+        events = self.send('take_task_events', generation=b.generation)
+        self.assertEqual([m['data'] for m in events['messages']], [dict(text='New')])
+        self.assertEqual(self.send('task_receive', generation=b.generation, arguments={})['messages'], [])
+        self.assertEqual([m['data'] for m in b.tasks.read_mail('layout')], [dict(text='Keep')])
+
     def test_focus_does_not_replay_keyboard_or_mouse_events_to_main(self):
         self.prepare_session()
         self.desktop.switch_workspace('Live', new_brief='')
