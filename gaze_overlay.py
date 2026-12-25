@@ -41,7 +41,7 @@ from keyboard_target import KeyboardTarget
 from python_sandbox import DEFAULT_SECONDS, MAX_PYTHON_KEYS, SandboxJob
 from screen_tools import ScreenJob
 from desktop_access import DesktopAccess
-from permissions import AGENT
+from permissions import AGENT, StaleGrantError
 from task_layers import LayerTasks, load_picture, paint_layers
 from workspaces import WorkspaceStore
 from smooth_scroll import MouseOutput
@@ -2183,9 +2183,14 @@ class OverlayApplication:
     def _sync_agent_state(self) -> None:
         enabled = not self.control_bridge.stopped
         if not enabled:
-            for g in list(self.control_bridge.permissions.grants.values()):
+            permissions = self.control_bridge.permissions
+            for g in list(permissions.grants.values()):
                 if g.enabled and (g.terms.continuous or g.terms.kind in ('microphone', 'gaze')):
-                    self.control_bridge.permissions.manage(g, enabled=False)
+                    try:
+                        permissions.manage(g, enabled=False)
+                    except StaleGrantError:
+                        # manage() can expire this grant while Stop is walking the snapshot.
+                        continue
             self.set_microphone_muted(True)
         self.clear_pending_input()
         self.conversation_window.set_agent_enabled(enabled)

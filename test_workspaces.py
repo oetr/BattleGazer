@@ -155,16 +155,28 @@ class WorkspaceTests(unittest.TestCase):
         self.store.save('Blank', '', blank=True)
         self.desktop.microphone = Mock(audio_source=None)
         self.desktop.filtered_point = None
-        self.bridge.permissions.enable_microphone()
+        self.desktop.gaze_enabled = True
+        self.desktop.set_gaze_active = Mock()
+        p = self.bridge.permissions
+        p.clock = lambda: 0
+        gaze = Terms('gaze', seconds=1)
+        p.decide(p.propose([gaze]), [gaze])
+        p.enable_microphone()
         self.desktop.microphone.start.assert_called_once()
         self.desktop.submit_typed_message('pending')
-        self.desktop.key_hold.stop.return_value = False
+
+        def fail_release():
+            p.clock = lambda: 1  # Gaze expires during the failed switch, before microphone cleanup.
+            return False
+
+        self.desktop.key_hold.stop.side_effect = fail_release
         old = self.desktop.tasks
         with self.assertRaisesRegex(RuntimeError, 'release'):
             self.desktop.switch_workspace('Blank')
+        self.assertNotIn((AGENT, 'gaze'), p.grants)
         self.desktop.microphone.stop.assert_called()
         self.assertTrue(self.desktop.microphone_requested_muted)
-        self.assertIsNone(self.bridge.permissions.get(AGENT, 'microphone'))
+        self.assertIsNone(p.get(AGENT, 'microphone'))
         self.assertFalse(self.desktop.take_typed_messages())
         self.desktop.conversation_window.set_agent_enabled.assert_called_with(False)
         with self.assertRaisesRegex(RuntimeError, 'release'):
@@ -173,6 +185,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIsNone(self.bridge.workspace)
         self.assertTrue(self.bridge.stopped)
         self.assertEqual(self.store.names(), ['Blank'])
+        self.desktop.key_hold.stop.side_effect = None
         self.desktop.key_hold.stop.return_value = True
         self.desktop.switch_workspace('Practice', new_brief='Make a timer')
         self.assertEqual(self.store.current, dict(name='Practice', brief='Make a timer'))

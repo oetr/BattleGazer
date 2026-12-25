@@ -266,6 +266,10 @@ class Grant(Usage):
         raise PermissionError(reason)
 
 
+class StaleGrantError(ValueError):
+    """The selected grant has expired, been revoked or been replaced."""
+
+
 class Permissions:
     def __init__(self, profile, python_mode=None, clock=time.monotonic):
         self.profile, self.python_mode, self.clock = profile, python_mode, clock
@@ -768,7 +772,7 @@ class Permissions:
         if self.paused and enabled and t.kind != 'microphone':
             raise PermissionError('Permissions paused')
         if self.grants.get((owner, t.kind)) is not grant:
-            raise ValueError('Stale grant')
+            raise StaleGrantError('Stale grant')
         if enabled and self.consumed(grant):
             raise PermissionError('Permission exhausted; request new access')
         if terms is not None:
@@ -788,7 +792,7 @@ class Permissions:
                 if valid is not None and not valid():
                     raise PermissionError('Device became unavailable during Start')
                 if self.grants.get((owner, t.kind)) is not grant or not self.current(grant.request):
-                    raise ValueError('Stale grant')
+                    raise StaleGrantError('Stale grant')
             except Exception:
                 self.discard_preparation()
                 raise
