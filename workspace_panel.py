@@ -3,28 +3,41 @@
 import os
 from urllib.parse import urlsplit
 
+from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QLineEdit, QListWidget, QPlainTextEdit, QPushButton, QVBoxLayout, QWidget
 
 from conversation_panel import ConversationPanel, card, label, line
 from desktop_control import ToolProfile
 from permissions import Terms
+from voice_input import DEFAULT_ASR_URL
 
 
 SWITCH_NOTICE = ('Switching stops work, clears chat, worker histories and drafts, and resets access. '
                  'Unsaved changes will be lost. Loaded tasks and workers stay stopped.')
 
 
+def endpoint_host(url):
+    try:
+        return urlsplit(url).hostname or 'unknown host'
+    except ValueError:
+        return 'invalid address'
+
+
 def model_label(spec):
     backend = spec['backend']
     if backend == 'local':
-        host = urlsplit(os.environ.get('LLAMA_SERVER_URL', 'http://127.0.0.1')).hostname
-        backend = f'Configured server · {host or "unknown host"}'
+        host = endpoint_host(os.environ.get('LLAMA_SERVER_URL', 'http://127.0.0.1'))
+        backend = f'Configured server · {host}'
     return f"{backend} · {spec['model'] or 'default model'}"
 
 
 def feed_label(spec):
     sources = ' + '.join('microphone' if feed == 'mic' else 'system audio' for feed in spec['feeds'])
     return sources + (' · drafts and finals' if spec['drafts'] else ' · finals only')
+
+
+def ago(ms):
+    return 'none' if ms is None else f'{ms / 1000:.0f}s ago'
 
 
 class WorkspacePanel(ConversationPanel):
@@ -79,6 +92,13 @@ class WorkspacePanel(ConversationPanel):
             self.overview()
         self.overlay.present(self)
 
+    def watch(self, refresh):
+        body = self.scroll.widget()
+        timer = QTimer(body)
+        timer.timeout.connect(lambda: refresh() if self.overlay.active is self and self.scroll.widget() is body else None)
+        timer.start(1000)
+        refresh()
+
     def overview(self, notice=''):
         layout = self.page('Workspaces')
         current = self.store.current
@@ -122,18 +142,126 @@ class WorkspacePanel(ConversationPanel):
         self.button(row, 'Shared briefing…', self.briefing).setEnabled(any(w.active for w in self.workers.items.values()))
         if notice:
             label(layout, notice, 'active')
+        box = card(layout)
+        focus = self.bridge.focus
+        label(box, 'Focus · main agent off' if focus else 'Main agent · Focus off', 'heading')
+        label(box, 'Focus cancels the main turn and blocks chat and tools. Approved workers and layout scripts continue. '
+              'Leaving Focus lets the main agent hear the microphone again.', 'muted')
+        row = line(box)
+        self.button(row, 'Leave Focus' if focus else 'Enter Focus', lambda: self.focus(not focus), 'approve')
+        self.button(row, 'Audio and preflight', self.preflight)
+        row.addStretch()
+        if self.layout_tasks():
+            self.button(box, 'Suspend layouts for manual control', self.suspend_layouts, 'pause')
         if not self.workers.items:
             label(layout, 'Ask the main agent to propose workers with individual roles, models and audio sources. '
                   'Review each proposal here before it receives anything.', 'muted')
-        for worker in self.workers.items.values():
-            self.worker_card(layout, worker)
+        rows = {worker: (worker.active, self.worker_card(layout, worker)) for worker in self.workers.items.values()}
         layout.addStretch()
+
+        def refresh():
+            if len(rows) != len(self.workers.items) or any(w.active != active for w, (active, _) in rows.items()):
+                self.roster()
+                return
+            for worker, (_, status) in rows.items():
+                info = worker.health()
+                text = info['status']
+                if worker.active:
+                    text += f" · last input: {ago(info['received_ms_ago'])} · reply: {ago(info['output_ms_ago'])}"
+                status.setText(text)
+
+        self.watch(refresh)
+
+    def focus(self, enabled):
+        self.bridge.set_focus(enabled)
+        self.roster()
+
+    def layout_tasks(self):
+        return [t for t in self.bridge.tasks.tasks.values() if t.spec.get('worker_windows')]
+
+    def suspend_layouts(self):
+        for task in self.layout_tasks():
+            if task.status == 'running':
+                self.bridge.tasks.update(task.id, task.revision, dict(action='suspend'))
+        self.roster('Layouts suspended. Use Show window to recenter an output, or resume a layout in Tasks.')
+
+    def preflight(self):
+        layout = self.page('Audio and preflight')
+        self.button(line(layout), '‹ Workers', self.roster)
+        desktop = self.store.desktop
+        host = endpoint_host(os.environ.get('BATTLEGAZER_NEMOTRON_URL', DEFAULT_ASR_URL))
+        label(layout, f'Transcription server · {host}. Enable only sources you have permission to share.', 'muted')
+        mic = card(layout)
+        label(mic, 'Microphone', 'heading')
+        label(mic, 'Shared with subscribed workers and, outside Focus, the main agent.', 'muted')
+        mic_state = label(mic, '', 'accent')
+        row = line(mic)
+
+        def mute(muted):
+            desktop.set_microphone_muted(muted, desktop.microphone_request_generation + 1)
+            refresh()
+
+        enable_mic = self.button(row, 'Enable microphone', lambda: mute(False))
+        disable_mic = self.button(row, 'Mute', lambda: mute(True))
+        row.addStretch()
+        playback = card(layout)
+        label(playback, 'System audio', 'heading')
+        label(playback, 'Captures all sound on the default playback device for subscribed workers only.', 'muted')
+        system_state = label(playback, '', 'accent')
+        row = line(playback)
+        system = self.workers.system
+        enable_system = self.button(row, 'Start system audio', lambda: self.playback(True))
+        disable_system = self.button(row, 'Stop system audio', lambda: self.playback(False))
+        row.addStretch()
+        checks = card(layout)
+        label(checks, 'Session checks', 'heading')
+        diagnostics = label(checks, '')
+        label(checks, 'Speak or play a short sample. Check that the transcript age resets and a worker replies. '
+              'If a source stalls, stop it and start it again.', 'muted')
+        layout.addStretch()
+
+        def refresh():
+            feeds = self.workers.feeds()
+            for source, field in (('mic', mic_state), ('system', system_state)):
+                data = feeds[source]
+                field.setText(f"{data['status']} · audio: {ago(data.get('audio_ms_ago'))} · "
+                              f"transcript: {ago(data.get('transcript_ms_ago'))}")
+            ready = not (self.bridge.stopped or self.bridge.cancelled.is_set() or self.bridge.permissions.paused)
+            enable_mic.setEnabled(ready and desktop.voice is not None and desktop.microphone_requested_muted)
+            disable_mic.setEnabled(not desktop.microphone_requested_muted)
+            enable_system.setEnabled(ready and self.workers.subscribed('system') and system.voice is None)
+            disable_system.setEnabled(system.voice is not None)
+            lines = []
+            if not ready:
+                lines.append('Check Stop and paused permissions.')
+            if not self.workers.items:
+                lines.append('No workers configured.')
+            for worker in self.workers.items.values():
+                info = worker.health()
+                lines.append(f"{info['name']} · {info['status']} · reply: {ago(info['output_ms_ago'])}")
+                for source in info['feeds']:
+                    if worker.active and feeds[source]['status'] != 'Listening':
+                        lines.append(f"  {source}: {feeds[source]['status']}")
+            for task in self.layout_tasks():
+                info = task.error or task.display_status
+                lines.append(f"Layout · {task.spec.get('name', task.id[:8])}: {info}")
+            diagnostics.setText('\n'.join(lines))
+
+        self.watch(refresh)
+
+    def playback(self, enabled):
+        system = self.workers.system
+        if enabled:
+            system.start()
+        else:
+            system.stop()
+        self.preflight()
 
     def worker_card(self, layout, worker):
         spec = worker.spec
         box = card(layout)
         label(box, spec['name'], 'heading')
-        label(box, worker.status, 'warning' if worker.error else 'accent')
+        status = label(box, worker.status, 'warning' if worker.error else 'accent')
         label(box, model_label(spec))
         label(box, feed_label(spec) + (' · screen capture' if 'capture' in spec else ''), 'muted')
         row = line(box)
@@ -144,6 +272,7 @@ class WorkspacePanel(ConversationPanel):
         self.button(row, 'Show window', lambda: self.workers.show(worker))
         self.button(row, 'Hide', lambda: worker.window and worker.window.hide())
         row.addStretch()
+        return status
 
     def stop_worker(self, worker):
         self.workers.stop(worker)

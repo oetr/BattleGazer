@@ -77,6 +77,15 @@ class Worker:
             return 'Generating'
         return 'Queued' if self.pending else 'Listening'
 
+    def health(self):
+        now = self.clock()
+
+        def age(t):
+            return None if t is None else round((now - t) * 1000)
+
+        return dict(name=self.spec['name'], status=self.status, feeds=self.spec['feeds'],
+                    received_ms_ago=age(self.received), output_ms_ago=age(self.published))
+
     def stop(self, error=''):
         self.active = self.pending = self.pending_final = False
         self.started = None
@@ -248,12 +257,7 @@ class WorkspaceAgents:
         if command == 'worker_propose':
             worker = self.configure(args)
             return dict(name=worker.spec['name'], status=worker.status, approval='Workspaces → Workers')
-        now = time.monotonic()
-        def age(t):
-            return None if t is None else round((now - t) * 1000)
-        return dict(feeds=self.feeds(), workers=[dict(name=name, status=w.status, feeds=w.spec['feeds'],
-                                  received_ms_ago=age(w.received), output_ms_ago=age(w.published))
-                             for name, w in self.items.items()])
+        return dict(feeds=self.feeds(), workers=[w.health() for w in self.items.values()])
 
     def start(self, worker):
         b = self.bridge
@@ -271,6 +275,8 @@ class WorkspaceAgents:
     def stop(self, worker):
         worker.stop()
         self.bridge.permissions.invalidate(worker.owner)
+        if self.system.voice and not self.subscribed('system'):
+            self.system.stop()
 
     def remove(self, worker):
         self.stop(worker)

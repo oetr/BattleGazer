@@ -441,6 +441,52 @@ def on_frame(ctx):
         self.assertEqual(list(b.workers.items), ['Other'])
         self.assertFalse(d.protected_windows)
 
+    def test_native_focus_audio_controls_and_manual_layout_recovery(self):
+        from voice_input import VoiceInput
+        window = self.window()
+        window.resize(480, 400)
+        d, b = self.desktop, self.bridge
+        d.switch_workspace('Live', new_brief='')
+        self.addCleanup(b.workers.reset)
+        d._refresh_voice_snapshot = Mock()
+        d.voice = VoiceInput(muted=True, on_transcription=d._apply_voice_update, on_state=d._apply_voice_update)
+        d.microphone = Mock(audio_source=None)
+        worker = b.workers.configure(dict(name='A', prompt='Expand', feeds=['mic', 'system']))
+        b.workers.start(worker)
+        task = d.tasks.start(dict(kind='live', sources=[], monitor=0, worker_windows=['A'], code='def on_frame(ctx): pass'))
+        window.workspace_panel.toggle.click()
+        self.click('Workers')
+        self.click('Enter Focus')
+        window.panels.dismiss()
+        self.assertTrue(b.focus and not window.message_input.isEnabled())
+        window.workspace_panel.toggle.click()
+        self.click('Workers')
+        self.click('Suspend layouts for manual control')
+        self.assertEqual(d.tasks.tasks[task.id].status, 'suspended')
+        self.assertTrue(worker.active)
+        self.click('Audio and preflight')
+        self.assertEqual(window.workspace_panel.scroll.horizontalScrollBar().maximum(), 0)
+        self.click('Enable microphone')
+        d.microphone.start.assert_called_once()
+        self.assertFalse(d.voice.muted)
+        with (unittest.mock.patch('workspace_audio.shutil.which', return_value='parec'),
+              unittest.mock.patch('workspace_audio.QProcess'), unittest.mock.patch('workspace_audio.VoiceInput.start')):
+            self.click('Start system audio')
+            feed = b.workers.system
+            feed.voice._finalize('From the call')
+            d.voice._finalize('From me')
+            d.application.processEvents()
+            self.assertCountEqual([m['content'] for m in worker.messages()[1:]], ['system: From the call', 'mic: From me'])
+            self.assertFalse(d.voice.events_since(0) or d.conversation_history)
+            self.click('Mute')
+            self.assertTrue(d.voice.muted and feed.voice)
+            self.click('Stop system audio')
+            self.assertIsNone(feed.process)
+        self.click('‹ Workers')
+        self.click('Leave Focus')
+        window.panels.dismiss()
+        self.assertTrue(window.message_input.isEnabled() and worker.active)
+
     def test_native_create_save_and_reopen(self):
         window = self.window()
         panel = window.workspace_panel
