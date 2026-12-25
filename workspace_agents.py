@@ -78,20 +78,22 @@ class Worker:
         self.dispatch = None
         self.last_stop = None
         self.error = ''
-        self.privacy = self.request_scope = None
-        self.reset_context(None)
+        self.request_scope = None
+        self.reset_context()
         self.received = self.published = self.started = None
         self.probing = self.probed = False
         self.next_request = 0
         self.obsolete = False
         self.inflight = {}
 
-    def reset_context(self, grant):
+    def reset_context(self, run=None):
         # A linked reply may contain inputs not listed in this worker's own spec.
         # Keep the native scrollback, but never reuse model data across approvals.
-        self.context_grant = grant
+        self.authority = run.root if run else None
+        self.approval = run.delegation if run else None
+        self.privacy = self.authority.store.privacy if self.authority else None
         self._public = self._memory = WorkerMemory(None)
-        self.replies = deque(maxlen=32)
+        self._replies = deque(maxlen=32)
 
     @property
     def memory(self):
@@ -162,13 +164,12 @@ class Worker:
 
     def start(self, run, *, mail=None):
         run.require()
-        if run.owner != self.owner or self.run or (run.delegation is not None) != (mail is not None):
+        if (run.owner != self.owner or self.run or (run.delegation is not None) != (mail is not None)
+                or mail is not None and mail.run is not run):
             raise PermissionError('Invalid worker run')
         self.run = run
-        self.privacy = run.root.store.privacy
-        parent = run.delegation or run.root
-        if self.context_grant is not parent:
-            self.reset_context(parent)
+        if self.authority is not run.root or self.approval is not run.delegation:
+            self.reset_context(run)
         self.mail = mail
         self.next_request = 0
 
@@ -178,16 +179,19 @@ class Worker:
             self.window.publish(event)
 
     def read_reply(self, reply=None, offset=0):
-        if self.privacy is None or self.privacy.private:
+        # Public pages outlive Stop, not the delegation or the definition that produced them.
+        if self.approval is None or self.authority.require_delegation() is not self.approval:
+            raise PermissionError('Read replies only from workers started under this delegation')
+        if self.privacy.private:
             raise PermissionError('Replies unavailable in Focus')
-        if not self.replies and reply is None:
+        if not self._replies and reply is None:
             return dict(status=self.status, reply=None)
-        for i in range(len(self.replies) - 1, -1, -1):
-            identifier, text = self.replies[i]
+        for i in range(len(self._replies) - 1, -1, -1):
+            identifier, text = self._replies[i]
             if reply is None or identifier == reply:
                 page, more = text_page(text, offset)
                 return dict(reply=identifier, text=page, next_offset=more,
-                            previous=self.replies[i - 1][0] if i else None)
+                            previous=self._replies[i - 1][0] if i else None)
         raise ValueError('Unknown or expired worker reply')
 
     def briefing(self, text):
@@ -331,8 +335,8 @@ class Worker:
             memory = self.memory
             if self.request_scope is memory.scope:
                 self.published = self.clock()
-                if not self.privacy.private:
-                    self.replies.append((uuid.uuid4().hex, text))
+                if self.approval is not None and not self.privacy.private:
+                    self._replies.append((uuid.uuid4().hex, text))
                 memory.context.append(dict(role='assistant', content=text))
                 if dispatch:
                     self.mail.forward(dispatch, self.spec['name'], text)
@@ -477,6 +481,7 @@ class WorkspaceAgents:
         # A reviewed definition is immutable. Keep the native scrollback, never send
         # another model the old context or let a stale review authorize the new spec.
         self.stop(worker, reason='Reconfigured', keep_system=active and 'system' in replacement.spec['feeds'])
+        worker.reset_context()
         replacement.window, worker.window = worker.window, None
         replacement.history = worker.history
         replacement.last_stop = worker.last_stop
@@ -527,8 +532,6 @@ class WorkspaceAgents:
             return dict(spec=dict(worker.spec, prompt=prompt), next_offset=more,
                         forwards_to=self.forwards_to(worker))
         if command == 'worker_read' and extra <= {'reply', 'offset'}:
-            if worker.context_grant is not self.delegation:
-                raise PermissionError('Read replies only from workers started under this delegation')
             return worker.read_reply(args.get('reply'), args.get('offset', 0))
         if command == 'worker_send' and extra == {'text'}:
             if not worker.delegated:
@@ -604,6 +607,7 @@ class WorkspaceAgents:
 
     def remove(self, worker):
         self.stop(worker)
+        worker.reset_context()
         if worker.window is not None:
             worker.window.dispose()
             self.bridge.controller.desktop.protected_windows.remove(worker.window)

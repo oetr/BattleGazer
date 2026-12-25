@@ -212,6 +212,8 @@ class WorkspaceTests(unittest.TestCase):
         worker.complete('Native reply')
         workers.delegate(['local'], ['mic'])
         with self.assertRaises(PermissionError):
+            worker.read_reply()
+        with self.assertRaises(PermissionError):
             workers.command('worker_read', dict(name='A'))
         with self.assertRaises(PermissionError):
             workers.command('worker_start', dict(name='A'))
@@ -278,6 +280,7 @@ class WorkspaceTests(unittest.TestCase):
         workers.tick()
         a.complete('Before revocation')
         self.assertTrue(b.queued)
+        page = a.read_reply()['reply']
         a.next_request = 0
         workers.command('worker_send', dict(name='A', text='Second'))
         a.tick()
@@ -292,6 +295,8 @@ class WorkspaceTests(unittest.TestCase):
             a.mail.assign('Old endpoint')
         with self.assertRaises(PermissionError):
             b.mail.receive()
+        with self.assertRaises(PermissionError):
+            a.read_reply(page)
         a.complete('Late answer')
         workers.tick()
         b.send.assert_not_called()
@@ -732,7 +737,7 @@ class WorkspaceTests(unittest.TestCase):
         process.kill.assert_called_once()
         self.assertIsNone(feed.process)
         worker.complete('First answer')
-        self.assertEqual(worker.read_reply()['text'], 'First answer')
+        self.assertEqual(worker.history.latest()[0][-1]['text'], 'First answer')
         worker.next_request = 0
         workers.tick()
         self.assertIn('First extended', str(worker.send.call_args))
