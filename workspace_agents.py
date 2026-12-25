@@ -1,4 +1,4 @@
-"""Native-owned worker sessions. Only their text output reaches the conversation renderer."""
+"""Native-owned worker sessions with scoped, text-only desktop agent access."""
 
 from collections import deque
 from contextlib import closing
@@ -69,6 +69,9 @@ class Worker:
         self.error = ''
         self.brief = ''
         self.context = deque(maxlen=128)
+        self.replies = deque(maxlen=32)
+        self.public_snapshot = None
+        self.private_request = False
         self.drafts = {}
         self.received = self.published = self.started = None
         self.probing = self.probed = False
@@ -130,6 +133,31 @@ class Worker:
         event = self.history.apply(dict(type='message', role=role, text=text, id=uuid.uuid4().hex))
         if self.window is not None:
             self.window.publish(event)
+
+    def set_focus(self, enabled):
+        # A later answer could quote private turns, even if the private replies
+        # themselves were hidden. Restore the pre-Focus model context on exit.
+        if enabled and self.public_snapshot is None:
+            self.public_snapshot = self.context.copy(), self.brief
+            if self.started is not None:
+                self.private_request = True
+        elif not enabled and self.public_snapshot is not None:
+            self.context, self.brief = self.public_snapshot
+            self.public_snapshot = None
+            self.drafts.clear()
+            self.inflight.clear()
+            self.pending = self.pending_final = False
+
+    def read_reply(self, reply=None, offset=0):
+        if not self.replies and reply is None:
+            return dict(status=self.status, reply=None)
+        for i in range(len(self.replies) - 1, -1, -1):
+            identifier, text = self.replies[i]
+            if reply is None or identifier == reply:
+                page, more = text_page(text, offset)
+                return dict(reply=identifier, text=page, next_offset=more,
+                            previous=self.replies[i - 1][0] if i else None)
+        raise ValueError('Unknown or expired worker reply')
 
     def briefing(self, text):
         self.brief = text
@@ -200,6 +228,7 @@ class Worker:
 
     def request(self, messages, capture):
         now = self.clock()
+        self.private_request = self.public_snapshot is not None
         self.started = now
         self.next_request = now + self.spec['interval_ms'] / 1000
         try:
@@ -252,7 +281,10 @@ class Worker:
             self.probing, self.probed = False, True
         elif text.strip() and not self.obsolete:
             self.published = self.clock()
-            self.context.append(dict(role='assistant', content=text))
+            if not self.private_request and self.public_snapshot is None:
+                self.replies.append((uuid.uuid4().hex, text))
+            if not self.private_request or self.public_snapshot is not None:
+                self.context.append(dict(role='assistant', content=text))
             self.publish(text)
 
 
@@ -271,6 +303,20 @@ class WorkspaceAgents:
         self.items = {}
         self.system = SystemFeed(self)
         self.delegation = None
+        self.public_since_ns = 0
+
+    def set_focus(self, enabled):
+        for worker in self.items.values():
+            worker.set_focus(enabled)
+        if not enabled:
+            # Discard delayed audio just like an entirely new subscriber.
+            self.public_since_ns = time.monotonic_ns()
+            desktop = self.bridge.controller.desktop
+            if desktop.microphone is not None and self.subscribed('mic'):
+                desktop.microphone.restart_capture()
+            if self.system.voice:
+                self.system.restart_capture()
+                self.system.voice.join_worker(self.public_since_ns)
 
     def delegate(self, backends, feeds):
         """Native decision, valid for this workspace session only."""
@@ -386,6 +432,8 @@ class WorkspaceAgents:
         if command == 'worker_get' and extra <= {'offset'}:
             prompt, more = text_page(worker.spec['prompt'], args.get('offset', 0))
             return dict(spec=dict(worker.spec, prompt=prompt), next_offset=more)
+        if command == 'worker_read' and extra <= {'reply', 'offset'}:
+            return worker.read_reply(args.get('reply'), args.get('offset', 0))
         if command == 'worker_update' and extra == {'change'} and args['change']:
             worker = self.replace(worker, args['change'])
         elif command == 'worker_start' and extra <= {'fresh'} and type(args.get('fresh', False)) is bool:
@@ -427,6 +475,7 @@ class WorkspaceAgents:
             b.permissions.invalidate(worker.owner)
             raise
         worker.start(delegated=delegated)
+        worker.set_focus(b.focus)
         for source in worker.spec['feeds']:
             voice = desktop.voice if source == 'mic' else self.system.voice
             if voice is not None:
@@ -495,6 +544,7 @@ class WorkspaceAgents:
 
     def reset(self, records=()):
         self.delegation = None
+        self.public_since_ns = 0
         self.system.stop()
         for worker in list(self.items.values()):
             self.remove(worker)
@@ -512,6 +562,8 @@ class WorkspaceAgents:
     def receive(self, source, event):
         # Qt can deliver speech after a Start, including a restart of the same worker.
         utterance_ns = event.pop('_utterance_ns', 0)
+        if utterance_ns <= self.public_since_ns or (source == 'mic' and event.get('worker_only') and not self.bridge.focus):
+            return
         for worker in self.items.values():
             if worker.active and worker.approved_ns < utterance_ns:
                 worker.receive(source, event)

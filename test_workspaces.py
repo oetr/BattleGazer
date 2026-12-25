@@ -196,6 +196,55 @@ class WorkspaceTests(unittest.TestCase):
         b.pause_permissions(True)
         self.assertFalse(worker.active)
 
+    def test_worker_read_excludes_briefings_focus_late_results_and_delayed_audio(self):
+        self.prepare_session()
+        d, b = self.desktop, self.bridge
+        d.switch_workspace('Live', new_brief='')
+        b.workers.delegate(['codex'], ['mic', 'system'])
+        w = b.workers.configure(dict(name='A', prompt='Test', backend='codex', feeds=['mic', 'system']))
+        w.send = Mock()
+        b.workers.start(w, delegated=True)
+        feed = self.start_audio()
+
+        def read(**args):
+            return self.send('worker_read', arguments=dict(name='A', **args), generation=b.generation)
+
+        def question(text):
+            w.next_request = 0
+            w.receive('mic', dict(id='one', status='final', text=text))
+            b.workers.tick()
+            self.assertIsNotNone(w.started)
+
+        w.briefing('Shared context')
+        self.assertIsNone(read()['reply'])
+        question('Hello')
+        w.complete('Hello' * 500)
+        first = read()
+        self.assertLess(len(first['text']), 2500)
+        b.set_focus(True)
+        self.assertTrue(read()['cancelled'])
+        w.briefing('Private briefing')
+        question('Private question')
+        w.complete('Private reply')
+        question('Private follow-up')
+        feed.voice._finalize('Private system audio')
+        d.voice._finalize('Private mic')
+        b.set_focus(False)
+        d.application.processEvents()
+        w.complete('Private late reply')
+        self.assertIn('Private late reply', str(w.history.latest()))
+        self.assertEqual(read(), first)
+        question('Public again')
+        self.assertNotIn('Private', str(w.send.call_args))
+        w.complete('Public reply')
+        last = read()
+        self.assertEqual(last['text'], 'Public reply')
+        self.assertEqual(last['previous'], first['reply'])
+        second = read(reply=first['reply'], offset=first['next_offset'])
+        self.assertEqual(first['text'] + second['text'], 'Hello' * 500)
+        b.workers.revoke_delegation()
+        self.assertFalse(read()['ok'])
+
     def test_focus_discards_all_main_mail_without_dropping_task_mail_or_routes(self):
         from task_messages import MAX_PENDING, Route
         self.prepare_session()

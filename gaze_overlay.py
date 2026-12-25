@@ -572,6 +572,7 @@ class DesktopControlBridge(QObject):
         desktop.take_typed_messages()
         if desktop.voice is not None:
             desktop.voice.set_main_delivery(not enabled)
+        self.workers.set_focus(enabled)
         if self.active_job is not None:
             self.finish_job(self.active_job, dict(ok=False, cancelled=True))
         for device, grant in list(self.access.holders.items()):

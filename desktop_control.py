@@ -35,7 +35,7 @@ CONVERSATION_COMMANDS = frozenset({
 })
 MESSAGE_TOOLS = frozenset({'task_link', 'task_send', 'task_receive'})
 WORKER_COMMANDS = frozenset({'worker_propose', 'worker_status', 'worker_get', 'worker_update',
-                             'worker_start', 'worker_stop', 'worker_remove'})
+                             'worker_start', 'worker_stop', 'worker_remove', 'worker_read'})
 TASK_TOOLS = frozenset({"task_start", "task_list", "task_update"}) | MESSAGE_TOOLS
 PERMISSION_TOOLS = frozenset({'request_permissions', 'permission_status', 'restrict_permission', 'read_input'})
 _COMPANION_GUI_ACTIONS = TASK_TOOLS | {"mute_microphone", "draw_overlay", "clear_overlays"}
