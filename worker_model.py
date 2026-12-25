@@ -17,7 +17,7 @@ def answer(backend, model, messages, session):
     else:
         reply = api.chat(messages, None, os.environ.get('LLAMA_SERVER_URL', api.SERVER_URL), model=model or None)
     text = reply.get('content')
-    if reply.get('tool_calls') or not isinstance(text, str) or not text.strip():
+    if reply.get('tool_calls') or not isinstance(text, str):
         raise ValueError('Expected a text response')
     return text.strip()[:65536]
 

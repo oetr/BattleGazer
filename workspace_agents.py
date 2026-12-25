@@ -226,11 +226,16 @@ class Worker:
             self.stop('Invalid model response')
 
     def complete(self, text):
+        if not isinstance(text, str):
+            raise ValueError('Invalid worker reply')
         self.started = None
         self.inflight.clear()
         if self.probing:
+            if not text.strip():
+                self.stop('Empty model test response')
+                return
             self.probing, self.probed = False, True
-        elif not self.obsolete:
+        elif text.strip() and not self.obsolete:
             self.published = self.clock()
             self.context.append(dict(role='assistant', content=text))
             self.publish(text)

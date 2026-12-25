@@ -63,6 +63,22 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual([i['text'] for i in a.history.latest()[0]], ['Shared context', 'First answer'])
         self.assertNotIn('First answer', str(b.messages()))
 
+    def test_silent_turn_keeps_input_and_can_answer_the_next_question(self):
+        w = self.fast
+        w.receive('mic', speech('Let me think'))
+        w.tick()
+        with patch('worker_model.api.codex_chat', return_value=dict(content='  ')):
+            w.complete(answer('codex', '', w.messages(), 'session'))
+        self.assertEqual(w.status, 'Waiting for speech')
+        self.assertIsNone(w.health()['output_ms_ago'])
+        self.now = 2
+        w.receive('mic', speech('What next?', key='two'))
+        w.tick()
+        self.assertEqual([m['content'] for m in w.send.call_args.args[0]['messages'][-2:]],
+                         ['mic: Let me think', 'mic: What next?'])
+        w.complete('Try the next step.')
+        self.assertEqual([m['text'] for m in w.history.latest()[0]], ['Shared context', 'Try the next step.'])
+
     def test_adapter_never_executes_tools_and_does_not_accept_privileged_settings(self):
         with patch('worker_model.api.chat', return_value=dict(content='OK', tool_calls=[{'name': 'click'}])) as chat:
             with self.assertRaises(ValueError):
