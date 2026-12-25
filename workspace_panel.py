@@ -33,6 +33,8 @@ def model_label(spec):
 
 
 def feed_label(spec):
+    if not spec['feeds']:
+        return 'No audio · assignments only'
     sources = ' + '.join('microphone' if feed == 'mic' else 'system audio' for feed in spec['feeds'])
     return sources + (' · drafts and finals' if spec['drafts'] else ' · finals only')
 

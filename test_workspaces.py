@@ -163,6 +163,41 @@ class WorkspaceTests(unittest.TestCase):
         self.assertTrue(call('remove', confirm=True)['ok'])
         self.assertEqual(list(b.workers.items), ['B'])
 
+    def test_assignments_use_a_delegated_mailbox_without_audio_or_task_routes(self):
+        self.prepare_session()
+        d, b = self.desktop, self.bridge
+        d.switch_workspace('Live', new_brief='')
+        self.addCleanup(b.workers.reset)
+        b.workers.delegate(['local'], [])
+        worker = b.workers.configure(dict(name='agent', prompt='Summarize', feeds=[]))
+        worker.send = Mock()
+
+        def assign(text):
+            return self.send('worker_send', generation=b.generation, arguments=dict(name='agent', text=text))
+
+        b.workers.start(worker)
+        self.assertFalse(assign('Not delegated')['ok'])
+        b.workers.stop(worker)
+        b.workers.start(worker, delegated=True)
+        for text in [' ', 'x' * 2049, '😊' * 1500]:
+            self.assertFalse(assign(text)['ok'])
+        worker.receive('mic', dict(status='final', id='one', text='Ignored'))
+        self.assertTrue(worker.can_probe())
+        self.assertTrue(assign('Summarize these notes')['ok'])
+        self.assertFalse(worker.can_probe())
+        b.workers.tick()
+        messages = worker.send.call_args.args[0]['messages']
+        self.assertEqual([m['content'] for m in messages], ['Summarize', 'Main agent: Summarize these notes'])
+        self.assertFalse(b.tasks.bus.routes or b.workers.system.voice or b.permissions.get(AGENT, 'microphone'))
+        self.assertTrue(assign('Next')['ok'])
+        worker.complete('First answer')
+        self.assertEqual(worker.read_reply()['text'], 'First answer')
+        b.workers.stop(worker)
+        self.assertFalse(assign('Stopped')['ok'])
+        b.workers.start(worker, delegated=True)
+        b.workers.tick()
+        worker.send.assert_called_once()
+
     def test_focus_blocks_main_without_suspending_workers_or_layout(self):
         from voice_input import VoiceInput
         self.prepare_session()

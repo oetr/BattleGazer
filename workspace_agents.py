@@ -14,7 +14,8 @@ from PySide6.QtCore import QProcess, QRect
 from conversation_window import ConversationHistory, create_conversation_window
 from desktop_control import ToolProfile, checked_screens
 from live_spec import worker_name
-from permissions import Terms, number
+from permissions import AGENT, Terms, number
+from task_messages import MessageBus, Route
 from workspace_audio import SystemFeed
 
 
@@ -41,9 +42,9 @@ def worker_spec(raw):
     if backend not in BACKENDS or not isinstance(model, str) or len(model) > 160 or not model.isprintable():
         raise ValueError('Invalid backend or model')
     feeds = raw.get('feeds', ['mic'])
-    if (not isinstance(feeds, list) or not feeds or not all(f in FEEDS for f in feeds)
+    if (not isinstance(feeds, list) or not all(f in FEEDS for f in feeds)
             or len(set(feeds)) != len(feeds) or type(raw.get('drafts', True)) is not bool):
-        raise ValueError('Choose mic, system or both and a boolean drafts setting')
+        raise ValueError('Choose mic, system, both or no feeds and a boolean drafts setting')
     spec = dict(name=name, prompt=prompt, backend=backend, model=model, feeds=feeds.copy(),
                 drafts=raw.get('drafts', True), interval_ms=number(raw.get('interval_ms', 2000), 'interval_ms', 250, 60000))
     if 'capture' in raw:
@@ -64,7 +65,7 @@ class Worker:
         self.window = None
         self.process = None
         self.approved_ns = None
-        self.delegated = False
+        self.bus = None
         self.last_stop = None
         self.error = ''
         self.brief = ''
@@ -85,6 +86,15 @@ class Worker:
         return self.approved_ns is not None
 
     @property
+    def delegated(self):
+        return self.bus is not None
+
+    @property
+    def queued(self):
+        box = self.bus and self.bus.boxes.get(self.owner)
+        return self.pending or bool(box and box.pending)
+
+    @property
     def status(self):
         if self.error:
             return self.error
@@ -94,7 +104,9 @@ class Worker:
             return 'Testing model'
         if self.started is not None:
             return 'Generating'
-        return 'Queued' if self.pending else 'Waiting for speech'
+        if self.queued:
+            return 'Queued'
+        return 'Waiting for speech' if self.spec['feeds'] else 'Waiting for assignment'
 
     def health(self):
         now = self.clock()
@@ -110,7 +122,12 @@ class Worker:
     def stop(self, error='', *, reason='Stopped by user'):
         if self.active or error:
             self.last_stop = dict(reason=error or reason, time=int(time.time()))
-        self.delegated = False
+        if self.bus:
+            for route in list(self.bus.approved):
+                if self.owner in (route.sender, route.recipient):
+                    self.bus.disconnect(route)
+            self.bus.forget(self.owner)
+            self.bus = None
         self.approved_ns = None
         self.pending = self.pending_final = False
         self.probing = self.probed = False
@@ -123,9 +140,11 @@ class Worker:
             process.kill()
             process.deleteLater()
 
-    def start(self, *, delegated=False):
+    def start(self, *, bus=None):
         self.stop()
-        self.delegated = delegated
+        if bus:
+            bus.connect(Route(AGENT, self.owner))
+            self.bus = bus
         self.approved_ns = time.monotonic_ns()
         self.next_request = 0
 
@@ -201,7 +220,7 @@ class Worker:
         return messages
 
     def can_probe(self):
-        return self.active and self.started is None and not self.pending and self.clock() >= self.next_request
+        return self.active and self.started is None and not self.queued and self.clock() >= self.next_request
 
     def probe(self):
         if self.can_probe():
@@ -216,11 +235,17 @@ class Worker:
             if now - self.started >= REQUEST_TIMEOUT:
                 self.stop('Model timeout')
             return
-        if not self.pending or now < self.next_request:
+        if now < self.next_request or not self.queued:
             return
         self.pending = False
-        if not self.drafts and not self.pending_final:
+        mail = self.bus.read(self.owner) if self.bus else []
+        if not mail and not self.drafts and not self.pending_final:
             return
+        for item in mail:
+            text = 'Main agent: ' + item['data']['text']
+            self.context.append(dict(role='user', content=text))
+            self.publish(text, 'user')
+            self.received = now
         self.pending_final = False
         self.obsolete = False
         self.inflight = self.drafts.copy()
@@ -301,6 +326,7 @@ class WorkspaceAgents:
     def __init__(self, bridge):
         self.bridge = bridge
         self.items = {}
+        self.bus = MessageBus()
         self.system = SystemFeed(self)
         self.delegation = None
         self.public_since_ns = 0
@@ -434,6 +460,13 @@ class WorkspaceAgents:
             return dict(spec=dict(worker.spec, prompt=prompt), next_offset=more)
         if command == 'worker_read' and extra <= {'reply', 'offset'}:
             return worker.read_reply(args.get('reply'), args.get('offset', 0))
+        if command == 'worker_send' and extra == {'text'}:
+            if not worker.delegated:
+                raise PermissionError('Assignments require a running delegated worker')
+            text = args['text']
+            if not isinstance(text, str) or not text.strip() or len(text) > PAGE_CHARS:
+                raise ValueError('Send a nonempty assignment of up to 2,048 characters')
+            return self.bus.send(AGENT, dict(id=worker.owner, message=dict(text=text)))
         if command == 'worker_update' and extra == {'change'} and args['change']:
             worker = self.replace(worker, args['change'])
         elif command == 'worker_start' and extra <= {'fresh'} and type(args.get('fresh', False)) is bool:
@@ -474,7 +507,7 @@ class WorkspaceAgents:
         except Exception:
             b.permissions.invalidate(worker.owner)
             raise
-        worker.start(delegated=delegated)
+        worker.start(bus=self.bus if delegated else None)
         worker.set_focus(b.focus)
         for source in worker.spec['feeds']:
             voice = desktop.voice if source == 'mic' else self.system.voice
@@ -548,6 +581,7 @@ class WorkspaceAgents:
         self.system.stop()
         for worker in list(self.items.values()):
             self.remove(worker)
+        self.bus = MessageBus()
         self.items = {s['name']: Worker(s) for s in records}
 
     def broadcast(self, text):
