@@ -1393,6 +1393,11 @@ def task_event_message(packet: dict) -> dict:
     return {"role": "user", "name": packet["type"], "content": json.dumps(packet)}
 
 
+def latest_reflex_update(messages):
+    return next((m for m in reversed(messages)
+                 if m.get('role') == 'user' and m.get('name') == 'reflex_mode'), None)
+
+
 def compact_history(messages: list[dict[str, object]], ask: Callable[..., dict[str, object]],
                     token_count: Callable[[list[dict[str, object]]], int],
                     compact_when: int, keep_recent: int = 2, *, metrics: TurnMetrics | None = None,
@@ -1451,7 +1456,8 @@ def compact_history(messages: list[dict[str, object]], ask: Callable[..., dict[s
                 and bool(result.get("utterances")))
 
     def task_event(message: dict) -> bool:
-        return message.get("role") == "user" and message.get("name") in ("task_events", "permission_updates")
+        return message.get("role") == "user" and message.get("name") in (
+            "task_events", "permission_updates", "reflex_mode")
 
     # User messages and assistant tool-call batches are indivisible boundaries.
     segments: list[list[dict[str, object]]] = []
@@ -1462,9 +1468,9 @@ def compact_history(messages: list[dict[str, object]], ask: Callable[..., dict[s
         content = message.get("content")
         image_attachment = (message.get("role") == "user" and isinstance(content, list)
                             and any(part.get("type") == "image_url" for part in content))
-        # In-turn permission evidence belongs to the current work, not a new task wake.
+        # In-turn updates belong to the current work, not a new task wake.
         begins_turn = (message.get("role") == "user" and not image_attachment
-                       and message.get("name") != "permission_updates")
+                       and message.get("name") not in ("permission_updates", "reflex_mode"))
         begins_tool_batch = message.get("role") == "assistant" and bool(message.get("tool_calls"))
         if (begins_turn or begins_tool_batch) and current:
             segments.append(current)
@@ -1516,8 +1522,10 @@ def compact_history(messages: list[dict[str, object]], ask: Callable[..., dict[s
             retained.add(index)
 
     retained.update(index for index in request_indices if index >= request_start)
-    recent_messages = [message for index, segment in enumerate(segments) if index in retained
-                       for message in segment]
+    # Keep the effective mode without pinning the whole turn in which it changed.
+    mode_update = latest_reflex_update(conversation)
+    recent_messages = [message for index, segment in enumerate(segments)
+                       for message in segment if index in retained or message is mode_update]
     retained_ids = {id(message) for message in recent_messages}
     older_messages = [message for segment in segments for message in segment
                       if id(message) not in retained_ids]
@@ -2188,7 +2196,22 @@ def run_turn(messages: list[dict[str, object]],
             before_ask(messages, observations[0][0] if observations else None)
         collect_input()
 
+    previous = latest_reflex_update(messages)
+    announced = json.loads(previous['content']) if previous else dict(enabled=False, revision=0)
+
     def next_prompt():
+        nonlocal announced
+        state = check_running() or {}
+        enabled = state.get('reflex_mode', False)
+        revision = state.get('reflex_revision', 0)
+        # Append to the shared history, never rewrite the cached prompt or tool list.
+        if enabled != announced['enabled'] or revision != announced['revision']:
+            detail = ('Reflex Mode on. Act promptly and keep replies concise. New speech and chat '
+                      'wait for the next round, even during batches. listen is disabled; yield '
+                      'silently if needed.' if enabled else
+                      'Reflex Mode off. Live input can interrupt pending work again. listen is available.')
+            announced = dict(type='reflex_mode', enabled=enabled, revision=revision, detail=detail)
+            messages.append(task_event_message(announced))
         live = {id(message): value for message, value in observations if value is not None}
         observations.clear()
         if not live:
@@ -2352,7 +2375,6 @@ def run_turn(messages: list[dict[str, object]],
         tools = model_profile.tools
         if candidate is not None:
             tools = [*tools, REUSE_TOOL]
-        check_running()
         response = metrics.request(ask, prompt, tools)
         check_running()
         returned = response.get("tool_calls") or []

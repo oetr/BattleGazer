@@ -308,6 +308,58 @@ class QwenAgentTests(unittest.TestCase):
             self.assertEqual(json.loads(brief['content']), dict(type='workspace', name=name, brief=f'{name} design'))
             self.assertEqual(question, dict(role='user', content=f'{name} question'))
 
+    def test_reflex_toggle_preserves_codex_cache_and_followups_after_answer_and_yield(self):
+        state = dict(ok=True, stopped=False, generation='gui', profile='chat', reflex_mode=False)
+        pending, requests = ['First'], []
+
+        def send(request, *args, **kwargs):
+            command = request['command']
+            if command == 'agent_state':
+                return state.copy()
+            if command == 'speech_events':
+                return dict(ok=True, instance_id='mic', revision=0, events=[], muted=True)
+            if command == 'take_typed_messages' and pending:
+                return dict(ok=True, messages=[dict(id='input', text=pending.pop())])
+            return dict(ok=True)
+
+        def read(request, timeout):
+            requests.append(json.loads(request.data))
+            if len(requests) == 1:
+                state.update(reflex_mode=True, reflex_revision=1)
+                pending.append('Second')
+            elif len(requests) == 2:
+                pending.append('Third')
+                return b'data: {"type":"response.done","response":{}}'
+            elif len(requests) == 3:
+                state.update(reflex_mode=False, reflex_revision=2)
+                call = dict(type='function_call', call_id='wait', name='listen',
+                            arguments=json.dumps(dict(silence_timeout_ms=0)))
+                return b'data: ' + json.dumps(dict(type='response.done', response=dict(output=[call]))).encode()
+            return b'data: {"type":"response.output_text.delta","delta":"Done."}'
+
+        with (patch('agent_control.send_command', side_effect=send),
+              patch.object(qwen_agent, 'send_command', side_effect=send),
+              patch.object(qwen_agent, 'codex_auth', return_value=dict(access='test')),
+              patch.object(qwen_agent.model_requests, 'read', side_effect=read),
+              patch.object(qwen_agent.model_requests, 'check', None),
+              patch.object(qwen_agent.sys, 'argv', ['qwen_agent.py', '--backend', 'codex']),
+              patch.object(qwen_agent.sys, 'stdin', StringIO()),
+              patch.object(qwen_agent.select, 'select', return_value=([1], [], []))):
+            qwen_agent.main()
+
+        initial, enabled, unchanged, restored = requests
+        for before, after in zip(requests, requests[1:]):
+            self.assertEqual(after['input'][:len(before['input'])], before['input'])
+            self.assertEqual(after['tools'], before['tools'])
+            self.assertEqual(after['prompt_cache_key'], before['prompt_cache_key'])
+        self.assertIn('listen', [t['name'] for t in enabled['tools']])
+        self.assertEqual(enabled['input'][len(initial['input'])]['role'], 'assistant')
+        self.assertEqual(enabled['input'][-2]['content'][0]['text'], 'Second')
+        self.assertTrue(json.loads(enabled['input'][-1]['content'][0]['text'])['enabled'])
+        self.assertEqual(len(unchanged['input']), len(enabled['input']) + 1)
+        self.assertEqual(unchanged['input'][-1]['content'][0]['text'], 'Third')
+        self.assertFalse(json.loads(restored['input'][-1]['content'][0]['text'])['enabled'])
+
     def test_idle_task_event_wakes_one_normal_turn_without_faking_typed_input(self):
         seen, published = [], []
 
@@ -2152,6 +2204,20 @@ class QwenAgentTests(unittest.TestCase):
         self.assertEqual(json.loads(update['content'])['events'], [approval])
         self.assertEqual(json.loads(speech['content'])['utterances'][0]['text'], 'Try again.')
         self.assertIn(approval['request'], json.dumps(summaries[1]['older_messages']))
+
+    def test_compaction_keeps_current_reflex_mode_separate_from_user_requests(self):
+        history = self._large_history()
+        notice = qwen_agent.task_event_message(dict(type='reflex_mode', enabled=True, revision=1))
+        history.insert(4, notice)
+
+        def summarize(prompt, tools):
+            self.assertEqual(json.loads(prompt[-1]['content'])['recent_user_context'], [history[-1]])
+            return dict(content=json.dumps(dict(durable_additions=[], durable_updates=[],
+                                                durable_removals=[], working_summary='Old work done.')))
+
+        self.assertTrue(compact_history(history, summarize, self._context_size, 1, keep_recent=1))
+        self.assertIn(notice, history)
+        self.assertNotIn('Old result.', json.dumps(history))
 
     def test_in_turn_permission_update_preserves_failed_call_through_compaction(self):
         history = self._large_history()
