@@ -198,6 +198,32 @@ class WorkspaceTests(unittest.TestCase):
         b.workers.tick()
         worker.send.assert_called_once()
 
+    def test_native_replies_and_briefing_do_not_transfer_to_matching_delegation(self):
+        self.prepare_session()
+        self.desktop.switch_workspace('Live', new_brief='')
+        workers = self.bridge.workers
+        self.addCleanup(workers.reset)
+        worker = workers.configure(dict(name='A', prompt='Summarize'))
+        workers.start(worker)
+        worker.send = Mock()
+        workers.broadcast('Native briefing')
+        worker.receive('mic', dict(status='final', id='one', text='Native question'))
+        workers.tick()
+        worker.complete('Native reply')
+        workers.delegate(['local'], ['mic'])
+        with self.assertRaises(PermissionError):
+            workers.command('worker_read', dict(name='A'))
+        with self.assertRaises(PermissionError):
+            workers.command('worker_start', dict(name='A'))
+        self.assertTrue(worker.active and not worker.delegated)
+        workers.stop(worker)
+        workers.command('worker_start', dict(name='A'))
+        self.assertIsNone(workers.command('worker_read', dict(name='A'))['reply'])
+        workers.command('worker_send', dict(name='A', text='Continue'))
+        workers.tick()
+        self.assertNotIn('Native', str(worker.send.call_args))
+        self.assertIn('Native reply', str(worker.history.latest()))
+
     def linked_workers(self, names):
         self.prepare_session()
         self.desktop.switch_workspace('Live', new_brief='')
@@ -214,6 +240,32 @@ class WorkspaceTests(unittest.TestCase):
                              arguments=dict(sender=sender, recipient=recipient, enabled=enabled))
 
         return link, list(b.workers.items.values())
+
+    def test_stop_preserves_paging_but_reapproval_drops_linked_context_and_old_ids(self):
+        link, (a, b) = self.linked_workers('AB')
+        workers = self.bridge.workers
+        self.assertTrue(link('A', 'B')['ok'])
+        a.receive('mic', dict(status='final', id='one', text='Question'))
+        workers.tick()
+        a.complete('From microphone')
+        workers.tick()
+        b.complete('Linked reply')
+        workers.stop(b)
+        reply = workers.command('worker_read', dict(name='B'))
+        self.assertEqual(reply['text'], 'Linked reply')
+        workers.revoke_delegation()
+        workers.delegate(['local'], [])
+        page = dict(name='B', reply=reply['reply'], offset=1)
+        with self.assertRaises(PermissionError):
+            workers.command('worker_read', page)
+        workers.start(b, delegated=True)
+        with self.assertRaises(ValueError):
+            workers.command('worker_read', page)
+        workers.command('worker_send', dict(name='B', text='Continue'))
+        workers.tick()
+        self.assertEqual([m['content'] for m in b.send.call_args.args[0]['messages']],
+                         ['B', 'Main agent: Continue'])
+        self.assertIn('Linked reply', str(b.history.latest()))
 
     def test_links_reject_cycles_and_do_not_retarget_inflight_or_queued_replies(self):
         link, (a, b, c) = self.linked_workers('ABC')
@@ -358,6 +410,8 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(first['text'] + second['text'], 'Hello' * 500)
         b.workers.revoke_delegation()
         self.assertFalse(read()['ok'])
+        b.workers.delegate(['codex'], ['mic', 'system'])
+        self.assertFalse(read(reply=last['reply'])['ok'])
 
     def test_focus_discards_all_main_mail_without_dropping_task_mail_or_routes(self):
         from task_messages import MAX_PENDING, Route

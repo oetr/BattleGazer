@@ -192,8 +192,10 @@ class WorkspacePanel(ConversationPanel):
         session = self.bridge.session
         box = card(layout)
         label(box, 'This workspace session only', 'heading')
-        label(box, 'The main agent can inspect worker settings and replies outside Focus, edit, stop or remove '
-              'workers and their histories, and start workers on the selected backends without further review.')
+        label(box, 'The main agent can inspect settings, edit, stop or remove workers and their histories, '
+              'and start workers on the selected backends and transcripts without further review.')
+        label(box, 'It can read non-Focus replies from workers started under this delegation, even after Stop. '
+              'Changing approval starts a fresh model context and keeps the window history.')
         label(box, 'The main agent can send assignments and link delegated workers. Linked replies can share '
               'details from selected transcripts and briefings, even in Focus. '
               'Audio sources stay under your control. No keyboard, mouse or automatic screen capture.', 'muted')
@@ -376,7 +378,8 @@ class WorkspacePanel(ConversationPanel):
         box.addWidget(prompt)
         label(box, 'Starting allows this model to receive the prompt, shared briefings and selected inputs. '
               'Selected active audio feeds restart to exclude earlier sound. Speech during reconnection may be missed. '
-              'Restarting keeps this session’s context. Workers return text only and cannot use tools.', 'muted')
+              'Restarting keeps context unless switching from delegated to native approval. '
+              'Workers return text only and cannot use tools.', 'muted')
 
         def start():
             self.workers.start(worker)

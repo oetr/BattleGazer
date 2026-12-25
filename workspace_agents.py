@@ -72,11 +72,7 @@ class Worker:
         self.dispatch = None
         self.last_stop = None
         self.error = ''
-        self.brief = ''
-        self.context = deque(maxlen=128)
-        self.replies = deque(maxlen=32)
-        self.public_snapshot = None
-        self.private_request = False
+        self.reset_context(None)
         self.drafts = {}
         self.interrupted = deque(maxlen=16)
         self.received = self.published = self.started = None
@@ -85,6 +81,16 @@ class Worker:
         self.pending = self.pending_final = False
         self.obsolete = False
         self.inflight = {}
+
+    def reset_context(self, grant):
+        # A linked reply may contain inputs not listed in this worker's own spec.
+        # Keep the native scrollback, but never reuse model data across approvals.
+        self.context_grant = grant
+        self.brief = ''
+        self.context = deque(maxlen=128)
+        self.replies = deque(maxlen=32)
+        self.public_snapshot = None
+        self.private_request = False
 
     @property
     def active(self):
@@ -532,6 +538,8 @@ class WorkspaceAgents:
             return dict(spec=dict(worker.spec, prompt=prompt), next_offset=more,
                         forwards_to=[n for n, w in self.items.items() if w.owner in targets])
         if command == 'worker_read' and extra <= {'reply', 'offset'}:
+            if worker.context_grant is not self.delegation:
+                raise PermissionError('Read replies only from workers started under this delegation')
             return worker.read_reply(args.get('reply'), args.get('offset', 0))
         if command == 'worker_send' and extra == {'text'}:
             if not worker.delegated:
@@ -564,6 +572,8 @@ class WorkspaceAgents:
         if delegated:
             self.require_delegation(worker.spec)
             if worker.active:
+                if not worker.delegated:
+                    raise PermissionError('Already running under native approval; use fresh=true for a new context')
                 return
         self.stop(worker, reason='Restarted', keep_system='system' in worker.spec['feeds'])
         desktop = b.controller.desktop
@@ -581,6 +591,9 @@ class WorkspaceAgents:
             b.permissions.invalidate(worker.owner)
             raise
         worker.start(bus=self.bus if delegated else None)
+        grant = self.delegation if delegated else None
+        if worker.context_grant is not grant:
+            worker.reset_context(grant)
         worker.set_focus(b.focus)
         for source in worker.spec['feeds']:
             voice = desktop.voice if source == 'mic' else self.system.voice
