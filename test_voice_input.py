@@ -82,6 +82,27 @@ class VoiceInputTests(unittest.TestCase):
             voice._last_pcm = 30
             self.assertEqual(voice.health()['status'], 'No audio data')
 
+    def test_late_focus_speech_without_a_draft_stays_private_until_reconnect(self):
+        for muted in (False, True):
+            with self.subTest(muted=muted):
+                updates = []
+                voice = VoiceInput(on_transcription=updates.append)
+                voice.set_main_delivery(False)
+                voice._connection = object()
+                voice._audio_generation = generation = voice._generation
+                if muted:
+                    voice.set_muted(True)
+                voice.set_main_delivery(True)
+                voice._finalize('Private', generation, allow_paused=muted)
+                self.assertEqual(updates[-1]['text'], 'Private')
+                self.assertTrue(updates[-1]['worker_only'])
+                self.assertFalse(voice.events_since(0))
+                voice.set_muted(False)
+                self.run_websocket_events([
+                    dict(type='conversation.item.input_audio_transcription.completed', transcript='New speech'),
+                ], voice=voice)
+                self.assertEqual([e.text for e in voice.events_since(0)], ['New speech'])
+
     def test_audio_handoff_is_nonblocking_and_chunks_variable_qt_buffers(self) -> None:
         voice = VoiceInput()
         voice._session_ready.set()

@@ -146,7 +146,7 @@ class WorkspacePanel(ConversationPanel):
         focus = self.bridge.focus
         label(box, 'Focus · main agent off' if focus else 'Main agent · Focus off', 'heading')
         label(box, 'Focus cancels the main turn and blocks chat and tools. Approved workers and layout scripts continue. '
-              'Leaving Focus lets the main agent hear the microphone again.', 'muted')
+              'Leaving Focus reconnects active microphone transcription before sharing new speech with the main agent.', 'muted')
         row = line(box)
         self.button(row, 'Leave Focus' if focus else 'Enter Focus', lambda: self.focus(not focus), 'approve')
         self.button(row, 'Audio and preflight', self.preflight)

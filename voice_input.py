@@ -113,6 +113,7 @@ class VoiceInput:
         self._legacy_transcription_id: str | None = None
         self._audio_generation = -1
         self._main_delivery = True
+        self._restart_for_main = threading.Event()
         self._private_drafts = set()
         if muted:
             self._muted.set()
@@ -152,12 +153,21 @@ class VoiceInput:
     def set_main_delivery(self, enabled):
         """The Qt transcript signal also feeds workers, independently of the main agent's queue."""
         with self._lock:
+            if enabled and not self._main_delivery and self._connection is not None:
+                # The server may still have private audio without a draft ID. Finish
+                # the outstanding receive for workers, then reconnect before sharing.
+                self._restart_for_main.set()
+                self._session_ready.clear()
+                self._pending_timings.clear()
             self._main_delivery = enabled
             self._events.clear()
             # A draft can span the transition out of Focus. Don't replay it to the main agent.
             self._private_drafts.update(identifier for identifier, _ in self._transcription_drafts.values())
             if self._paused_fragment:
                 self._private_drafts.add(self._paused_fragment[0])
+
+    def _for_main(self, identifier):
+        return self._main_delivery and not self._restart_for_main.is_set() and identifier not in self._private_drafts
 
     def _log(self, message: str, always: bool = False) -> None:
         if self.debug or always:
@@ -365,8 +375,10 @@ class VoiceInput:
                 self._last_transcript = time.monotonic()
                 self._awaiting_text = None
         with self._lock:
-            if not self._main_delivery or event['id'] in self._private_drafts:
+            if not self._for_main(event['id']):
                 event = dict(event, worker_only=True)
+                if event['status'] == 'draft' and self._restart_for_main.is_set():
+                    self._private_drafts.add(event['id'])
             if event['status'] in ('clear', 'final'):
                 self._private_drafts.discard(event['id'])
         if self._transcription_callback is not None:
@@ -519,7 +531,7 @@ class VoiceInput:
             self._revision += 1
             event_id = event_id or f"voice-draft-{self._utterance_number + 1}"
             start_ms, end_ms, silence_before_ms = timing or (None, None, None)
-            if self._main_delivery and event_id not in self._private_drafts:
+            if self._for_main(event_id):
                 self._events.append(_QueuedSpeech(
                     self._revision, text, event_id=event_id, start_ms=start_ms, end_ms=end_ms,
                     silence_before_ms=silence_before_ms, **snapshot,
@@ -557,7 +569,7 @@ class VoiceInput:
             if not self._muted.is_set():
                 self._notify_state("Connecting to voice service", available=False)
             self._listen_session()
-            if not self._stop.is_set():
+            if not self._stop.is_set() and not self._restart_for_main.is_set():
                 self._stop.wait(0.1 if self._muted.is_set() else 1)
         self._notify_state("Voice stopped", available=False)
 
@@ -572,6 +584,7 @@ class VoiceInput:
         self._clear_requested.clear()
         self._capture_failed.clear()
         with self._lock:
+            self._restart_for_main.clear()
             session_generation = self._generation
         try:
             import websocket
@@ -597,7 +610,7 @@ class VoiceInput:
             connection.settimeout(0.5)
             self._log("WebSocket connected; waiting for ASR session.created")
             capture_started = False
-            while not self._stop.is_set():
+            while not self._stop.is_set() and not self._restart_for_main.is_set():
                 try:
                     payload = connection.recv()
                 except websocket.WebSocketTimeoutException:
