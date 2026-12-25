@@ -62,6 +62,7 @@ class Worker:
         self.context = deque(maxlen=128)
         self.drafts = {}
         self.received = self.published = self.started = None
+        self.probing = self.probed = False
         self.next_request = 0
         self.pending = self.pending_final = False
         self.obsolete = False
@@ -73,9 +74,11 @@ class Worker:
             return self.error
         if not self.active:
             return 'Stopped'
+        if self.probing:
+            return 'Testing model'
         if self.started is not None:
             return 'Generating'
-        return 'Queued' if self.pending else 'Listening'
+        return 'Queued' if self.pending else 'Waiting for speech'
 
     def health(self):
         now = self.clock()
@@ -88,6 +91,7 @@ class Worker:
 
     def stop(self, error=''):
         self.active = self.pending = self.pending_final = False
+        self.probing = self.probed = False
         self.started = None
         self.error = error
         self.drafts.clear()
@@ -148,6 +152,14 @@ class Worker:
             messages.append(dict(role='user', content=f'{feed} (unfinished): {text[-16000:]}'))
         return messages
 
+    def can_probe(self):
+        return self.active and self.started is None and not self.pending and self.clock() >= self.next_request
+
+    def probe(self):
+        if self.can_probe():
+            self.probing, self.probed = True, False
+            self.request([dict(role='user', content='Connection test. Reply with OK.')], None)
+
     def tick(self, capture=None):
         if not self.active:
             return
@@ -163,12 +175,15 @@ class Worker:
             return
         self.pending_final = False
         self.obsolete = False
+        self.inflight = self.drafts.copy()
+        self.request(self.messages(), capture)
+
+    def request(self, messages, capture):
+        now = self.clock()
         self.started = now
         self.next_request = now + self.spec['interval_ms'] / 1000
-        self.inflight = self.drafts.copy()
-        messages = self.messages()
         try:
-            if 'capture' in self.spec:
+            if not self.probing and 'capture' in self.spec:
                 image = capture(self)
                 if not self.active or self.started != now:
                     return
@@ -207,7 +222,9 @@ class Worker:
     def complete(self, text):
         self.started = None
         self.inflight.clear()
-        if not self.obsolete:
+        if self.probing:
+            self.probing, self.probed = False, True
+        elif not self.obsolete:
             self.published = self.clock()
             self.context.append(dict(role='assistant', content=text))
             self.publish(text)

@@ -216,6 +216,15 @@ class WorkspacePanel(ConversationPanel):
         checks = card(layout)
         label(checks, 'Session checks', 'heading')
         diagnostics = label(checks, '')
+        label(checks, 'Test idle workers with a short request to each approved model. The test sends no role, '
+              'conversation, briefing or image.', 'muted')
+
+        def probe():
+            for worker in self.workers.items.values():
+                worker.probe()
+            refresh()
+
+        test_models = self.button(line(checks), 'Test idle models', probe)
         label(checks, 'Speak or play a short sample. Check that the transcript age resets and a worker replies. '
               'If a source stalls, stop it and start it again.', 'muted')
         layout.addStretch()
@@ -231,6 +240,7 @@ class WorkspacePanel(ConversationPanel):
             disable_mic.setEnabled(not desktop.microphone_requested_muted)
             enable_system.setEnabled(ready and self.workers.subscribed('system') and system.voice is None)
             disable_system.setEnabled(system.voice is not None)
+            test_models.setEnabled(ready and any(w.can_probe() for w in self.workers.items.values()))
             lines = []
             if not ready:
                 lines.append('Check Stop and paused permissions.')
@@ -239,6 +249,8 @@ class WorkspacePanel(ConversationPanel):
             for worker in self.workers.items.values():
                 info = worker.health()
                 lines.append(f"{info['name']} · {info['status']} · reply: {ago(info['output_ms_ago'])}")
+                if worker.probed:
+                    lines.append('  Model test passed')
                 for source in info['feeds']:
                     if worker.active and feeds[source]['status'] != 'Listening':
                         lines.append(f"  {source}: {feeds[source]['status']}")

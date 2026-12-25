@@ -1,9 +1,15 @@
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 import os
+from threading import Thread
+import time
 import unittest
 from unittest.mock import Mock, patch
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 os.environ.setdefault('QTWEBENGINE_DISABLE_SANDBOX', '1')
+
+from PySide6.QtWidgets import QApplication
 
 from worker_model import answer
 from workspace_agents import Worker, worker_spec
@@ -65,3 +71,61 @@ class WorkerTests(unittest.TestCase):
         for extra in [dict(server='elsewhere'), dict(mouse_write=True), dict(capture={'monitor': 0})]:
             with self.assertRaises(ValueError):
                 worker_spec(dict(name='A', prompt='B', **extra))
+
+    def test_idle_model_test_sends_no_context_or_capture_and_keeps_queued_speech(self):
+        app = QApplication.instance() or QApplication([])
+        requests = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                requests.append(json.loads(self.rfile.read(int(self.headers['Content-Length']))))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"choices":[{"message":{"content":"OK"}}]}')
+
+            def log_message(self, *args):
+                pass
+
+        server = self.enterContext(ThreadingHTTPServer(('127.0.0.1', 0), Handler))
+        thread = Thread(target=server.serve_forever, kwargs=dict(poll_interval=0.05))
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        self.enterContext(patch.dict(os.environ, LLAMA_SERVER_URL=f'http://127.0.0.1:{server.server_port}',
+                                     no_proxy='127.0.0.1'))
+        w = Worker(dict(name='Notes', prompt='Private role', model='example',
+                        capture=dict(monitor=0, region=[1, 2, 30, 40])), clock=lambda: self.now)
+        w.start()
+        w.briefing('Private briefing')
+        w.receive('mic', speech('Private speech'))
+        w.tick(lambda _: 'data:image/png;base64,sample')
+        process = w.process
+        self.addCleanup(process.waitForFinished, 2000)
+        self.addCleanup(w.stop)
+
+        def wait_for_reply():
+            deadline = time.monotonic() + 5
+            while w.started is not None and time.monotonic() < deadline:
+                app.processEvents()
+                time.sleep(0.01)
+            self.assertIsNone(w.started)
+            self.assertFalse(w.error, w.error)
+
+        wait_for_reply()
+        self.assertEqual(requests[0]['model'], 'example')
+        self.assertNotIn('tools', requests[0])
+        self.assertEqual(requests[0]['messages'][-1]['content'][0]['type'], 'image_url')
+        self.assertFalse(w.can_probe())
+        self.now = 2
+        w.probe()
+        w.receive('mic', speech('Next turn', key='two'))
+        wait_for_reply()
+        self.assertTrue(w.probed and w.pending)
+        message, = requests[1]['messages']
+        self.assertEqual(message['role'], 'user')
+        self.assertIsInstance(message['content'], str)
+        self.assertNotIn('Private', str(requests[1]))
+        self.assertEqual([m['content'] for m in w.messages()],
+                         ['Private role', 'Private briefing', 'mic: Private speech', 'OK', 'mic: Next turn'])
+        self.assertEqual([m['text'] for m in w.history.latest()[0]], ['Private briefing', 'OK'])
+        self.assertEqual(w.health()['output_ms_ago'], 2000)
