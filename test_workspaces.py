@@ -220,6 +220,27 @@ class WorkspaceTests(unittest.TestCase):
         self.assertFalse(d.conversation_history or d.take_typed_messages())
         self.assertEqual(window.width(), 480)
 
+    def test_permission_prompt_preserves_workspace_edits_until_cancelled(self):
+        window = self.window()
+        panel = window.workspace_panel
+        panel.toggle.click()
+        for new in (True, False):
+            panel.edit(new=new)
+            panel.scroll.findChild(QLineEdit).setText('Unfinished')
+            panel.scroll.findChild(QPlainTextEdit).setPlainText('Make a timer\nwith a graph')
+            request = self.bridge.permissions.propose([Terms('capture')])
+            window.permission_panel.refresh()
+            self.assertIs(window.panels.active, window.permission_panel)
+            self.bridge.permissions.decide(request, [])
+            window.permission_panel.refresh()
+            panel.toggle.click()
+            self.assertIs(window.panels.active, panel)
+            self.assertEqual(panel.scroll.findChild(QLineEdit).text(), 'Unfinished')
+            self.assertEqual(panel.scroll.findChild(QPlainTextEdit).toPlainText(), 'Make a timer\nwith a graph')
+            next(b for b in panel.scroll.findChildren(QPushButton) if b.text() == 'Cancel').click()
+            self.assertIsNone(panel.scroll.findChild(QLineEdit))
+        self.assertFalse(self.store.names())
+
     def test_switch_discards_web_channel_queues_and_composer(self):
         window = self.window()
         d = self.desktop

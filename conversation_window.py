@@ -558,6 +558,7 @@ def create_conversation_window(history: ConversationHistory, settings: object,
 
         def reset_workspace(self, name, tasks, enabled):
             self.panels.dismiss()
+            self.workspace_panel.clear_page()
             history.clear()
             # Replace the document and its WebChannel together, including queued navigation.
             self._load_history()

@@ -14,8 +14,17 @@ class WorkspacePanel(ConversationPanel):
         super().__init__(overlay, 'Workspaces')
         self.store = store
         self.heading = label(self.navigation, 'Workspaces', 'title')
+        self.editing = False
+
+    def clear_page(self):
+        self.editing = False
+        old = self.scroll.takeWidget()
+        if old is not None:
+            old.hide()
+            old.deleteLater()
 
     def page(self, title):
+        self.clear_page()
         self.heading.setText(title)
         body = QWidget()
         layout = QVBoxLayout(body)
@@ -23,10 +32,6 @@ class WorkspacePanel(ConversationPanel):
         layout.setSpacing(12)
         self.error = label(layout, '', 'warning')
         self.error.hide()
-        old = self.scroll.takeWidget()
-        if old is not None:
-            old.hide()
-            old.deleteLater()
         self.scroll.setWidget(body)
         self.scroll.verticalScrollBar().setValue(0)
         return layout
@@ -48,7 +53,13 @@ class WorkspacePanel(ConversationPanel):
         button.clicked.connect(click)
         return button
 
-    def open(self, notice=''):
+    def open(self):
+        # A permission prompt can temporarily replace the editor in the shared overlay.
+        if not self.editing:
+            self.overview()
+        self.overlay.present(self)
+
+    def overview(self, notice=''):
         layout = self.page('Workspaces')
         current = self.store.current
         if notice:
@@ -77,10 +88,10 @@ class WorkspacePanel(ConversationPanel):
             choices.currentRowChanged.connect(lambda index: load.setEnabled(index >= 0))
             load.setEnabled(False)
         layout.addStretch()
-        self.overlay.present(self)
 
     def edit(self, *, new):
         layout = self.page('New workspace' if new else 'Save workspace')
+        self.editing = True
         box = card(layout)
         current = {} if new else self.store.current or {}
         label(box, 'Workspace name', 'heading')
@@ -107,7 +118,7 @@ class WorkspacePanel(ConversationPanel):
                 self.store.desktop.switch_workspace(title, new_brief=text)
             else:
                 self.store.save(title, text)
-                self.open(f'Saved {title}.' if current.get('name') == title else f'Saved {title}. Open it below to switch.')
+                self.overview(f'Saved {title}.' if current.get('name') == title else f'Saved {title}. Open it below to switch.')
 
         self.actions(box, 'Create and open' if new else 'Save', submit)
         layout.addStretch()
@@ -129,6 +140,6 @@ class WorkspacePanel(ConversationPanel):
 
     def actions(self, box, title, action):
         row = line(box)
-        self.button(row, 'Cancel', self.open)
+        self.button(row, 'Cancel', self.overview)
         row.addStretch()
         self.button(row, title, action, 'approve')
