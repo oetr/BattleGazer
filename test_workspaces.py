@@ -274,6 +274,23 @@ class WorkspaceTests(unittest.TestCase):
         self.desktop.switch_workspace('Blank')
         self.assertTrue(self.send('task_list', generation=self.bridge.generation, arguments={})['ok'])
 
+    def test_focus_honors_a_pending_batch_stop_without_blocking_new_work(self):
+        self.prepare_session()
+        self.desktop.switch_workspace('Live', new_brief='')
+        b = self.bridge
+        worker = b.workers.configure(dict(name='Helper', prompt='Suggest'))
+        b.workers.start(worker)
+        old = b.generation
+        b.cancelled.set()  # The socket signals Stop before dispatching it to Qt.
+        b.set_focus(True)
+        self.assertFalse(worker.active)
+        self.assertTrue(self.send('resume_tools', generation=old)['cancelled'])
+        b.workers.start(worker)
+        self.assertTrue(self.send('stop_all_tools', generation=old)['cancelled'])
+        b.set_focus(False)
+        self.assertTrue(worker.active)
+        self.assertTrue(self.send('task_list', generation=b.generation, arguments={})['ok'])
+
     def test_terminal_tool_events_survive_pause_and_stop_but_not_reopening(self):
         window = self.window()
         d = self.desktop

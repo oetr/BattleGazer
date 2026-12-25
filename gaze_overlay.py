@@ -558,6 +558,12 @@ class DesktopControlBridge(QObject):
         if not self.workspace or self.profile is not ToolProfile.DESKTOP or self.stopped:
             raise ValueError('Focus requires an active desktop workspace')
         with self.lock:
+            if self.cancelled.is_set() and not self.permissions.paused:
+                # The socket may have signalled Stop before Qt receives it. Finish the
+                # stop here: both that command and its paired Resume will become stale.
+                if not self.stop_tools():
+                    raise RuntimeError('Input release pending. Try changing Focus again in a moment.')
+                self.cancelled = Event()
             self.focus = enabled
             self.generation = uuid.uuid4().hex
             self.permission_cutoff = time.monotonic_ns()
