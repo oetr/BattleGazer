@@ -199,6 +199,7 @@ class Task:
     usage: dict = field(default_factory=dict)
     display_text: str | None = None
     event_hops: int = 0
+    scope: object = None
 
     @property
     def kind(self):
@@ -356,6 +357,13 @@ class TaskManager:
             self._events = EventQueue(self.privacy.scope)
         return self._events
 
+    def local_only(self, owner):
+        # A task can retain arbitrary globals, detector history and other tasks' mail.
+        # Only a fresh runtime, not a revision or a new grant, starts a new lifetime.
+        task = self.tasks.get(owner)
+        return task is not None and task.scope is not None and (
+            self.privacy.private or task.scope is not self.privacy.scope)
+
     def prepare(self, task):
         validate_spec(task.spec, self.profile, self.python_enabled)
         if "press" in task.spec and any("press" in t.spec and t.id != task.id for t in self.tasks.values()):
@@ -364,6 +372,8 @@ class TaskManager:
             source = self.tasks.get(task.spec["source_id"])
             if source is None or source.kind == "custom_python":
                 raise ValueError("Choose a built-in task as the event source")
+            if not self.privacy.private and self.local_only(source.id) and not self.local_only(task.id):
+                raise ValueError('Focus task events are local only')
             task.source_sequence = source.sequence
             task.source_revision = source.contract_revision
         if task.kind in WATCHERS and task.detector is None:
@@ -378,6 +388,8 @@ class TaskManager:
                     del self.keys[old.key]
                     self.retired_keys.append(old.key)
         if new is not None:
+            if old is None:
+                new.scope = self.privacy.scope
             self.tasks[new.id] = new
 
     def start(self, spec, key=None):
@@ -451,6 +463,12 @@ class TaskManager:
         self.changed(old, task)
         return task
 
+    def summary(self, task):
+        item = dict(id=task.id, revision=task.revision, kind=task.kind, name=task.spec.get('name', task.kind))
+        if self.local_only(task.id):
+            item['local_only'] = True
+        return item
+
     def list_tasks(self, args):
         query = args.get('query', '').casefold()
         include = args.get('include', LIST_SECTIONS)
@@ -460,7 +478,10 @@ class TaskManager:
         items = []
         now = self.clock()
         for task in matches[offset:offset + limit]:
-            item = dict(id=task.id, revision=task.revision, kind=task.kind, name=task.spec.get('name', task.kind))
+            item = self.summary(task)
+            items.append(item)
+            if item.get('local_only'):
+                continue
             if 'details' in include:
                 item.update(task.describe(now))
                 item.pop('permissions')
@@ -474,7 +495,6 @@ class TaskManager:
                     item['event_types'] = list(NATIVE_EVENTS[task.kind])
                 if 'interface' in task.spec:
                     item['untrusted_interface'] = task.spec['interface']
-            items.append(item)
         result = dict(tasks=items, total=len(matches), dropped=self.events.dropped)
         if offset + limit < len(matches):
             result['next_offset'] = offset + limit
@@ -487,12 +507,14 @@ class TaskManager:
         if name == "task_start":
             task = self.start(**args)
         elif name == 'task_update':
+            if self.local_only(args['id']) and args['change'].get('action') in ('pause', 'resume'):
+                raise ValueError('Pause or resume Focus tasks in Tasks')
             task = self.update(args["id"], args["revision"], args["change"])
             if task is None:
                 return dict(id=args["id"], removed=True)
         else:
             raise ValueError('Messaging requires the desktop task runtime')
-        return task.describe(self.clock())
+        return self.summary(task) if self.local_only(task.id) else task.describe(self.clock())
 
     def suspend(self):
         self._events = EventQueue(self.privacy.scope)
@@ -543,7 +565,8 @@ class TaskManager:
         task.sequence += 1
         task.last_event = dict(task=task.id, revision=task.revision, sequence=task.sequence,
                                event=event, at=task.updated, **measurements)
-        self.events.push(self.clock(), task.spec.get("delivery", "local"), task.last_event)
+        if not self.local_only(task.id):
+            self.events.push(self.clock(), task.spec.get("delivery", "local"), task.last_event)
 
     def tick(self, task, now):
         if task.kind == "countdown" and task.seconds(now) >= task.spec["duration_ms"] / 1000:

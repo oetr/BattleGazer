@@ -150,7 +150,8 @@ class WorkspacePanel(ConversationPanel):
         label(box, 'Focus · main agent off' if focus else 'Main agent · Focus off', 'heading')
         label(box, 'Focus cancels the main turn and blocks chat and tools. Approved workers and layout scripts continue. '
               'On exit, audio reconnects and workers return to pre-Focus context. Focus replies stay out of '
-              'the main agent’s tools. Screenshots and live feeds exclude worker windows.', 'muted')
+              'the main agent’s tools. Existing tasks keep their state local until recreated or the workspace '
+              'is reloaded. Screenshots and live feeds exclude worker windows.', 'muted')
         row = line(box)
         self.button(row, 'Leave Focus' if focus else 'Enter Focus', lambda: self.focus(not focus), 'approve')
         self.button(row, 'Audio and preflight', self.preflight)

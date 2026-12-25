@@ -242,8 +242,9 @@ class Rate:
 
 
 class MessageBus:
-    def __init__(self, clock=time.monotonic, on_ready=None, *, authority=None):
+    def __init__(self, clock=time.monotonic, on_ready=None, *, authority=None, local_only=None):
         self.on_ready = on_ready
+        self.local_only = local_only
         self.clock = clock
         self.graph = object()
         self.authority = authority
@@ -392,6 +393,9 @@ class MessageBus:
         else:
             targets = targets.values()
         recipients = len(targets)
+        if self.local_only:
+            local = self.local_only(sender)
+            targets = tuple(r for r in targets if self.local_only(r.recipient) == local)
         if dispatch:
             if dispatch.graph is not self.graph or any(
                     r not in self.approved or self.approved[r] > dispatch.epoch for r in dispatch.sources):

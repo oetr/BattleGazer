@@ -526,6 +526,50 @@ class WorkspaceTests(unittest.TestCase):
         self.assertFalse(tasks.read_mail(clock.id))
         self.assertFalse(self.send('take_permission_events', generation=b.generation)['events'])
 
+    def test_retained_script_state_stays_local_until_a_fresh_runtime(self):
+        from concurrent.futures import Future
+        self.prepare_session()
+        d, b = self.desktop, self.bridge
+        d.switch_workspace('Live', new_brief='')
+        tasks = d.tasks
+        spec = dict(kind='custom_python', hook='on_tick', delivery='immediate', code='def on_tick(ctx): return {}')
+        task = tasks.start(spec, key='helper')
+        clock = tasks.start(dict(kind='clock'))
+        for owner in (task.id, clock.id):
+            req = tasks.request_access(owner, [])
+            b.permissions.decide(req, req.terms)
+        for target in (clock.id, AGENT):
+            tasks.request_link(dict(sender=task.id, recipient=target, delivery='inbox' if target == AGENT else 'local'))
+            tasks.decide_link(next(reversed(tasks.links)), True)
+        b.set_focus(True)
+        late = Future()
+        with unittest.mock.patch.object(tasks.pool, 'submit', return_value=late):
+            tasks.schedule_callback(task, tasks.clock())
+        b.set_focus(False)
+        late.set_result(dict(state={'text': 'private'}, event='private'))
+        tasks.collect_callbacks()
+        self.assertEqual(task.state, {'text': 'private'})
+        task = tasks.update(task.id, 1, dict(action='hide'))
+        tasks.emit(task, 'derived')
+        tasks.send_outbox(task, [dict(id=target, message=task.state) for target in (clock.id, AGENT)])
+        self.assertEqual(tasks.read_mail(clock.id)[0]['data'], {'text': 'private'})
+        self.assertFalse(tasks.read_mail(AGENT))
+        self.assertFalse(self.send('take_task_events', generation=b.generation)['events'])
+        self.assertFalse(self.send('permission_status', arguments=dict(recipient=task.id))['ok'])
+        listing = tasks.execute('task_list', dict(query=task.id))
+        self.assertFalse(listing['links'])
+        entry, = listing['tasks']
+        self.assertTrue(entry['local_only'])
+        self.assertFalse({'status', 'metrics', 'permissions', 'mailbox', 'failed', 'last_update'} & entry.keys())
+        self.assertEqual(tasks.execute('task_start', dict(spec=spec, key='helper')), entry)
+        with self.assertRaisesRegex(ValueError, 'local only'):
+            tasks.start(dict(spec, hook='on_event', source_id=clock.id, code='def on_event(ctx): return {}'))
+        self.store.save('Live', '')
+        d.switch_workspace('Live')
+        fresh = d.tasks.tasks[task.id]
+        self.assertFalse(fresh.state)
+        self.assertEqual(d.tasks.execute('task_list', dict(query=task.id))['tasks'][0]['status'], 'suspended')
+
     def test_focus_does_not_replay_keyboard_or_mouse_events_to_main(self):
         self.prepare_session()
         self.desktop.switch_workspace('Live', new_brief='')

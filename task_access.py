@@ -62,8 +62,11 @@ def contracts(task):
 
 
 class TaskAccess:
+    def new_bus(self):
+        return MessageBus(self.clock, self.mail_ready, authority=self.permissions.authority, local_only=self.local_only)
+
     def init_messaging(self):
-        self.bus = MessageBus(self.clock, self.mail_ready, authority=self.permissions.authority)
+        self.bus = self.new_bus()
         self.links = {}
         self.routes = {}
         self.deferred = []
@@ -74,6 +77,9 @@ class TaskAccess:
         bridge = self.desktop.control_bridge
         self.permissions = bridge.permissions
         self.privacy = self.permissions.privacy
+        for task in self.tasks.values():
+            if task.scope is None:  # Staged definitions have never run.
+                task.scope = self.privacy.scope
         self.init_messaging()
         self.permissions.refresh_links = self.refresh_links
         self.permissions.current = self.current_request
@@ -134,6 +140,8 @@ class TaskAccess:
     def request_link(self, args):
         sender = self.resolve(args['sender'])
         route = Route.parse(dict(args, sender=sender, recipient=self.resolve(args['recipient'], sender)))
+        if self.local_only(sender) or self.local_only(route.recipient):
+            raise ValueError('Focus task links are local only')
         if route.event and route.event not in NATIVE_EVENTS.get(self.tasks[sender].kind, ()):
             raise ValueError('Choose an event from the sending task’s event_types')
         route = self.ensure_route(route)
@@ -160,8 +168,8 @@ class TaskAccess:
         if self.privacy.private:
             raise ValueError('Main agent unavailable in Focus')
         target = self.resolve(args['id'], AGENT) if 'id' in args else None
-        if target == AGENT:
-            raise ValueError('Choose a task recipient')
+        if target == AGENT or self.local_only(target):
+            raise ValueError('Choose a public task recipient')
         item = dict(args, id=target) if target else args
         key = item.get('key')
         self.expire_deferred()
@@ -232,7 +240,7 @@ class TaskAccess:
             if owner is None or owner in (route.sender, route.recipient):
                 self.unlink(route)
         if owner is None:
-            self.bus = MessageBus(self.clock, self.mail_ready, authority=self.permissions.authority)
+            self.bus = self.new_bus()
 
     def apply_saved_access(self):
         for task in self.tasks.values():

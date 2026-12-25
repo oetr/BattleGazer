@@ -231,7 +231,8 @@ class LayerTasks(TaskAccess, TaskManager):
         result = super().execute(name, args)
         include = args.get('include', LIST_SECTIONS)
         if 'permissions' in include:
-            items = {item['id']: item for item in result.get('tasks', [result]) if not item.get('removed')}
+            items = {item['id']: item for item in result.get('tasks', [result])
+                     if not item.get('removed') and not item.get('local_only')}
             for item in items.values():
                 item['permissions'] = []
             for (who, kind), grant in self.permissions.grants.items():
@@ -244,16 +245,16 @@ class LayerTasks(TaskAccess, TaskManager):
             task = self.tasks[result['id']]
             if previous.get(task.id) != task.contract_revision:
                 self.request_access(task.id, [])
-        if name != 'task_list' and (request := self.permissions.pending.get(result['id'])):
+        if name != 'task_list' and not result.get('local_only') and (request := self.permissions.pending.get(result['id'])):
             result['pending'] = request.id
         if name == "task_list":
             if 'links' in include:
-                owners = {item['id'] for item in result['tasks']}
+                owners = {item['id'] for item in result['tasks'] if not item.get('local_only')}
                 result['links'] = [r.describe(active) for r, active in self.links.items()
                                    if r.sender in owners or r.recipient in owners]
             if 'messages' in include:
                 for item in result['tasks']:
-                    if box := self.bus.boxes.get(item['id']):
+                    if not item.get('local_only') and (box := self.bus.boxes.get(item['id'])):
                         item['mailbox'] = box.stats(self.clock())
             if args.get("windows"):
                 result["windows"] = list_windows()

@@ -153,13 +153,14 @@ class DesktopAccess:
         if unavailable:
             p.withdraw(unavailable, 'Unavailable')
 
-    def event_queue(self):
+    def event_queue(self, owner):
         b = self.bridge
-        if b.tasks and not self.store.paused and not b.stopped and not b.cancelled.is_set():
+        if (b.tasks and not self.store.paused and not b.stopped and not b.cancelled.is_set()
+                and not b.focus and not b.tasks.local_only(owner)):
             return b.tasks.events
 
     def status_changed(self, owner, revision, kind, event):
-        if queue := self.event_queue():
+        if queue := self.event_queue(owner):
             changes = queue.permission_changes.setdefault((owner, revision), {})
             # Keep the latest explicit edit even if the device expires before
             # delivery. Reconciliation supplies the current state separately.
@@ -167,7 +168,7 @@ class DesktopAccess:
                 changes[kind] = event
 
     def decision(self, request, event, *, rejected=()):
-        if (queue := self.event_queue()) and self.store.current(request):
+        if (queue := self.event_queue(request.owner)) and self.store.current(request):
             outcomes = {t.kind: 'rejected' if t.kind in rejected else self.store.state(request.owner, t.kind)
                         for t in request.terms}
             queue.decisions.append(dict(task=request.owner, event='permission_decision', request=request.id,
@@ -188,6 +189,10 @@ class DesktopAccess:
         owner = args.get('recipient', AGENT)
         if not isinstance(owner, str):
             raise ValueError('Expected recipient id')
+        if owner != AGENT:
+            tasks = self.bridge.tasks
+            if not tasks or owner not in tasks.tasks or tasks.local_only(owner):
+                raise PermissionError('Choose a current public task recipient')
         if name == 'permission_status':
             state = p.health(owner)
             state['held'] = self.held(owner)
