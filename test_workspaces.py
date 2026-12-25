@@ -9,7 +9,7 @@ from unittest.mock import Mock
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 os.environ.setdefault('QTWEBENGINE_DISABLE_SANDBOX', '1')
 from PySide6.QtCore import QEvent, QSettings
-from PySide6.QtWidgets import QApplication, QCheckBox, QLineEdit, QListWidget, QPlainTextEdit, QPushButton
+from PySide6.QtWidgets import QApplication, QCheckBox, QLabel, QLineEdit, QListWidget, QPlainTextEdit, QPushButton
 
 from conversation_window import ConversationHistory, create_conversation_window
 from desktop_control import CANVAS_Z, monitor_layout
@@ -1221,6 +1221,9 @@ def on_frame(ctx):
         for worker in allowed:
             w.start(worker, delegated=True)
             self.assertTrue(worker.active)
+        w.link('A', 'B')
+        panel.roster()
+        self.assertTrue(any('forwards to: B' in label.text() for label in panel.scroll.widget().findChildren(QLabel)))
         self.assertFalse(w.system.voice or self.bridge.permissions.get(AGENT, 'microphone'))
         for name, changes in [('other', dict(backend='local')), ('call', dict(feeds=['system'])),
                               ('screen', dict(capture=dict(monitor=0, region=[1, 1, 8, 8])))]:

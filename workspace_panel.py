@@ -167,7 +167,6 @@ class WorkspacePanel(ConversationPanel):
         if not self.workers.items:
             label(layout, 'Ask the main agent to propose workers. Review them individually here or delegate '
                   'management once for this workspace session.', 'muted')
-        names = {w.owner: name for name, w in self.workers.items.items()}
         rows = {worker: (worker.active, self.worker_card(layout, worker)) for worker in self.workers.items.values()}
         layout.addStretch()
 
@@ -180,8 +179,8 @@ class WorkspacePanel(ConversationPanel):
                 text = info['status']
                 if worker.active:
                     text += f" · last input: {ago(info['received_ms_ago'])} · reply: {ago(info['output_ms_ago'])}"
-                    if targets := self.workers.targets(worker.owner):
-                        text += ' · forwards to: ' + ', '.join(names[t] for t in targets)
+                    if targets := self.workers.forwards_to(worker):
+                        text += ' · forwards to: ' + ', '.join(targets)
                 elif worker.last_stop and not worker.error:
                     text += ' · ' + worker.last_stop['reason']
                 status.setText(text)

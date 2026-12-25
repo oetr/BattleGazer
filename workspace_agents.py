@@ -488,6 +488,11 @@ class WorkspaceAgents:
         self.links.link(source.run, target.run, enabled)
         return dict(sender=sender, recipient=recipient, enabled=enabled)
 
+    def forwards_to(self, worker):
+        if not worker.delegated or not (targets := self.links.targets(worker.owner)):
+            return []
+        return [name for name, other in self.items.items() if other.owner in targets and other.delegated]
+
     def command(self, command, args):
         if not self.authority.enabled or self.bridge.focus:
             raise PermissionError('Main agent unavailable')
@@ -515,9 +520,8 @@ class WorkspaceAgents:
         extra = set(args) - {'name'}
         if command == 'worker_get' and extra <= {'offset'}:
             prompt, more = text_page(worker.spec['prompt'], args.get('offset', 0))
-            targets = self.links.targets(worker.owner)
             return dict(spec=dict(worker.spec, prompt=prompt), next_offset=more,
-                        forwards_to=[n for n, w in self.items.items() if w.owner in targets])
+                        forwards_to=self.forwards_to(worker))
         if command == 'worker_read' and extra <= {'reply', 'offset'}:
             if worker.context_grant is not self.delegation:
                 raise PermissionError('Read replies only from workers started under this delegation')
