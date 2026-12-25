@@ -100,6 +100,7 @@ class VoiceInput:
         self._request_generation = request_generation
         self._discarded_transcription_ids: set[str] = set()
         self._transcription_drafts: dict[str, tuple[str, str]] = {}
+        self._draft_started_ns: dict[str, int] = {}
         self._paused_fragment: tuple[str, str] | None = None
         self._paused_had_draft = False
         self._paused_base_text = ""
@@ -239,9 +240,10 @@ class VoiceInput:
                     if self._transcription_drafts:
                         self._paused_had_draft = True
                         item_id, (draft_id, text) = next(reversed(self._transcription_drafts.items()))
-                        for stale_id in self._transcription_drafts:
+                        for stale_id, (identifier, _) in self._transcription_drafts.items():
                             if stale_id != item_id:
                                 self._discarded_transcription_ids.add(stale_id)
+                                self._draft_started_ns.pop(identifier, None)
                         if self._paused_fragment is not None:
                             event_id = self._paused_fragment[0]
                             if self._paused_continuation_item_id == item_id:
@@ -369,14 +371,22 @@ class VoiceInput:
             except Exception as exc:
                 self._log(f"voice state callback failed: {exc}")
 
-    def _notify_transcription(self, event: dict[str, object]) -> None:
+    def _notify_transcription(self, event: dict[str, object], *, observed_ns: int | None = None) -> None:
+        if observed_ns is None:
+            observed_ns = time.monotonic_ns()
         if event['status'] != 'clear':
             with self._diagnostic_lock:
                 self._last_transcript = time.monotonic()
                 self._awaiting_text = None
         with self._lock:
+            # A queued revision or final still belongs to the original utterance.
+            if event['status'] == 'draft':
+                observed_ns = self._draft_started_ns.setdefault(event['id'], observed_ns)
+            else:
+                observed_ns = self._draft_started_ns.pop(event['id'], observed_ns)
+            event = dict(event, _utterance_ns=observed_ns)
             if not self._for_main(event['id']):
-                event = dict(event, worker_only=True)
+                event['worker_only'] = True
                 if event['status'] == 'draft' and self._restart_for_main.is_set():
                     self._private_drafts.add(event['id'])
             if event['status'] in ('clear', 'final'):
@@ -509,6 +519,7 @@ class VoiceInput:
                   allow_paused: bool = False,
                   transcription_key: str | None = None,
                   clear_paused: bool = False) -> bool:
+        observed_ns = time.monotonic_ns()
         with self._lock:
             paused_session = (allow_paused and generation is not None
                               and generation == self._paused_source_generation)
@@ -553,7 +564,7 @@ class VoiceInput:
         self._notify_transcription({
             "type": "speech", "id": event_id,
             "status": "final", "text": text, "revision": revision,
-        })
+        }, observed_ns=observed_ns)
         self._log(f"queued speech event revision={revision}")
         return True
 

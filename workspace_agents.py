@@ -56,7 +56,7 @@ class Worker:
         self.history = ConversationHistory()
         self.window = None
         self.process = None
-        self.active = False
+        self.approved_ns = None
         self.error = ''
         self.brief = ''
         self.context = deque(maxlen=128)
@@ -67,6 +67,10 @@ class Worker:
         self.pending = self.pending_final = False
         self.obsolete = False
         self.inflight = {}
+
+    @property
+    def active(self):
+        return self.approved_ns is not None
 
     @property
     def status(self):
@@ -90,7 +94,8 @@ class Worker:
                     received_ms_ago=age(self.received), output_ms_ago=age(self.published))
 
     def stop(self, error=''):
-        self.active = self.pending = self.pending_final = False
+        self.approved_ns = None
+        self.pending = self.pending_final = False
         self.probing = self.probed = False
         self.started = None
         self.error = error
@@ -103,7 +108,7 @@ class Worker:
 
     def start(self):
         self.stop()
-        self.active = True
+        self.approved_ns = time.monotonic_ns()
         self.next_request = 0
 
     def publish(self, text, role='assistant'):
@@ -369,8 +374,11 @@ class WorkspaceAgents:
             worker.briefing(text)
 
     def receive(self, source, event):
+        # Qt can deliver speech after a Start, including a restart of the same worker.
+        utterance_ns = event.pop('_utterance_ns', 0)
         for worker in self.items.values():
-            worker.receive(source, event)
+            if worker.active and worker.approved_ns < utterance_ns:
+                worker.receive(source, event)
 
     def tick(self):
         if self.system.voice and not self.subscribed('system'):

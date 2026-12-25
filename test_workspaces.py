@@ -190,6 +190,55 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(self.send('read_input', arguments=dict(device='keyboard'))['events'], [])
         self.assertEqual(self.send('read_input', arguments=dict(device='mouse'))['events'], [('scroll', 1)])
 
+    def start_audio(self):
+        from voice_input import VoiceInput
+        d, b = self.desktop, self.bridge
+        d._refresh_voice_snapshot = Mock()
+        d.voice = VoiceInput(on_transcription=d.voice_updates.post)
+        d.microphone = Mock()
+        b.permissions.enable_microphone()
+        self.enterContext(unittest.mock.patch('workspace_audio.shutil.which', return_value='parec'))
+        self.enterContext(unittest.mock.patch('workspace_audio.QProcess'))
+        self.enterContext(unittest.mock.patch('workspace_audio.VoiceInput.start'))
+        self.addCleanup(b.workers.reset)
+        b.workers.system.start()
+        return b.workers.system
+
+    def test_worker_start_excludes_queued_and_overlapping_speech_on_both_feeds(self):
+        self.prepare_session()
+        d, workers = self.desktop, self.bridge.workers
+        d.switch_workspace('Live', new_brief='')
+        early, restarted, late = [workers.configure(dict(name=name, prompt=name, feeds=['mic', 'system']))
+                                  for name in ('Early', 'Restarted', 'Late')]
+        workers.start(early)
+        workers.start(restarted)
+        feed = self.start_audio()
+        for voice in (d.voice, feed.voice):
+            voice._finalize('Queued', event_id='one')
+            voice._notify_transcription(dict(type='speech', id='two', status='draft', text='Earlier'))
+
+        workers.stop(restarted)
+        workers.start(restarted)
+        workers.start(late)
+        d.application.processEvents()
+        for worker in (restarted, late):
+            self.assertFalse(worker.pending)
+            self.assertEqual(len(worker.messages()), 1)
+
+        for voice in (d.voice, feed.voice):
+            voice._notify_transcription(dict(type='speech', id='three', status='draft', text='New'))
+            voice._finalize('Earlier revised', event_id='two')
+        d.application.processEvents()
+        for worker in (early, restarted, late):
+            worker.send = Mock()
+            worker.tick()
+            messages = worker.send.call_args.args[0]['messages']
+            expected = ['mic (unfinished): New', 'system (unfinished): New']
+            if worker is early:
+                expected += ['mic: Queued', 'system: Queued', 'mic: Earlier revised', 'system: Earlier revised']
+            self.assertCountEqual([m['content'] for m in messages[1:]], expected)
+        self.assertEqual([e.text for e in d.voice.events_since(0)], ['Queued', 'Earlier revised'])
+
     def test_monitor_disconnect_does_not_interrupt_mic_or_replay_old_output(self):
         self.prepare_session()
         d, b = self.desktop, self.bridge
@@ -199,23 +248,20 @@ class WorkspaceTests(unittest.TestCase):
         b_worker = workers.configure(dict(name='Both', prompt='B', feeds=['mic', 'system']))
         workers.start(a)
         workers.start(b_worker)
-        feed = workers.system
-        with (unittest.mock.patch('workspace_audio.shutil.which', return_value='parec'),
-              unittest.mock.patch('workspace_audio.QProcess'), unittest.mock.patch('workspace_audio.VoiceInput')):
-            feed.start()
-            generation = feed.generation
-            callback = feed.process.finished.connect.call_args.args[0]
-            feed.deliver(generation, dict(id='one', status='final', text='Call audio'))
-            callback()
-            self.assertIn('disconnected', feed.health()['status'])
-            feed.start()
-            feed.deliver(generation, dict(id='two', status='final', text='Stale'))
-            workers.receive('mic', dict(id='one', status='final', text='My voice'))
-            self.assertEqual([m['content'] for m in a.messages()], ['A', 'mic: My voice'])
-            self.assertEqual([m['content'] for m in b_worker.messages()], ['B', 'system: Call audio', 'mic: My voice'])
-            b.set_enabled(False)
-            self.assertIsNone(feed.process)
-            self.assertFalse(a.active or b_worker.active)
+        feed = self.start_audio()
+        feed.voice._finalize('Call audio')
+        d.application.processEvents()
+        feed.voice._finalize('Stale')
+        feed.process.finished.connect.call_args.args[0]()
+        self.assertIn('disconnected', feed.health()['status'])
+        feed.start()
+        d.voice._finalize('My voice')
+        d.application.processEvents()
+        self.assertEqual([m['content'] for m in a.messages()], ['A', 'mic: My voice'])
+        self.assertEqual([m['content'] for m in b_worker.messages()], ['B', 'system: Call audio', 'mic: My voice'])
+        b.set_enabled(False)
+        self.assertIsNone(feed.process)
+        self.assertFalse(a.active or b_worker.active)
 
     def test_native_worker_capture_contract_is_fixed_and_revocable(self):
         self.prepare_session()
