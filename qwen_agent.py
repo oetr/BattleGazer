@@ -331,7 +331,7 @@ ACTION_TOOLS = [
     tool("desktop_state", "Get monitor-relative gaze and pointer positions, held_buttons (agent holds), "
          "and each monitor's id, width, height and desktop origin_x, origin_y (possibly negative). "
          "Use origins for multi-monitor live drawing. Pointer actions and screenshot crops stay monitor-relative."),
-    tool("mute_microphone", "Mute the BattleGazer microphone. Cannot unmute it."),
+    tool("mute_microphone", "Mute the microphone and any workspace system audio. Workers continue. Only the user can resume audio."),
     tool("set_conversation_geometry", "Move or resize the BattleGazer conversation window using native Qt geometry.", {
         "x": {"type": "integer"}, "y": {"type": "integer"},
         "width": {"type": "integer", "minimum": 480}, "height": {"type": "integer", "minimum": 400}},

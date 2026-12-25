@@ -247,6 +247,13 @@ class WorkspacePanel(ConversationPanel):
         desktop = self.store.desktop
         host = endpoint_host(os.environ.get('BATTLEGAZER_NEMOTRON_URL', DEFAULT_ASR_URL))
         label(layout, f'Transcription server · {host}. Enable only sources you have permission to share.', 'muted')
+        label(layout, 'Mute stops all audio capture. Workers finish queued work. Resume uses live audio only.', 'muted')
+
+        def toggle_audio():
+            desktop.set_audio_muted(not self.workers.audio_paused, desktop.microphone_request_generation + 1)
+            refresh()
+
+        toggle = self.button(line(layout), 'Mute all audio', toggle_audio)
         mic = card(layout)
         label(mic, 'Microphone', 'heading')
         label(mic, 'Shared with subscribed workers and, outside Focus, the main agent.', 'muted')
@@ -258,7 +265,7 @@ class WorkspacePanel(ConversationPanel):
             refresh()
 
         enable_mic = self.button(row, 'Enable microphone', lambda: mute(False))
-        disable_mic = self.button(row, 'Mute', lambda: mute(True))
+        disable_mic = self.button(row, 'Stop microphone', lambda: mute(True))
         row.addStretch()
         playback = card(layout)
         label(playback, 'System audio', 'heading')
@@ -292,9 +299,12 @@ class WorkspacePanel(ConversationPanel):
                 field.setText(f"{data['status']} · audio: {ago(data.get('audio_ms_ago'))} · "
                               f"transcript: {ago(data.get('transcript_ms_ago'))}")
             ready = not (self.bridge.stopped or self.bridge.cancelled.is_set() or self.bridge.permissions.paused)
-            enable_mic.setEnabled(ready and desktop.voice is not None and desktop.microphone_requested_muted)
+            paused = self.workers.audio_paused
+            toggle.setText('Resume audio' if paused else 'Mute all audio')
+            toggle.setEnabled(ready if paused else not desktop.microphone_requested_muted or system.voice is not None)
+            enable_mic.setEnabled(ready and not paused and desktop.voice is not None and desktop.microphone_requested_muted)
             disable_mic.setEnabled(not desktop.microphone_requested_muted)
-            enable_system.setEnabled(ready and self.workers.subscribed('system') and system.voice is None)
+            enable_system.setEnabled(ready and not paused and self.workers.subscribed('system') and system.voice is None)
             disable_system.setEnabled(system.voice is not None)
             test_models.setEnabled(ready and any(w.can_probe() for w in self.workers.items.values()))
             lines = []

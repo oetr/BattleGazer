@@ -364,6 +364,8 @@ class WorkspaceAgents:
         self.system = SystemFeed(self)
         self.delegation = None
         self.public_since_ns = 0
+        self.mic_since_ns = 0
+        self.resume_mic = False
 
     def set_focus(self, enabled):
         for worker in self.items.values():
@@ -403,6 +405,10 @@ class WorkspaceAgents:
                 raise PermissionError('Worker capture requires individual native review')
             if spec['backend'] not in grant['backends'] or not set(spec['feeds']).issubset(grant['feeds']):
                 raise PermissionError('Backend or feeds outside worker delegation')
+
+    @property
+    def audio_paused(self):
+        return self.resume_mic or self.system.muted
 
     def subscribed(self, source):
         return any(w.active and source in w.spec['feeds'] for w in self.items.values())
@@ -638,6 +644,7 @@ class WorkspaceAgents:
                 worker.window.hide()
 
     def suspend(self, reason='Stop all tools'):
+        self.resume_mic = False
         self.system.stop()
         for worker in list(self.items.values()):
             self.stop(worker, reason=reason)
@@ -645,6 +652,8 @@ class WorkspaceAgents:
     def reset(self, records=()):
         self.delegation = None
         self.public_since_ns = 0
+        self.mic_since_ns = 0
+        self.resume_mic = False
         self.system.stop()
         for worker in list(self.items.values()):
             self.remove(worker)

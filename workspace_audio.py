@@ -54,6 +54,8 @@ class SystemFeed(QObject):
         return self.voice.health() if self.voice else dict(status=self.error or 'Off')
 
     def start(self):
+        if self.workers.audio_paused:
+            raise ValueError('Resume audio before starting another source')
         self.stop()
         if not self.workers.subscribed('system'):
             raise ValueError('Start a worker subscribed to system audio first')

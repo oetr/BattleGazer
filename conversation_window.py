@@ -127,7 +127,7 @@ class ConversationHistory:
 
 def create_conversation_window(history: ConversationHistory, settings: object,
                                microphone_state: object,
-                               set_microphone_muted: object,
+                               set_audio_muted: object,
                                submit_message: object,
                                conversation_metadata: object | None = None,
                                set_agent_enabled: object | None = None,
@@ -597,6 +597,7 @@ def create_conversation_window(history: ConversationHistory, settings: object,
         def install_workspaces(self, store):
             from workspace_panel import WorkspacePanel
             self.workspace_panel = WorkspacePanel(store, self.panels)
+            self.workspace_panel.workers.system.changed.connect(self._refresh_audio)
             self.workspace_panel.toggle.setIcon(header_icon(18,
                 '<path d="M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z '
                 'M9 13h6m-3-3v6" fill="none" stroke="#a7e8dc" stroke-width="1.7" stroke-linecap="round"/>'))
@@ -666,12 +667,15 @@ def create_conversation_window(history: ConversationHistory, settings: object,
         def clown_vision_enabled(self) -> bool:
             return self.clown_vision_button.isChecked()
 
+        def _refresh_audio(self) -> None:
+            self.set_microphone_state(microphone_state())
+
         def _toggle_microphone(self) -> None:
             state = dict(microphone_state())
             generation = state.get("request_generation", 0)
             if isinstance(generation, bool) or not isinstance(generation, int):
                 generation = 0
-            set_microphone_muted(state.get("muted") is False, generation + 1)
+            set_audio_muted(state.get('audio_muted', state.get('muted')) is False, generation + 1)
 
         def _set_agent_enabled(self, enabled: bool) -> None:
             if set_agent_enabled is not None:
@@ -740,8 +744,8 @@ def create_conversation_window(history: ConversationHistory, settings: object,
                 self.web_bridge.pending_navigations.append(identifier)
 
         def set_microphone_state(self, state: Mapping[str, object]) -> None:
-            muted = state.get("muted") is True
-            action = "Enable microphone" if muted else "Mute microphone"
+            muted = state.get('audio_muted', state.get('muted')) is True
+            action = state.get('audio_action', 'Enable microphone' if muted else 'Mute microphone')
             self.microphone_button.setIcon(self.muted_icon if muted else self.microphone_icon)
             self.microphone_button.setToolTip(action)
             self.microphone_button.setAccessibleName(action)

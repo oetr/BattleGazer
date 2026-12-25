@@ -1902,7 +1902,7 @@ class OverlayApplication:
         profile = ToolProfile(getattr(args, "profile", ToolProfile.DESKTOP))
         self.conversation_window = create_conversation_window(
             self.conversation_history, self.conversation_settings,
-            self.current_microphone_state, self.set_microphone_muted,
+            self.current_microphone_state, self.set_audio_muted,
             self.submit_typed_message, lambda: dict(self.conversation_metadata_state),
             self.set_agent_enabled, screenshots_enabled=profile.allows_command("screenshot_monitor"),
         )
@@ -2086,6 +2086,8 @@ class OverlayApplication:
                 if device == 'gaze':
                     self.set_gaze_active(bool(grant))
                 else:
+                    if not grant and getattr(self.control_bridge, 'workspace', None):
+                        self.control_bridge.workers.resume_mic = False
                     self.set_microphone_muted(not grant)
                     if not grant and self.voice:
                         self.voice._clear_transcription_drafts()
@@ -2097,7 +2099,7 @@ class OverlayApplication:
         self._refresh_voice_snapshot()
 
     def current_microphone_state(self) -> dict[str, object]:
-        return {
+        state = {
             "muted": self.microphone_muted,
             "available": self.microphone_available,
             "status": self.microphone_status,
@@ -2106,6 +2108,18 @@ class OverlayApplication:
             "request_generation": self.microphone_request_generation,
             "pending": self.microphone_pending,
         }
+        if hasattr(self, 'workspaces') and self.control_bridge.workspace:
+            workers = self.control_bridge.workers
+            system = workers.system
+            state['audio_muted'] = self.microphone_requested_muted and (system.voice is None or system.muted)
+            if workers.audio_paused:
+                sources = ['microphone'] if workers.resume_mic else []
+                if system.muted:
+                    sources.append('system audio')
+                state['audio_action'] = 'Resume ' + ' and '.join(sources)
+            elif not state['audio_muted']:
+                state['audio_action'] = 'Mute all audio'
+        return state
 
     def _apply_voice_update(self, update: object) -> None:
         if not isinstance(update, dict):
@@ -2130,8 +2144,15 @@ class OverlayApplication:
                 self.microphone_status = "Muted" if self.microphone_muted else status
             self.conversation_window.set_microphone_state(self.current_microphone_state())
             return
-        if self.control_bridge.permissions.get(AGENT, 'microphone'):
-            self.control_bridge.workers.receive('mic', update)
+        bridge = self.control_bridge
+        if (bridge.workspace and (self.microphone_requested_muted or
+                                  update.get('_utterance_ns', 0) <= bridge.workers.mic_since_ns)):
+            # Clear any unfinished chat bubble without retracting accepted worker input.
+            if update.get('status') == 'clear' and not bridge.focus and not update.get('worker_only'):
+                self.conversation_event({'event': update})
+            return
+        if bridge.permissions.get(AGENT, 'microphone'):
+            bridge.workers.receive('mic', update)
             if not self.control_bridge.focus and not update.get('worker_only'):
                 self.conversation_event({"event": update})
 
@@ -2181,6 +2202,26 @@ class OverlayApplication:
     def microphone_requested_muted(self) -> bool:
         return getattr(self, "_microphone_requested_muted", self.microphone_muted)
 
+    def set_audio_muted(self, muted: bool, generation: int) -> dict[str, object]:
+        """The native toggle resumes only sources that were live at global mute."""
+        if type(muted) is not bool or type(generation) is not int or generation <= self.microphone_request_generation:
+            return self.current_microphone_state()
+        bridge = self.control_bridge
+        if bridge.workspace:
+            workers = bridge.workers
+            if muted:
+                workers.resume_mic |= not self.microphone_requested_muted
+                workers.system.set_muted(True)
+            elif workers.audio_paused:
+                if bridge.stopped or bridge.cancelled.is_set() or bridge.permissions.paused:
+                    return self.current_microphone_state()
+                mic, workers.resume_mic = workers.resume_mic, False
+                workers.system.set_muted(False)
+                if not mic or not bridge.permissions.get(AGENT, 'microphone'):
+                    self.microphone_request_generation = generation
+                    return self.current_microphone_state()
+        return self.set_microphone_muted(muted, generation)
+
     def set_microphone_muted(self, muted: bool, generation: int | None = None) -> dict[str, object]:
         if not isinstance(muted, bool):
             raise ValueError("muted must be a boolean")
@@ -2192,6 +2233,8 @@ class OverlayApplication:
         if generation < self.microphone_request_generation:
             return self.current_microphone_state()
         if not muted:
+            if hasattr(self, 'workspaces') and self.control_bridge.workers.audio_paused:
+                return self.current_microphone_state()
             p = self.control_bridge.permissions
             if self.control_bridge.stopped:
                 return self.current_microphone_state()
@@ -2216,12 +2259,20 @@ class OverlayApplication:
             if getattr(self, "voice", None) is not None:
                 self.voice.set_microphone_available(False)
         self.microphone_request_generation = generation
-        if muted and hasattr(self, 'workspaces'):
-            self.control_bridge.workers.clear_drafts('mic')
+        workspace = hasattr(self, 'workspaces') and self.control_bridge.workspace
+        if workspace:
+            workers = self.control_bridge.workers
+            if muted or self.microphone_requested_muted:
+                workers.mic_since_ns = time.monotonic_ns()
+            if muted:
+                workers.cut_audio('mic')
         self._microphone_requested_muted = muted
         voice = getattr(self, "voice", None)
         if voice is not None:
-            voice.set_muted(muted, generation)
+            if muted and workspace:
+                voice.set_muted(True, generation, discard=True)
+            else:
+                voice.set_muted(muted, generation)
         self.microphone_pending = self.microphone_muted != muted
         if not self.microphone_pending:
             self.microphone_status = "Muted" if muted else (
@@ -2231,7 +2282,7 @@ class OverlayApplication:
         return self.current_microphone_state()
 
     def mute_microphone(self) -> dict[str, object]:
-        return self.set_microphone_muted(True)
+        return self.set_audio_muted(True, self.microphone_request_generation + 1)
 
     def set_agent_enabled(self, enabled: bool) -> None:
         try:

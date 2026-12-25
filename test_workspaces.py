@@ -557,6 +557,63 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual([m['content'] for m in worker.messages()],
                          ['Summarize', 'First answer', 'Second answer', 'system: Live'])
 
+    def test_global_mute_drops_old_audio_on_both_feeds_but_keeps_worker_mail_and_finals(self):
+        self.prepare_session()
+        d, b = self.desktop, self.bridge
+        d.switch_workspace('Live', new_brief='')
+        workers = b.workers
+        workers.delegate(['local'], ['mic', 'system'])
+        worker = workers.configure(dict(name='Notes', prompt='Summarize', feeds=['mic', 'system']))
+        workers.start(worker, delegated=True)
+        worker.send = Mock()
+        feed = self.start_audio()
+        d.voice._finalize('Accepted', event_id='first')
+        d.application.processEvents()
+        workers.command('worker_send', dict(name='Notes', text='Assignment'))
+        for voice in (d.voice, feed.voice):
+            voice._finalize('Queued before mute', event_id='delayed')
+        self.assertTrue(self.send('mute_microphone', generation=b.generation)['ok'])
+        self.assertTrue(worker.active and d.voice.muted and feed.muted)
+        self.assertIsNone(feed.process)
+        self.assertFalse(d.voice.events_since(0))
+        for voice in (d.voice, feed.voice):
+            self.assertFalse(voice._finalize('Muted'))
+        workers.tick()
+        self.assertEqual([m['content'] for m in worker.send.call_args.args[0]['messages']],
+                         ['Summarize', 'mic: Accepted', 'Main agent: Assignment'])
+        d.set_audio_muted(False, d.microphone_request_generation + 1)
+        d.voice._finalize('Live mic', event_id='new')
+        feed.voice._finalize('Live system')
+        d.application.processEvents()
+        self.assertEqual([e.text for e in d.voice.events_since(0)], ['Live mic'])
+        self.assertEqual([m['text'] for m in d.conversation_history.latest()[0]], ['Accepted', 'Live mic'])
+        self.assertEqual([m['content'] for m in worker.messages()[3:]], ['mic: Live mic', 'system: Live system'])
+
+    def test_header_resumes_only_system_audio_after_mic_revocation(self):
+        window = self.window()
+        d, b = self.desktop, self.bridge
+        d.switch_workspace('Live', new_brief='')
+        worker = b.workers.configure(dict(name='Notes', prompt='Summarize', feeds=['system']))
+        b.workers.start(worker)
+        feed = self.start_audio()
+        window.microphone_button.click()
+        self.assertTrue(d.voice.muted and feed.muted)
+        b.permissions.revoke(AGENT, 'microphone')
+        self.assertEqual(window.microphone_button.accessibleName(), 'Resume system audio')
+        d.microphone.start.reset_mock()
+        for _ in range(2):
+            window.microphone_button.click()
+            self.assertIsNotNone(feed.process)
+            self.assertIsNone(b.permissions.get(AGENT, 'microphone'))
+            self.assertTrue(d.voice.muted)
+            self.assertEqual(window.microphone_button.accessibleName(), 'Mute all audio')
+            window.microphone_button.click()
+            self.assertIsNone(feed.process)
+        d.microphone.start.assert_not_called()
+        b.workers.stop(worker)
+        self.assertFalse(b.workers.audio_paused)
+        self.assertEqual(window.microphone_button.accessibleName(), 'Enable microphone')
+
     def test_monitor_disconnect_does_not_interrupt_mic_or_replay_old_output(self):
         self.prepare_session()
         d, b = self.desktop, self.bridge
@@ -769,7 +826,7 @@ class WorkspaceTests(unittest.TestCase):
         d = self.desktop
         d.conversation_window = window = create_conversation_window(
             d.conversation_history, d.conversation_settings, d.current_microphone_state,
-            d.set_microphone_muted, d.submit_typed_message, set_agent_enabled=d.set_agent_enabled)
+            d.set_audio_muted, d.submit_typed_message, set_agent_enabled=d.set_agent_enabled)
         self.addCleanup(window.dispose)
         window.install_tasks(d.tasks)
         window.install_permissions(self.bridge)
@@ -976,8 +1033,12 @@ def on_frame(ctx):
             d.application.processEvents()
             self.assertCountEqual([m['content'] for m in worker.messages()[1:]], ['system: From the call', 'mic: From me'])
             self.assertFalse(d.voice.events_since(0) or d.conversation_history)
-            self.click('Mute')
-            self.assertTrue(d.voice.muted and feed.voice)
+            self.click('Mute all audio')
+            self.assertTrue(d.voice.muted and feed.muted and worker.active and worker.pending)
+            self.assertIsNone(feed.process)
+            self.click('Resume audio')
+            self.assertFalse(d.voice.muted or feed.muted)
+            self.assertIsNotNone(feed.process)
             self.click('Stop system audio')
             self.assertIsNone(feed.process)
         self.click('‹ Workers')
