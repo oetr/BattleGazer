@@ -537,8 +537,9 @@ def create_conversation_window(history: ConversationHistory, settings: object,
             """)
             if output_name:
                 self.setWindowTitle(f'BattleGazer — {output_name}')
+                # XComposite excludes root children by ID, not clients inside a WM frame.
                 self.setWindowFlags(Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint
-                                    | Qt.WindowType.WindowDoesNotAcceptFocus)
+                                    | Qt.WindowType.WindowDoesNotAcceptFocus | Qt.WindowType.BypassWindowManagerHint)
                 self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
                 self.setMinimumSize(320, 200)
                 composer.hide()

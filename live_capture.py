@@ -273,6 +273,9 @@ class XCapture:
             attrs = window.get_attributes()
             if attrs.map_state != X.IsViewable or attrs.win_class != X.InputOutput:
                 continue
+            # A worker output can be created after the GUI took its exclusion snapshot.
+            if attrs.override_redirect and _pid(self.display, window) == os.getpid():
+                continue
             g = window.get_geometry()
             b = g.border_width
             bounds = QRect(g.x, g.y, g.width + 2*b, g.height + 2*b)

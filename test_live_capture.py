@@ -487,3 +487,14 @@ class CaptureTests(unittest.TestCase):
         clean = self.capture.desktop(crop, {self.cover.id})
         self.assertEqual(clean.pixelColor(6, 0), QColor('red'))
         self.assertEqual(self.cover.get_attributes().map_state, 2)
+
+    def test_new_native_output_mapped_after_scene_snapshot_is_not_captured(self):
+        from Xlib import Xatom
+
+        pid = self.display.intern_atom('_NET_WM_PID')
+        self.cover.change_attributes(override_redirect=True)
+        for owner, color in [(self.pid, 'blue'), (os.getpid(), 'red')]:
+            self.cover.change_property(pid, Xatom.CARDINAL, 32, [owner])
+            self.display.sync()
+            image = self.capture.desktop(QRect(20, 10, 4, 4), set())
+            self.assertEqual(image.pixelColor(0, 0), QColor(color))

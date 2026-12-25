@@ -598,8 +598,8 @@ class WorkspaceAgents:
     def remove(self, worker):
         self.stop(worker)
         if worker.window is not None:
-            self.bridge.controller.desktop.protected_windows.remove(worker.window)
             worker.window.dispose()
+            self.bridge.controller.desktop.protected_windows.remove(worker.window)
             worker.window = None
         del self.items[worker.spec['name']]
 
@@ -615,6 +615,7 @@ class WorkspaceAgents:
             worker.window = create_conversation_window(worker.history, None, None, None, None,
                                                        output_name=worker.spec['name'])
             desktop.protected_windows.append(worker.window)
+            desktop.worker_windows_shown = True
         window = worker.window
         if window.geometry() != rect:
             window.setGeometry(rect)

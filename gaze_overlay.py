@@ -34,7 +34,8 @@ import tempfile
 from typing import Sequence
 
 from desktop_control import (CANVAS_Z, CAPTURE_TOOLS, JOB_TOOLS, LAYER_PRESETS, PERMISSION_TOOLS, SCREEN_TOOLS, TASK_TOOLS,
-                             CONVERSATION_COMMANDS, WORKER_COMMANDS, DesktopJob, ToolProfile, capture_options, key_identity, monitor_layout,
+                             CONVERSATION_COMMANDS, WORKER_COMMANDS, DesktopJob, ToolProfile, capture_options, checked_screens,
+                             key_identity, monitor_layout,
                              overlay_element_with_defaults, validate_z_index)
 from mouse_buttons import RELEASE_RETRY_MS, MouseHolds, button_number, check_released
 from keyboard_target import KeyboardTarget
@@ -1853,6 +1854,8 @@ class HotkeyBridge(QWidget):
 
 
 class OverlayApplication:
+    worker_windows_shown = False
+
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
         self.gaze_enabled = not args.no_gaze
@@ -2722,7 +2725,22 @@ class OverlayApplication:
     compose_capture = staticmethod(screenshot_image)
     recolor_capture = staticmethod(clown_vision_image)
 
-    def _capture_region(self, left: int, top: int, width: int, height: int) -> QPixmap:
+    def capture_exclusions(self) -> set[int]:
+        # Snapshot on the GUI thread. Hidden outputs can reappear during a live grab.
+        ids = {int(self.overlay.winId())}
+        ids.update(int(window.winId()) for window in getattr(self, 'protected_windows', ()))
+        if min(ids) <= 0:
+            raise RuntimeError('Cannot identify protected capture windows')
+        return ids
+
+    def _capture_region(self, left: int, top: int, width: int, height: int) -> QImage | QPixmap:
+        if self.worker_windows_shown:
+            # The root can still show a just-removed window. Never fall back to it.
+            from live_capture import XCapture
+            if any(screen.devicePixelRatio() != 1 for screen in checked_screens(self)):
+                raise RuntimeError('Protected desktop capture requires 1:1 Qt scaling')
+            with closing(XCapture()) as capture:
+                return capture.desktop(QRect(left, top, width, height), self.capture_exclusions())
         image = QPixmap(width, height)
         image.fill(Qt.GlobalColor.transparent)
         painter = QPainter(image)

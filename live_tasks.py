@@ -329,7 +329,7 @@ class LiveEngine(QObject):
                       for src in stream.task.spec['sources'])
         return Scene(_snapshot(overlay.annotation_canvas), _snapshot(overlay.temporary_canvas), drawing_ids, layers,
                      overlay.canvas_z.copy(), inherit and self.desktop.conversation_window.clown_vision_enabled(),
-                     {int(overlay.winId())})
+                     self.desktop.capture_exclusions())
 
     def _produce(self, batch):
         if any(s.cancelled or time.monotonic() >= s.expires for s, _ in batch.streams):

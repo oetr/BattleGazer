@@ -849,6 +849,7 @@ class WorkspaceTests(unittest.TestCase):
         workers.arrange([('A', rect, True)], ['A'], [0])
         page = a.window.view.page()
         self.assertTrue(a.window.windowFlags() & Qt.WindowType.WindowDoesNotAcceptFocus)
+        self.assertTrue(a.window.windowFlags() & Qt.WindowType.BypassWindowManagerHint)
         self.assertFalse(a.window.message_input.isVisible() or a.window.agent_toggle_button.isVisible())
         self.assertFalse(a.window.context_tokens.isVisible())
         self.assertTrue(d.is_protected_point(50, 50))
@@ -864,6 +865,44 @@ class WorkspaceTests(unittest.TestCase):
         self.assertFalse(b.history)
         workers.reset()
         self.assertFalse(d.protected_windows)
+
+    def test_stopped_output_stays_visible_but_not_in_png_or_raw_capture(self):
+        from base64 import b64decode
+        from PySide6.QtGui import QColor, QImage
+
+        self.prepare_session()
+        d, b = self.desktop, self.bridge
+        d.switch_workspace('Live', new_brief='')
+        self.addCleanup(b.workers.reset)
+        worker = b.workers.configure(dict(name='A', prompt='Summarize'))
+        b.workers.start(worker)
+        b.set_focus(True)
+        worker.complete('Private reply')
+        b.set_focus(False)
+        b.workers.stop(worker)
+        b.workers.show(worker)
+        d.overlay.winId.return_value = 9001
+        d.overlay.has_annotations = False
+        d.overlay.temporary_canvas = d.overlay.gaze_point = d.overlay.flash_rect = None
+        d.overlay.overlays_cover.return_value = False
+        rect = (*worker.window.geometry().getRect()[:2], 2, 1)
+
+        def capture(bounds, excluded):
+            image = canvas(bounds.width(), bounds.height())
+            image.fill(QColor('red' if int(worker.window.winId()) in excluded else 'blue'))
+            return image
+
+        with unittest.mock.patch('live_capture.XCapture') as backend:
+            backend.return_value.desktop.side_effect = capture
+            png = d._capture_screenshot(rect, {})
+            self.assertEqual(QImage.fromData(b64decode(png['image'])).pixelColor(0, 0), QColor('red'))
+            raw = d._capture_screenshot(rect, {}, raw=True)
+            self.assertEqual(raw['pixels'], bytes(QColor('red').getRgb()) * 2)
+            self.assertTrue(worker.window.isVisible())
+            b.workers.remove(worker)
+            backend.side_effect = RuntimeError('No compositor')
+            with self.assertRaisesRegex(RuntimeError, 'No compositor'):
+                d._capture_screenshot(rect, {}, raw=True)
 
     @unittest.skipUnless(Path('/usr/bin/bwrap').exists(), 'requires Bubblewrap')
     def test_hover_switches_worker_windows_in_focus_only_after_layout_approval(self):

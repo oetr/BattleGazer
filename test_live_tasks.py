@@ -144,6 +144,19 @@ def on_frame(ctx):
         self.manager.update(one.id, 2, {'action':'resume'})
         self.wait(lambda: one.id in self.manager.layers)
 
+    def test_live_monitor_excludes_even_hidden_outputs_that_can_reappear_mid_frame(self):
+        self.desktop.protected_windows = [SimpleNamespace(winId=lambda: 123, isVisible=lambda: False)]
+
+        def capture(requests, excluded):
+            image = canvas(100, 100)
+            image.fill(QColor('red' if {99, 123} <= excluded else 'blue'))
+            return {0: image}
+
+        self.backend.grab.side_effect = capture
+        task = self.manager.start(self.spec)
+        self.wait(lambda: task.asset)
+        self.assertEqual(task.asset.pixelColor(0, 0), QColor('red'))
+
     def test_window_crops_share_a_bounded_read_with_client_local_coordinates(self):
         def capture(requests, excluded):
             self.assertEqual(requests, {(42, 80): QRect(17, 8, 6, 3)})
