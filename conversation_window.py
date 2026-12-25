@@ -466,13 +466,20 @@ def create_conversation_window(history: ConversationHistory, settings: object,
             self.clown_vision_button.setAccessibleName("Clown Vision")
             self.clown_vision_button.setToolTip("Clown Vision: toggle candy colors for the model’s screenshots")
             self.clown_vision_button.setVisible(screenshots_enabled)
+            self.reflex_button = QToolButton(header)
+            self.reflex_button.setObjectName("reflexButton")
+            self.reflex_button.setCheckable(True)
+            self.reflex_button.setAccessibleName("Reflex Mode")
+            self.reflex_button.setIconSize(QSize(20, 20))
+            self.reflex_button.toggled.connect(self._render_reflex)
+            self._render_reflex(False)
             self.microphone_icon = microphone_icon(False)
             self.muted_icon = microphone_icon(True)
             self.microphone_button = QToolButton(header)
             self.microphone_button.setObjectName("microphoneButton")
             self.microphone_button.setIconSize(QSize(18, 18))
             self.microphone_button.clicked.connect(self._toggle_microphone)
-            for button in (self.clown_vision_button, self.microphone_button):
+            for button in (self.clown_vision_button, self.reflex_button, self.microphone_button):
                 button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
                 button.setFixedSize(36, 36)
                 button.setAutoRaise(True)
@@ -527,6 +534,7 @@ def create_conversation_window(history: ConversationHistory, settings: object,
                     background: transparent; padding: 0px; }
                 #conversationHeader QToolButton:hover { background: #293848; }
                 #clownVisionButton:checked { background: #45395e; border-color: #bca6f5; }
+                #reflexButton:checked { background: #514021; border-color: #ffd166; }
                 #sendButton, #agentToggleButton { border: 1px solid transparent; border-radius: 8px;
                     background: #81dfca; color: #092c28; padding: 8px 16px; font-weight: 600; }
                 #sendButton:hover, #agentToggleButton:hover { background: #a1eddb; }
@@ -547,6 +555,7 @@ def create_conversation_window(history: ConversationHistory, settings: object,
                 self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
                 self.setMinimumSize(320, 200)
                 composer.hide()
+                self.reflex_button.hide()
                 self.microphone_button.hide()
                 self.agent_toggle_button.hide()
                 self.context_tokens.hide()
@@ -671,6 +680,16 @@ def create_conversation_window(history: ConversationHistory, settings: object,
 
         def clown_vision_enabled(self) -> bool:
             return self.clown_vision_button.isChecked()
+
+        def _render_reflex(self, enabled: bool) -> None:
+            color = '#ffd166' if enabled else '#d7e0eb'
+            fill = color if enabled else 'none'
+            self.reflex_button.setIcon(header_icon(20,
+                f'<path d="M14 2 4 14h7l-1 8 10-12h-7Z" fill="{fill}" stroke="{color}" '
+                'stroke-width="1.7" stroke-linejoin="round"/>'))
+            self.reflex_button.setToolTip(
+                'Reflex Mode on: speech and messages wait until the next round. Use Stop to interrupt.'
+                if enabled else 'Turn on Reflex Mode to act without reconsidering or waiting for more speech.')
 
         def _refresh_audio(self) -> None:
             self.set_microphone_state(microphone_state())

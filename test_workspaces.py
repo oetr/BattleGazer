@@ -1139,6 +1139,19 @@ class WorkspaceTests(unittest.TestCase):
         window.show()
         return window
 
+    def test_reflex_toggle_updates_agent_state_without_restarting_the_session(self):
+        button = self.window().reflex_button
+        button.toggled.connect(self.bridge.set_reflex_mode)
+        self.assertTrue(button.isVisible())
+        self.assertFalse(button.icon().isNull())
+        self.assertEqual(button.accessibleName(), 'Reflex Mode')
+        initial = self.send('agent_state')
+        self.assertFalse(initial['reflex_mode'])
+        for enabled, revision in ((True, 1), (False, 2)):
+            button.click()
+            self.assertEqual(button.isChecked(), enabled)
+            self.assertEqual(self.send('agent_state'), dict(initial, reflex_mode=enabled, reflex_revision=revision))
+
     def test_worker_windows_keep_the_same_document_and_history_when_switched(self):
         from PySide6.QtCore import Qt
         main = self.window()
@@ -1156,6 +1169,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertTrue(a.window.windowFlags() & Qt.WindowType.WindowDoesNotAcceptFocus)
         self.assertTrue(a.window.windowFlags() & Qt.WindowType.BypassWindowManagerHint)
         self.assertFalse(a.window.message_input.isVisible() or a.window.agent_toggle_button.isVisible())
+        self.assertFalse(a.window.reflex_button.isVisible())
         self.assertFalse(a.window.context_tokens.isVisible())
         self.assertTrue(d.is_protected_point(50, 50))
         with self.assertRaises(ValueError):

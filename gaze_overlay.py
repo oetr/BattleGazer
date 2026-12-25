@@ -478,6 +478,8 @@ class DesktopControlBridge(QObject):
         self.job_done.connect(self.finish_job, Qt.ConnectionType.QueuedConnection)
         self.lock = Lock()
         self.stopped = False
+        self.reflex_mode = False
+        self.reflex_revision = 0
         self.permission_cutoff = 0
         self.workspace = None
         self.session = uuid.uuid4().hex
@@ -795,6 +797,13 @@ class DesktopControlBridge(QObject):
             if "pending_result" in envelope:
                 self.finish_job(job, envelope.pop("pending_result"))
 
+    @Slot(bool)
+    def set_reflex_mode(self, enabled: bool) -> None:
+        if enabled != self.reflex_mode:
+            self.reflex_mode = enabled
+            # A listen call can be blocked even if the user switches back before the next request.
+            self.reflex_revision += 1
+
     def set_enabled(self, enabled: bool) -> None:
         with self.lock:
             self.stopped = not enabled
@@ -967,6 +976,7 @@ class DesktopControlBridge(QObject):
             if command == "agent_state":
                 response = {"ok": True, "stopped": self.stopped or self.focus, "focus": self.focus,
                             "generation": self.generation, "session": self.session,
+                            "reflex_mode": self.reflex_mode, "reflex_revision": self.reflex_revision,
                             "profile": self.profile.value, "permissions_paused": self.permissions.paused}
                 if self.workspace:
                     response['workspace'] = self.workspace
@@ -1954,6 +1964,7 @@ class OverlayApplication:
             print(f"Voice input unavailable: {exc}", file=sys.stderr, flush=True)
         self.desktop_controller = DesktopController(self)
         self.control_bridge = DesktopControlBridge(self.desktop_controller, profile, getattr(args, "python_sandbox", None))
+        self.conversation_window.reflex_button.toggled.connect(self.control_bridge.set_reflex_mode)
         self.control_server = DesktopSocketServer(args.socket, self.control_bridge)
         self.control_server.start()
         self.latest: dict[str, tuple[np.ndarray, np.ndarray, float]] = {}
