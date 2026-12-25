@@ -1925,7 +1925,7 @@ class OverlayApplication:
                 snapshot=self._voice_desktop_snapshot,
             )
             self.microphone = MicrophoneCapture(os.environ.get("BATTLEGAZER_AUDIO_DEVICE"))
-            self.microphone.audioData.connect(self.voice.enqueue_audio)
+            self.microphone.audioData.connect(self.voice.enqueue_audio, Qt.ConnectionType.DirectConnection)
             self.microphone.errorOccurred.connect(self._microphone_error)
             self.microphone.stateChanged.connect(self._microphone_state_changed)
             self.voice.start()

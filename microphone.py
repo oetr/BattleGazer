@@ -10,7 +10,7 @@ import time
 import wave
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QCoreApplication, QTimer, Signal
+from PySide6.QtCore import QObject, QCoreApplication, QTimer, Signal, Slot
 from PySide6.QtMultimedia import QAudio, QAudioFormat, QAudioSource, QMediaDevices
 
 SAMPLE_RATE = 16_000
@@ -104,6 +104,20 @@ class MicrophoneCapture(QObject):
 
         self.audio_source = QAudioSource(self.device, self.audio_format, self)
         self.audio_source.stateChanged.connect(self._on_state_changed)
+        self._start_input()
+
+    def restart_capture(self) -> None:
+        # Drop buffered samples without selecting a different device or opening a muted mic.
+        self.io_device = None
+        if self.audio_source is not None:
+            self.audio_source.reset()
+            try:
+                self._start_input()
+            except RuntimeError as exc:
+                self.errorOccurred.emit(str(exc))
+                raise
+
+    def _start_input(self) -> None:
         self.io_device = self.audio_source.start()
         if self.io_device is None:
             error = self.audio_source.error()
@@ -133,6 +147,7 @@ class MicrophoneCapture(QObject):
         self.io_device = None
         source.deleteLater()
 
+    @Slot()
     def _on_ready_read(self) -> None:
         device = self.io_device
         if device is None:

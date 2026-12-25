@@ -198,7 +198,7 @@ class WorkspaceTests(unittest.TestCase):
         d.microphone = Mock()
         b.permissions.enable_microphone()
         self.enterContext(unittest.mock.patch('workspace_audio.shutil.which', return_value='parec'))
-        self.enterContext(unittest.mock.patch('workspace_audio.QProcess'))
+        self.enterContext(unittest.mock.patch('workspace_audio.QProcess', side_effect=lambda parent: Mock()))
         self.enterContext(unittest.mock.patch('workspace_audio.VoiceInput.start'))
         self.addCleanup(b.workers.reset)
         b.workers.system.start()
@@ -275,6 +275,45 @@ class WorkspaceTests(unittest.TestCase):
             self.assertEqual([m['content'] for m in late.messages()], ['B', f'{source}: Fresh'])
             self.assertEqual([m['content'] for m in early.messages()[-3:]],
                              [f'{source}: Already recorded', f'{source}: Draft finished', f'{source}: Fresh'])
+
+    def test_worker_start_excludes_delayed_capture_reads_from_fresh_asr(self):
+        from PySide6.QtCore import QBuffer, QIODevice, QTimer
+        from microphone import MicrophoneCapture
+
+        def buffered(data):
+            device = QBuffer()
+            device.setData(data)
+            device.open(QIODevice.OpenModeFlag.ReadOnly)
+            return device
+
+        self.prepare_session()
+        d, workers = self.desktop, self.bridge.workers
+        d.switch_workspace('Live', new_brief='')
+        early, late = [workers.configure(dict(name=name, prompt=name, feeds=['mic', 'system']))
+                       for name in ('Early', 'Late')]
+        workers.start(early)
+        feed = self.start_audio()
+        mic = d.microphone = MicrophoneCapture()
+        mic.audioData.connect(d.voice.enqueue_audio)
+        old, fresh = (sample * d.voice.AUDIO_CHUNK_BYTES for sample in (b'x', b'y'))
+        mic.io_device = buffered(old)
+        mic.audio_source = Mock()
+        mic.audio_source.format.return_value = mic.audio_format
+        mic.audio_source.start.return_value = buffered(fresh)
+        feed.process.readAllStandardOutput.return_value = old
+        QTimer.singleShot(0, mic._on_ready_read)
+        QTimer.singleShot(0, feed.process.readyReadStandardOutput.connect.call_args.args[0])
+
+        workers.start(late)
+        for voice in (d.voice, feed.voice):
+            voice._session_ready.set()
+        d.application.processEvents()
+        mic._on_ready_read()
+        feed.process.readAllStandardOutput.return_value = fresh
+        feed.process.readyReadStandardOutput.connect.call_args.args[0]()
+        for voice in (d.voice, feed.voice):
+            self.assertEqual(voice._audio_queue.get_nowait()[0], fresh)
+            self.assertTrue(voice._audio_queue.empty())
 
     def test_monitor_disconnect_does_not_interrupt_mic_or_replay_old_output(self):
         self.prepare_session()

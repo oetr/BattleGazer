@@ -37,27 +37,44 @@ class SystemFeed(QObject):
         voice = self.voice = VoiceInput(endpointing_mode=mic.endpointing_mode if mic else 'client',
                                        on_transcription=lambda event: self.update.emit(generation, event))
         voice.set_main_delivery(False)
+        voice.start()
+        self._start_capture(executable)
+
+    def restart_capture(self):
+        # The old process and its pipe can both hold unobserved, untimestamped audio.
+        if self.process is not None:
+            executable = self.process.program()
+            self._stop_capture()
+            self._start_capture(executable)
+
+    def _start_capture(self, executable):
         process = self.process = QProcess(self)
         process.setStandardErrorFile(QProcess.nullDevice())
+
+        def read():
+            if self.process is process:
+                self.voice.enqueue_audio(bytes(process.readAllStandardOutput()))
 
         def disconnected():
             if self.process is process:
                 self.stop('Playback monitor disconnected')
 
-        process.readyReadStandardOutput.connect(lambda: voice.enqueue_audio(bytes(process.readAllStandardOutput())))
+        process.readyReadStandardOutput.connect(read)
         process.errorOccurred.connect(disconnected)
         process.finished.connect(disconnected)
-        voice.start()
         process.start(executable, ['--device=@DEFAULT_MONITOR@', '--raw', '--rate=16000', '--channels=1',
                                    '--format=s16le', '--latency-msec=100'])
 
-    def stop(self, error=''):
-        self.generation += 1
-        self.error = error
+    def _stop_capture(self):
         process, self.process = self.process, None
         if process is not None:
             process.kill()
             process.deleteLater()
+
+    def stop(self, error=''):
+        self.generation += 1
+        self.error = error
+        self._stop_capture()
         if self.voice is not None:
             self.voice.stop(wait=False)
             self.voice = None

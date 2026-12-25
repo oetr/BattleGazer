@@ -288,18 +288,23 @@ class WorkspaceAgents:
                 or b.profile is not ToolProfile.DESKTOP or self.items.get(worker.spec['name']) is not worker):
             raise ValueError('Worker unavailable; check the current workspace, Stop and permissions')
         self.stop(worker)
-        if scope := worker.spec.get('capture'):
-            term = Terms.parse(dict(kind='capture', **scope, rate=4, total=0))
-            # The protected Start button approves exactly the displayed contract, never a saved rule.
-            try:
+        desktop = b.controller.desktop
+        try:
+            if scope := worker.spec.get('capture'):
+                term = Terms.parse(dict(kind='capture', **scope, rate=4, total=0))
+                # The protected Start button approves exactly the displayed contract, never a saved rule.
                 request = b.permissions.propose([term], worker.owner, 1, worker.spec['name'], native_watcher=True)
                 b.permissions.decide(request, [term], start=True)
-            except Exception:
-                b.permissions.invalidate(worker.owner)
-                raise
+            if 'mic' in worker.spec['feeds'] and desktop.microphone is not None:
+                desktop.microphone.restart_capture()
+            if 'system' in worker.spec['feeds']:
+                self.system.restart_capture()
+        except Exception:
+            b.permissions.invalidate(worker.owner)
+            raise
         worker.start()
         for source in worker.spec['feeds']:
-            voice = b.controller.desktop.voice if source == 'mic' else self.system.voice
+            voice = desktop.voice if source == 'mic' else self.system.voice
             if voice is not None:
                 voice.join_worker(worker.approved_ns)
 
