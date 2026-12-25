@@ -327,11 +327,12 @@ class WorkspaceTests(unittest.TestCase):
         a = workers.configure(dict(name='A', prompt='Expand'))
         b = workers.configure(dict(name='B', prompt='Critique'))
         a.publish('First')
-        rect = [20, 20, 400, 280]
+        rect = [20, 20, 680, 280]
         workers.arrange([('A', rect, True)], ['A'], [0])
         page = a.window.view.page()
         self.assertTrue(a.window.windowFlags() & Qt.WindowType.WindowDoesNotAcceptFocus)
         self.assertFalse(a.window.message_input.isVisible() or a.window.agent_toggle_button.isVisible())
+        self.assertFalse(a.window.context_tokens.isVisible())
         self.assertTrue(d.is_protected_point(50, 50))
         with self.assertRaises(ValueError):
             workers.arrange([('A', None, False), ('B', rect, True)], ['A'], [0])

@@ -619,7 +619,7 @@ def create_conversation_window(history: ConversationHistory, settings: object,
         def resizeEvent(self, event):
             super().resizeEvent(event)
             compact = self.width() < max(660, self.fontMetrics().height() * 38)
-            self.context_tokens.setVisible(not compact)
+            self.context_tokens.setVisible(not output_name and not compact)
             self.panels.set_compact(compact)
 
         def _show_link_preview(self, destination: str) -> None:
