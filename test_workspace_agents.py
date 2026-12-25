@@ -12,6 +12,7 @@ os.environ.setdefault('QTWEBENGINE_DISABLE_SANDBOX', '1')
 from PySide6.QtWidgets import QApplication
 
 from permissions import Permissions, Terms, ToolProfile
+from worker_endpoints import ModelConnection
 from worker_model import answer
 from workspace_agents import Worker, worker_spec
 
@@ -90,6 +91,31 @@ class WorkerTests(unittest.TestCase):
         for extra in [dict(server='elsewhere'), dict(mouse_write=True), dict(capture={'monitor': 0})]:
             with self.assertRaises(ValueError):
                 worker_spec(dict(name='A', prompt='B', **extra))
+
+    def test_retained_model_pipes_cannot_write_across_focus_or_outlive_revocation(self):
+        run = self.fast.run
+        complete, failed = Mock(), Mock()
+        public, private = Mock(), Mock()
+        for process in (public, private):
+            process.write.return_value = 1
+            process.readLine.return_value = b'{"text":"late"}\n'
+        with patch('worker_endpoints.QProcess', side_effect=[public, private]):
+            first = ModelConnection(run, complete, failed)
+            first.submit(self.fast.messages())
+            with self.store.privacy.transition(True):
+                with self.assertRaises(PermissionError):
+                    first.submit(self.fast.messages())
+            second = ModelConnection(run, complete, failed)
+            second.submit(self.fast.messages())
+            self.store.invalidate()
+            with self.assertRaises(PermissionError):
+                second.submit(self.fast.messages())
+            for process in (public, private):
+                process.write.assert_called_once()
+                process.readyReadStandardOutput.connect.call_args.args[0]()
+                process.finished.connect.call_args.args[0]()
+        complete.assert_not_called()
+        failed.assert_not_called()
 
     def test_idle_model_test_sends_no_context_or_capture_and_keeps_queued_speech(self):
         app = QApplication.instance() or QApplication([])

@@ -311,6 +311,39 @@ class WorkspaceTests(unittest.TestCase):
         workers.tick()
         b.send.assert_not_called()
 
+    def test_first_revoke_listener_sees_no_live_endpoints_and_cannot_end_focus(self):
+        from task_messages import Route
+        _, (worker,) = self.linked_workers('A')
+        b = self.bridge
+        b.set_focus(True)
+        previous = b.tasks.bus
+        route = Route('timer', 'layout')
+        previous.connect(route)
+        previous.send('timer', dict(id='layout', message=dict(text='queued')))
+        dispatch = previous.dispatch('timer', [])
+        restore = b.permissions.refresh_links
+
+        def reenter(*, reset):
+            self.assertTrue(b.focus)
+            self.assertFalse(worker.active or b.workers.delegation)
+            self.assertFalse(previous.read('layout'))
+            with self.assertRaises(PermissionError):
+                worker.mail.receive()
+            restore(reset=reset)
+            raise RuntimeError('listener failed')
+
+        with unittest.mock.patch.object(b.permissions, 'refresh_links', reenter):
+            with self.assertRaisesRegex(RuntimeError, 'listener failed'):
+                b.permissions.invalidate()
+        self.assertTrue(b.focus)
+        self.assertTrue(self.send('take_task_events', generation=b.generation)['cancelled'])
+        b.tasks.bus.connect(route)
+        with self.assertRaises(ValueError):
+            b.tasks.bus.send('timer', dict(id='layout', message=dict(text='late')), dispatch=dispatch)
+        self.assertFalse(b.tasks.bus.read('layout'))
+        b.set_focus(False)
+        self.assertTrue(self.send('task_list', generation=b.generation, arguments={})['ok'])
+
     def test_interrupted_reconfiguration_cannot_restart_under_a_replacement_delegation(self):
         _, (worker,) = self.linked_workers('A')
         workers = self.bridge.workers
