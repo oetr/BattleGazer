@@ -564,6 +564,37 @@ class VoiceInputTests(unittest.TestCase):
         self.assertEqual(updates[-1]['text'], 'Private continued')
         self.assertLess(updates[-1]['_utterance_ns'], approval)
 
+    def test_capture_loss_cannot_revive_a_paused_utterance_during_notification(self):
+        for kind, reason in [('delta', 'overrun'), ('delta', 'revoked'), ('completed', 'unplugged')]:
+            with self.subTest(reason=reason):
+                voice = VoiceInput()
+                self.run_websocket_events([
+                    dict(type='conversation.item.input_audio_transcription.delta', item_id='a', transcript='Private')
+                ], voice=voice, on_transcription=lambda event: voice.set_muted(True))
+                voice.join_worker(time.monotonic_ns())
+                voice._stop.clear()
+                voice.set_muted(False)
+                notify = voice._notify_transcription
+
+                def interrupt(event, **kwargs):
+                    if event['status'] == 'draft':
+                        if reason == 'overrun':
+                            voice._handle_audio_overrun()
+                        else:
+                            voice.set_muted(True)
+                            voice._clear_transcription_drafts()
+                            voice.set_muted(False)
+                    notify(event, **kwargs)
+
+                voice._snapshot_callback = lambda: voice.microphone_error('unplugged') or {}
+                with patch.object(voice, '_notify_transcription', interrupt):
+                    _, updates, _ = self.run_websocket_events([
+                        dict(type='conversation.item.input_audio_transcription.' + kind,
+                             item_id='b', transcript='continued')
+                    ], voice=voice)
+                self.assertEqual([(e['status'], e['text']) for e in updates], [('clear', '')])
+                self.assertEqual(voice.events_since(0), [])
+
     def test_mute_discards_queued_and_partial_audio_without_socket_io(self) -> None:
         voice = VoiceInput()
         voice._session_ready.set()

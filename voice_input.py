@@ -116,6 +116,7 @@ class VoiceInput:
         self._main_delivery = True
         self._restart_for_main = threading.Event()
         self._session_started_ns: int | None = None
+        self._session_invalidated = False
         self._worker_drain_deadline: float | None = None
         self._private_drafts = set()
         if muted:
@@ -335,6 +336,10 @@ class VoiceInput:
 
     def _clear_transcription_drafts(self, *, preserve_paused: bool = False) -> None:
         with self._lock:
+            # A device error or revocation can race a continuation already assembled
+            # by the listener. Invalidate it before clearing its original timestamp.
+            if self._session_started_ns is not None:
+                self._session_invalidated = True
             drafts = list(self._transcription_drafts.items())
             drafts_to_clear = {draft_id for _, (draft_id, _) in drafts}
             if preserve_paused and self._paused_fragment is not None:
@@ -402,6 +407,8 @@ class VoiceInput:
                 self._last_transcript = time.monotonic()
                 self._awaiting_text = None
         with self._lock:
+            if self._session_invalidated and event['status'] != 'clear':
+                return
             if self._session_started_ns is not None:
                 observed_ns = min(observed_ns, self._session_started_ns)
             # A queued revision or final still belongs to the original utterance.
@@ -561,7 +568,7 @@ class VoiceInput:
         with self._speech_condition:
             paused_session = (allow_paused and generation is not None
                               and generation == self._paused_source_generation)
-            if ((self._muted.is_set() and not paused_session)
+            if (self._session_invalidated or (self._muted.is_set() and not paused_session)
                     or (generation is not None and generation != self._generation and not paused_session)):
                 return False
             self._revision += 1
@@ -624,6 +631,7 @@ class VoiceInput:
             self._awaiting_text = None
         with self._lock:
             self._restart_for_main.clear()
+            self._session_invalidated = False
             self._worker_drain_deadline = None
             self._pending_timings.clear()
             session_generation = self._generation
