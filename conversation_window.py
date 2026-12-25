@@ -93,6 +93,10 @@ class ConversationHistory:
         with self._lock:
             return self._by_id.get(identifier, -1)
 
+    def speech_drafts(self):
+        with self._lock:
+            return [item['id'] for item in self._items if item['type'] == 'speech' and item['status'] == 'draft']
+
     def __len__(self) -> int:
         with self._lock:
             return len(self._items)

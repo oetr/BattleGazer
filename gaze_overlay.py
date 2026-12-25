@@ -575,6 +575,7 @@ class DesktopControlBridge(QObject):
                     self.cancelled = Event()
             if desktop.voice is not None:
                 desktop.voice.set_main_delivery(False)
+                desktop.clear_speech_drafts()
             desktop.take_typed_messages()
             if self.active_job is not None:
                 self.finish_job(self.active_job, dict(ok=False, cancelled=True))
@@ -2131,6 +2132,11 @@ class OverlayApplication:
                 state['audio_action'] = 'Mute all audio'
         return state
 
+    def clear_speech_drafts(self):
+        # Clear only drafts actually shown in chat, not private ASR IDs or accepted finals.
+        for identifier in self.conversation_history.speech_drafts():
+            self.conversation_event(dict(event=dict(type='speech', id=identifier, status='clear', text='')))
+
     def _apply_voice_update(self, update: object) -> None:
         if not isinstance(update, dict):
             return
@@ -2155,12 +2161,10 @@ class OverlayApplication:
             self.conversation_window.set_microphone_state(self.current_microphone_state())
             return
         bridge = self.control_bridge
-        if (bridge.workspace and (self.microphone_requested_muted or
-                                  update.get('_utterance_ns', 0) <= bridge.workers.mic_since_ns)):
-            # Clear any unfinished chat bubble without retracting accepted worker input.
-            if update.get('status') == 'clear' and not bridge.focus and not update.get('worker_only'):
-                self.conversation_event({'event': update})
-            return
+        if bridge.workspace:
+            cutoff = max(bridge.workers.mic_since_ns, bridge.permissions.privacy.public_since_ns)
+            if self.microphone_requested_muted or update.get('_utterance_ns', 0) <= cutoff:
+                return
         if bridge.permissions.get(AGENT, 'microphone'):
             bridge.workers.receive('mic', update)
             if not self.control_bridge.focus and not update.get('worker_only'):
@@ -2223,10 +2227,11 @@ class OverlayApplication:
                 workers.resume_mic |= not self.microphone_requested_muted
                 workers.system.set_muted(True)
             elif workers.audio_paused:
-                if bridge.stopped or bridge.cancelled.is_set() or bridge.permissions.paused:
+                if bridge.stopped or bridge.cancelled.is_set() and not bridge.permissions.paused:
                     return self.current_microphone_state()
                 mic, workers.resume_mic = workers.resume_mic, False
-                workers.system.set_muted(False)
+                if not bridge.permissions.paused:
+                    workers.system.set_muted(False)
                 if not mic or not bridge.permissions.get(AGENT, 'microphone'):
                     self.microphone_request_generation = generation
                     return self.current_microphone_state()
@@ -2281,6 +2286,7 @@ class OverlayApplication:
         if voice is not None:
             if muted and workspace:
                 voice.set_muted(True, generation, discard=True)
+                self.clear_speech_drafts()
             else:
                 voice.set_muted(muted, generation)
         self.microphone_pending = self.microphone_muted != muted

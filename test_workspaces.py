@@ -779,6 +779,55 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual([m['text'] for m in d.conversation_history.latest()[0]], ['Accepted', 'Live mic'])
         self.assertEqual([m['content'] for m in worker.messages()[3:]], ['mic: Live mic', 'system: Live system'])
 
+    def test_conversation_only_resume_keeps_workers_and_playback_stopped(self):
+        self.prepare_session()
+        d, b = self.desktop, self.bridge
+        d.switch_workspace('Live', new_brief='')
+        worker = b.workers.configure(dict(name='Notes', prompt='Summarize', feeds=['system']))
+        b.workers.start(worker)
+        feed = self.start_audio()
+        b.pause_permissions(True)
+        d.mute_microphone()
+        self.assertTrue(d.voice.muted)
+        d.set_audio_muted(False, d.microphone_request_generation + 1)
+        self.assertFalse(d.voice.muted)
+        self.assertTrue(b.permissions.paused and b.cancelled.is_set())
+        self.assertFalse(worker.active or feed.voice or feed.process)
+        d.voice._finalize('Still talking')
+        self.assertEqual([e.text for e in d.voice.events_since(0)], ['Still talking'])
+
+    def test_mute_and_focus_clear_public_drafts_without_publishing_private_updates(self):
+        from voice_input import VoiceInput
+        self.prepare_session()
+        d, b = self.desktop, self.bridge
+        d.switch_workspace('Live', new_brief='')
+        d._refresh_voice_snapshot = Mock()
+        d.voice = voice = VoiceInput(on_transcription=d.voice_updates.post)
+        d.microphone = Mock()
+        b.permissions.enable_microphone()
+        voice._finalize('Final', event_id='accepted')
+        voice._connection = object()
+        voice._transcription_drafts['item'] = 'draft', 'Unfinished'
+        voice._notify_transcription(dict(type='speech', id='draft', status='draft', text='Unfinished'))
+        d.application.processEvents()
+        self.assertEqual(len(d.conversation_history), 2)
+        d.mute_microphone()
+        d.application.processEvents()
+        self.assertEqual([e['text'] for e in d.conversation_history.latest()[0]], ['Final'])
+        d.set_audio_muted(False, d.microphone_request_generation + 1)
+        voice._connection = None
+        voice._restart_for_main.clear()
+        for identifier in ('visible', 'queued'):
+            voice._notify_transcription(dict(type='speech', id=identifier, status='draft', text=identifier))
+            if identifier == 'visible':
+                d.application.processEvents()
+        b.set_focus(True)
+        voice._notify_transcription(dict(type='speech', id='private', status='draft', text='Private'))
+        b.set_focus(False)
+        d.application.processEvents()
+        self.assertEqual([e['text'] for e in d.conversation_history.latest()[0]], ['Final'])
+        self.assertNotIn('private', str(d.conversation_window.publish.call_args_list))
+
     def test_header_resumes_only_system_audio_after_mic_revocation(self):
         window = self.window()
         d, b = self.desktop, self.bridge
