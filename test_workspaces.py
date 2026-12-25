@@ -115,10 +115,20 @@ class WorkspaceTests(unittest.TestCase):
     def test_failed_release_does_not_activate_workspace(self):
         self.prepare_session()
         self.store.save('Blank', '', blank=True)
+        self.desktop.microphone = Mock(audio_source=None)
+        self.desktop.filtered_point = None
+        self.bridge.permissions.enable_microphone()
+        self.desktop.microphone.start.assert_called_once()
+        self.desktop.submit_typed_message('pending')
         self.desktop.key_hold.stop.return_value = False
         old = self.desktop.tasks
         with self.assertRaisesRegex(RuntimeError, 'release'):
             self.desktop.switch_workspace('Blank')
+        self.desktop.microphone.stop.assert_called()
+        self.assertTrue(self.desktop.microphone_requested_muted)
+        self.assertIsNone(self.bridge.permissions.get(AGENT, 'microphone'))
+        self.assertFalse(self.desktop.take_typed_messages())
+        self.desktop.conversation_window.set_agent_enabled.assert_called_with(False)
         with self.assertRaisesRegex(RuntimeError, 'release'):
             self.desktop.switch_workspace('Practice', new_brief='Make a timer')
         self.assertIs(self.bridge.tasks, old)

@@ -1972,11 +1972,12 @@ class OverlayApplication:
         if getattr(self, 'capturing_clean', False):
             raise RuntimeError('Screen capture in progress. Try switching again in a moment.')
         bridge = self.control_bridge
+        was_stopped = bridge.stopped
         try:
             self.tasks = self.workspaces.activate(name, new_brief=new_brief)
         except Exception:
-            if bridge.stopped:
-                self.conversation_window.set_agent_enabled(False)
+            if bridge.stopped and not was_stopped:
+                self._sync_agent_state()
             raise
         self.clear_overlays()
         self.clear_overlays(temporary=True)
@@ -2171,7 +2172,13 @@ class OverlayApplication:
         return self.set_microphone_muted(True)
 
     def set_agent_enabled(self, enabled: bool) -> None:
-        self.control_bridge.set_enabled(enabled)
+        try:
+            self.control_bridge.set_enabled(enabled)
+        finally:
+            self._sync_agent_state()
+
+    def _sync_agent_state(self) -> None:
+        enabled = not self.control_bridge.stopped
         if not enabled:
             for g in list(self.control_bridge.permissions.grants.values()):
                 if g.enabled and (g.terms.continuous or g.terms.kind in ('microphone', 'gaze')):
