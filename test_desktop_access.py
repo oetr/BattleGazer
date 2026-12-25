@@ -229,6 +229,28 @@ class Access(unittest.TestCase):
             self.assertEqual(listening, [True, False])
             self.assertEqual([e.text for e in voice.events_since(0)], ['Next move'])
 
+    def test_reflex_ends_active_listen_without_a_voice_service(self):
+        from pathlib import Path
+        from unittest.mock import patch
+        from qwen_agent import RemoteVoice
+
+        self.desktop.voice = None
+
+        def send(request, *args, **kwargs):
+            return self.call(request['command'], since=request['since'])
+
+        def toggle(_):
+            self.assertFalse(self.b.reflex_mode, 'listen slept again after Reflex was enabled')
+            self.b.set_reflex_mode(True)
+
+        with (patch('qwen_agent.send_command', side_effect=send) as ipc,
+              patch('qwen_agent.time.sleep', side_effect=toggle)):
+            voice = RemoteVoice(Path('unused.sock'))
+            self.assertEqual(voice.wait_for_events_since(0, 0), ('unavailable', []))
+            self.assertEqual(voice.wait_for_events_since(0, 1000), ('disabled', []))
+            ipc.side_effect = OSError('Bridge unavailable')
+            self.assertEqual(voice.wait_for_events_since(0, 0), ('unavailable', []))
+
     def test_speech_checks_sample_and_turn_independently_for_each_device(self):
         import time
         from voice_input import VoiceInput

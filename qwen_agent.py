@@ -82,6 +82,7 @@ class RemoteVoice:
         return self._revision or 0
 
     def events_since(self, revision: int) -> list[SpeechEvent]:
+        self._reflex_mode = False
         try:
             if self._remote_revision is None:
                 since = 0
@@ -92,12 +93,13 @@ class RemoteVoice:
             if self.turn_start is not None:
                 request["turn_start"] = self.turn_start
             response = self._send(request)
+            # The bridge reports mode even when the voice service is unavailable.
+            self._reflex_mode = response.get("reflex_mode") is True
             if not response.get("ok"):
                 self._available = False
                 return []
             self._available = True
             self._service_available = response.get("available") is True
-            self._reflex_mode = response.get("reflex_mode") is True
             self.muted = response.get("muted") is True
             instance_id = response.get("instance_id")
             events = response.get("events", [])
@@ -153,7 +155,7 @@ class RemoteVoice:
         try:
             while True:
                 events = self.events_since(revision)
-                if self._available and self._reflex_mode:
+                if self._reflex_mode:
                     return "disabled", []
                 if events:
                     return "speech", events
