@@ -139,6 +139,8 @@ class DesktopAccess:
         for (owner, kind), g in p.grants.items():
             if kind not in ('keyboard_read', 'mouse_read') or p.get(owner, kind) is not g:
                 continue
+            if owner == AGENT and self.bridge.focus:
+                continue
             if owner == AGENT or owner in streams:
                 active.append(g)
             elif tasks and not self.bridge.cancelled.is_set():
@@ -248,7 +250,7 @@ class DesktopAccess:
                 return g, epoch
 
     def voice_snapshot(self):
-        if self.store.paused or not self.store.get(AGENT, 'microphone'):
+        if self.bridge.focus or self.store.paused or not self.store.get(AGENT, 'microphone'):
             return dict(gaze=None, mouse=None)
         sampled = time.monotonic_ns()
         position = self.position(sampled)

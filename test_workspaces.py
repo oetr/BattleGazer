@@ -152,6 +152,23 @@ class WorkspaceTests(unittest.TestCase):
         b.pause_permissions(True)
         self.assertFalse(worker.active)
 
+    def test_focus_does_not_replay_keyboard_or_mouse_events_to_main(self):
+        self.prepare_session()
+        self.desktop.switch_workspace('Live', new_brief='')
+        b = self.bridge
+        monitor = b.access.monitor
+        monitor.open = monitor.sync = Mock()
+        terms = [Terms('keyboard_read', keys=('left',)), Terms('mouse_read', operations=('scroll',))]
+        b.permissions.decide(b.permissions.propose(terms), terms)
+        b.set_focus(True)
+        monitor.record('keyboard', 'left', True)
+        monitor.record('keyboard', 'left', False)
+        monitor.record('mouse', 'scroll', 3)
+        b.set_focus(False)
+        monitor.record('mouse', 'scroll', 1)
+        self.assertEqual(self.send('read_input', arguments=dict(device='keyboard'))['events'], [])
+        self.assertEqual(self.send('read_input', arguments=dict(device='mouse'))['events'], [('scroll', 1)])
+
     def test_monitor_disconnect_does_not_interrupt_mic_or_replay_old_output(self):
         self.prepare_session()
         d, b = self.desktop, self.bridge

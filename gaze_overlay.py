@@ -574,6 +574,8 @@ class DesktopControlBridge(QObject):
         self.tasks.events = EventQueue()
         self.tasks.read_mail(AGENT)
         desktop.conversation_window.set_focus_mode(enabled)
+        # Drop the main agent's input queues, not the live layouts' subscriptions.
+        self.access.refresh_inputs()
 
     def pause_permissions(self, paused):
         """Native only. Invalidate in-flight turns without stopping chat or microphone input."""
